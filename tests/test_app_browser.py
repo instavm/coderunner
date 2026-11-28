@@ -591,17 +591,19 @@ class BrowserTabTests(unittest.TestCase):
         shell = (self.ROOT / "app" / "browser.js").read_text()
         self.assertIn('const PARTITION = "persist:coderunner-browser";', shell)
         self.assertIn("banned.push(`${this.daemonOrigin}/*`", shell)
-        # Strips CodeRunner/Electron tokens and aligns Sec-CH-UA to the real Chromium version without faking GPU/canvas.
-        self.assertIn("desktopChromeIdentity", shell)
-        self.assertIn("sec-ch-ua", shell)
-        self.assertNotRegex(shell, r"webdriver|WEBGL|toDataURL\s*=")
+        # Leaves Electron's native UA, Client Hints, GPU, canvas, and webdriver untouched to avoid anti-detect tampering flags.
+        self.assertNotRegex(shell, r"setUserAgent|setUserAgentOverride|sec-ch-ua|Sec-CH-UA|webdriver|WEBGL|toDataURL\s*=")
 
-    def test_closing_a_tab_detaches_without_reattach_spin_loop(self):
+    def test_closing_and_releasing_tabs_keep_debugger_detached_without_reattach_loop(self):
         shell = (self.ROOT / "app" / "browser.js").read_text()
         self.assertIn("tab.closing = true;", shell)
         self.assertIn("contents.debugger.removeAllListeners()", shell)
-        self.assertIn('reason === "target closed"', shell)
-        self.assertIn("tab.reattachTimer = setTimeout(", shell)
+        self.assertIn("contents.capturePage()", shell)
+        # release() and the detach handler never re-attach the debugger behind the owner's back.
+        detach_block = shell[shell.index('contents.debugger.on("detach"'):shell.index('contents.on("destroyed"')]
+        self.assertNotIn("debugger.attach", detach_block)
+        release_block = shell[shell.index("async release(tab)"):shell.index("async releaseAll()")]
+        self.assertNotIn("debugger.attach", release_block)
 
 
 class PromptTests(unittest.TestCase):

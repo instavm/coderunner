@@ -54,6 +54,10 @@ app.whenReady().then(() => {
           say({ok: true});
         } else if (command === "state") {
           say({ok: true, state: browser.state()});
+        } else if (command === "debuggers") {
+          const attached = {};
+          for (const [id, tab] of browser.tabs) attached[id] = Boolean(!tab.view.webContents.isDestroyed() && tab.view.webContents.debugger.isAttached());
+          say({ok: true, attached});
         } else if (command === "quit") {
           say({ok: true});
           setTimeout(() => process.exit(0), 100);

@@ -421,7 +421,6 @@ class BrowserBroker:
         self._dismissed: dict[str, dict] = {}
         self._blocked: dict[str, str] = {}
         self._busy: dict[str, bool] = {}          # tabs the assistant is acting in -> tainted flag
-        self._identity: dict | None = None        # regular desktop Chrome identity override for sandbox/headless
         self._timezone: str | None = None         # host IANA timezone synced to sandbox Chrome
         self._handoff: set[str] = set()
         self._expected: dict[str, str] = {}       # tab -> host of the approved navigation in progress
@@ -947,24 +946,12 @@ class BrowserBroker:
         for name in DENIED_PERMISSIONS:      # best effort: names vary between versions
             with contextlib.suppress(CDPError):
                 await cdp.send("Browser.setPermission", {"permission": {"name": name}, "setting": "denied"})
-        # For the Linux sandbox VM browser, built-in Mac browser (Electron), and headless dedicated Chrome, derive
-        # a self-consistent macOS desktop Chrome identity from the actual running Chromium version so User-Agent,
-        # Sec-CH-UA, and navigator.userAgentData match standard desktop Chrome.
-        if self._needs_chrome_identity():
-            ver: dict = {}
-            with contextlib.suppress(CDPError):
-                ver = await cdp.send("Browser.getVersion", timeout=5) or {}
-            self._identity = browser_identity.chrome_identity(ver.get("product") or ver.get("userAgent"))
-            self._timezone = browser_identity.host_timezone() if self._needs_vm_stealth() else None
-        else:
-            self._identity = None
-            self._timezone = None
+        # Sync host timezone to the Linux sandbox VM browser via native CDP so it matches the owner's IP
+        # geolocation without spoofing OS, User-Agent, Client Hints, or JS prototypes.
+        self._timezone = browser_identity.host_timezone() if self._needs_vm_locale() else None
 
-    def _needs_chrome_identity(self) -> bool:
-        return self.mode in ("computer", "mac") or (self.mode == "dedicated" and self.headless)
-
-    def _needs_vm_stealth(self) -> bool:
-        return self.mode == "computer" or (self.mode == "dedicated" and self.headless)
+    def _needs_vm_locale(self) -> bool:
+        return self.mode == "computer"
 
     async def _shutdown(self) -> None:
         process, cdp = self._process, self._cdp
@@ -1120,20 +1107,13 @@ class BrowserBroker:
             await self._send(sid, "Page.enable", timeout=ATTACH_TIMEOUT)
             await self._send(sid, "Page.setLifecycleEventsEnabled", {"enabled": True})
             await self._send(sid, "Page.setInterceptFileChooserDialog", {"enabled": True})
-            # Apply regular desktop Chrome identity (UA + Client Hints + navigator.userAgentData) before any
-            # navigation runs; VM/headless modes also get locale/timezone sync and software-GPU/stealth hardening.
-            if self._identity:
+            # Sync locale and timezone for the Linux sandbox VM without altering UA, Client Hints, or JS prototypes.
+            if self._needs_vm_locale():
                 with contextlib.suppress(CDPError):
-                    await self._send(sid, "Emulation.setUserAgentOverride", self._identity)
-                if self._needs_vm_stealth():
+                    await self._send(sid, "Emulation.setLocaleOverride", {"locale": browser_identity.DEFAULT_LOCALE})
+                if self._timezone:
                     with contextlib.suppress(CDPError):
-                        await self._send(sid, "Emulation.setLocaleOverride", {"locale": browser_identity.DEFAULT_LOCALE})
-                    if self._timezone:
-                        with contextlib.suppress(CDPError):
-                            await self._send(sid, "Emulation.setTimezoneOverride", {"timezoneId": self._timezone})
-                    with contextlib.suppress(CDPError):
-                        await self._send(sid, "Page.addScriptToEvaluateOnNewDocument",
-                                         {"source": browser_identity.STEALTH_INIT_JS})
+                        await self._send(sid, "Emulation.setTimezoneOverride", {"timezoneId": self._timezone})
             # The page behaves as if its window had the focus. Otherwise, whenever the owner works in another
             # window, pop-up widgets ignore clicks: booking.com's destination box opened only with this on.
             await self._send(sid, "Emulation.setFocusEmulationEnabled", {"enabled": True})
