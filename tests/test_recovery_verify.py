@@ -135,6 +135,17 @@ class VerifyUnitTests(unittest.TestCase):
                        "Die anderen Tage sind Ruhetage, und am Sonntag ist eine Pause mit einem Spaziergang. " * 2)
         self.assertEqual(verify.build_repair_prompt(german, german_plan, [], read_pages=False), ("", False))
 
+    def test_a_partial_answer_is_still_asked_for_the_request_language(self):
+        request = "Compare o preço do iPhone 16 de 128 GB na Amazon e no Mercado Livre. Diga qual é mais barato."
+        english = "Amazon has it at R$4.776,67. I couldn't open the Mercado Livre price without logging in."
+        fix, _ = verify.build_repair_prompt(request, english, [], read_pages=False)
+        self.assertIn("Portuguese", fix)
+        self.assertNotIn("link", fix.lower())
+        portuguese = "Na Amazon custa R$4.776,67. Não consegui abrir o preço no Mercado Livre, que pede login para isso."
+        self.assertNotIn("Portuguese", verify.build_repair_prompt(request, portuguese, [], read_pages=False)[0])
+        self.assertEqual(verify.build_repair_prompt("Compare the iPhone 16 price on two shops.", english, [],
+                                                    read_pages=False), ("", False))
+
     def test_an_answer_still_without_links_after_its_repair_gets_the_pages_it_read(self):
         pages = [recovery.PageRecord("https://www.zillow.com/home-values/20330/san-francisco-ca/", "zillow.com", "", 3),
                  recovery.PageRecord("https://www.redfin.com/city/17151/CA/San-Francisco/housing-market", "redfin.com", "", 5),

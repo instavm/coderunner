@@ -201,8 +201,17 @@ def build_repair_prompt(
     into a single repair prompt so one turn fixes everything.
     """
     text = (final or "").strip()
-    if not text or GAVE_UP_RE.search(text[:450]):
+    if not text:
         return "", False
+    if GAVE_UP_RE.search(text[:450]):
+        # A partial answer gets no link or completeness repair, but it still owes the owner their language (a
+        # Portuguese price comparison stopped by a login came back in English, and nothing asked again).
+        wanted = request_language(request)
+        if wanted is None or wanted[1](text):
+            return "", False
+        return ("[Quality check before sending — not a new request] Without calling any tools, rewrite your reply "
+                f"to fix only the following:\n- Rewrite the entire reply in {wanted[0]}, the language of the request.\n"
+                "Keep every verified figure and fact accurate; do not invent data, headings or extra offers."), False
 
     pages = [p for p in opened_pages if p.url.startswith(("http://", "https://")) and not is_search_url(p.url)]
     opened_norms = {normal_url(p.url) for p in pages}
