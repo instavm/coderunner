@@ -1184,6 +1184,11 @@ class Agent:
         if inspect.iscoroutinefunction(settle):
             await settle()
         steady = getattr(self.llm, "steady_thinking", False) is True
+        steady_effort = str(self.svc.config.get("agent.steady_effort", "") or "") if steady else ""
+        if steady_effort and isinstance(getattr(self.llm, "think_kwargs", None), dict):
+            # The one setting every step of the task is sent with (agent.steady_effort, e.g. "low"): the prompt
+            # stays the same from step to step, with less long thinking than the model's own default.
+            self.llm.think_kwargs = {"reasoning_effort": steady_effort}
         final = ""
         answered = False                            # the model wrote its answer itself, not asked to at a limit
         nudged = False
