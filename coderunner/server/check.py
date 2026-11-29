@@ -280,7 +280,7 @@ class CheckJob:
             "browser": "" if browser is not None else "no browser is set up",
             "search": "" if getattr(files, "embedder", None) is not None else "file search is not set up",
             "driver": "" if getattr(svc, "driver", None) is not None else
-                      "the browser driver is not used with Claude" if getattr(svc, "remote", None) else "no browser driver is set up",
+                      "the browser driver is not used in remote mode" if getattr(svc, "remote", None) else "no browser driver is set up",
             "routines": "" if getattr(svc, "scheduler", None) is not None else "routines are not set up",
         }
 
@@ -510,6 +510,14 @@ class CheckJob:
                 # Ended before a single step: the model server switched or went away under it. Not the model's
                 # doing, so not counted either way (a run's passportfees "failed" with 0 steps at a switch).
                 return "invalid", answer[:200] or "ended before its first step", {}
+            if status == "failed":
+                # A task CodeRunner itself broke says only "something went wrong on my side": the error is in the
+                # audit trail. Named here, a bug reads as one (two crashes read as model failures for a day).
+                ids = {e.get("task") for e in events if e.get("task")}
+                error = next((e.get("error") for e in reversed(self.daemon.svc.audit.tail(2000))
+                              if e.get("event") == "task.failed" and e.get("task") in ids), "")
+                if error:
+                    return "failed", f"CodeRunner error: {error[:180]}", {}
             return "failed", answer[:200] or f"the task ended as {status}", {}
         if isinstance(check, buildsuite.Build):         # graded on the running page, not on the words
             passed, why = await check.grade(answer, events, self.daemon.svc)
