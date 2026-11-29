@@ -278,6 +278,7 @@ class Daemon:
             svc.llm, svc.llm_api_key, svc.vision = claude, "", True
             if svc.remote["provider"] == remote.SERVER:
                 judge = DecisionModel(claude.base_url, claude.model, api="chat", api_key=remote.server_key())
+                judge.hosted = bool(svc.remote.get("hosted"))
                 if claude.slots > 1:
                     judge.slot = getattr(claude, "slot_base", 0) + claude.slots - 1   # its own, after the tasks'
                     # (tasks.limit), within this install's share of a shared server

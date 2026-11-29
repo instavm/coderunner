@@ -169,7 +169,23 @@ class SlotKeeper:
                 self.on = False
 
 
+LLAMA_ONLY = ("id_slot", "cache_prompt", "chat_template_kwargs", "n_probs", "slot_id")
+
+
+def hosted_payload(payload: dict) -> dict:
+    """A chat request as a hosted API (OpenAI's) takes it: llama.cpp's own fields left out, reasoning_effort only
+    when it asks for some, and max_completion_tokens, which OpenAI's newer models require, for max_tokens."""
+    out = {k: v for k, v in payload.items() if k not in LLAMA_ONLY}
+    if out.get("reasoning_effort") == "none":
+        out.pop("reasoning_effort")
+    if "max_tokens" in out:
+        out["max_completion_tokens"] = out.pop("max_tokens")
+    return out
+
+
 class LLM:
+    hosted = False              # a hosted API (OpenAI's), not llama.cpp: see hosted_payload
+
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 600):
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -310,7 +326,8 @@ class LLM:
                                    "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
                                    **({"id_slot": slot} if slot is not None else {})}
         try:
-            response = await self._client.post("/chat/completions", json=clean(payload), timeout=timeout)
+            body = hosted_payload(clean(payload)) if self.hosted else clean(payload)
+            response = await self._client.post("/chat/completions", json=body, timeout=timeout)
         except httpx.HTTPError as exc:
             raise LLMError(f"Model runtime at {self.base_url} is unreachable: {type(exc).__name__}") from exc
         if response.status_code >= 400:
@@ -338,6 +355,8 @@ class LLM:
 
     async def _send(self, payload: dict) -> httpx.Response:
         payload = clean(payload)            # half an emoji cut from a page cannot be encoded: core/text.py
+        if self.hosted:
+            payload = hosted_payload(payload)
         try:
             return await self._client.post("/chat/completions", json=payload)
         except httpx.RemoteProtocolError:

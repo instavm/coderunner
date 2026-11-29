@@ -1069,6 +1069,42 @@
       }
     },
     {
+      "id": "lfm3-1.7b",
+      "family": "lfm3",
+      "roles": [
+        "chat"
+      ],
+      "rank": 9.1,
+      "params_b": 1.73,
+      "active_params_b": 1.73,
+      "arch": {
+        "full_attn_layers": 6,
+        "kv_heads": 8,
+        "head_dim": 64
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "other",
+        "name": "lfm1.0",
+        "base_repo": "LiquidAI/LFM3-1.7B",
+        "link": "https://huggingface.co/LiquidAI/LFM3-1.7B",
+        "commercial": null
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "LiquidAI/LFM3-1.7B-GGUF",
+          "quant": "Q4_K_M",
+          "file": "LFM3-1.7B-Q4_K_M.gguf",
+          "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+          "bytes": 1099627808,
+          "size_gb": 1.1,
+          "bits": 4.8
+        }
+      },
+      "notes": "Liquid's 1.7B text model (1.1 GB, Q4_K_M; LFM Open License 1.0): never picked by itself, offered with a warning for small Macs. On an 18 GB M3 Pro it passed 3 of 6 sample tasks at about 97 tok/s (Qwen3.5-4B: 5 of 6 at 38); needs llama.cpp b11960+.",
+      "verified": "2026-11-30"
+    },
+    {
       "id": "gpt-oss-20b",
       "family": "gpt-oss",
       "roles": [

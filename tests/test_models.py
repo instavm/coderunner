@@ -359,9 +359,12 @@ class FitTests(TempHome):
             ids.add(e["id"])
             self.assertTrue(e["artifacts"])
             self.assertRegex(e.get("verified", ""), r"^2026-\d\d-\d\d$")
-            self.assertIn(licenses.classify(e["license"]["spdx"]), ("allow", "ask"))
+            # As licenses.check reads it: an "other" license is told apart by its name (lfm1.0 asks once).
+            self.assertIn(licenses.classify(e["license"]["spdx"], e["license"].get("name")), ("allow", "ask"))
             if "chat" in e["roles"]:
-                self.assertGreaterEqual(e["params_b"], 4)
+                # Under 4B is offered with a warning and never picked by itself (manager.choices, fit.candidate).
+                if e["params_b"] < 4:
+                    self.assertFalse(fit.candidate(e, apple(18), self.config(), "chat", "llama.cpp")["ok"])
                 # Ternary models need Prism's build; everything else ships for Ollama and llama.cpp.
                 if "prism" in e["artifacts"]:
                     self.assertTrue({"sha256", "file", "repo"} <= set(e["artifacts"]["prism"]))

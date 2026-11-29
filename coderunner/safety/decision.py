@@ -115,7 +115,12 @@ def describe(site: str, path: str, action: str, role: str, name: str, *, title: 
     return "\n".join(lines)
 
 
+HOSTED_ROOM = 1024          # tokens a hosted judge (OpenAI's API) may use before its letter
+
+
 class DecisionModel:
+    hosted = False              # OpenAI's API rather than llama.cpp or Ollama (models/remote.py hosted)
+
     def __init__(self, base_url: str, model: str, *, api: str = "systemone", timeout: float = 20.0,
                  api_key: str = "", transport=None, claude=None):
         self.base_url = base_url.rstrip("/")
@@ -213,7 +218,7 @@ class DecisionModel:
                 await planner.side_request(self.slot)
             except Exception:       # keeping the task's slot is a saving, never a reason for a judgement to fail
                 pass
-        if self._prefill_ok is not False:
+        if self._prefill_ok is not False and not self.hosted:     # llama.cpp only
             letter_given = await self._prefilled(messages)
             if letter_given is not None:
                 text = letter_given.strip().strip('"\'*.` ')
@@ -222,17 +227,21 @@ class DecisionModel:
                 return 1.0 if labels[text[:1]] in positive else 0.0
         # A plain letter, not JSON: forcing a quote as the first token skewed a model's choice in testing.
         async def answer(room: int) -> dict:
-            response = await self._client.post(f"{self.base_url}/chat/completions", json={
-                "model": self.model, "temperature": 0, "max_tokens": room,
-                **({"id_slot": self.slot, "cache_prompt": True} if self.slot is not None else {}),
-                # No reasoning: Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
-                "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
-                "messages": [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
-                             *shown, {"role": "user", "content": json.dumps({"state": state})}]})
+            if self.hosted:
+                # OpenAI's API: none of llama.cpp's fields, and room for a reasoning model to think first.
+                body = {"model": self.model, "max_completion_tokens": HOSTED_ROOM, "messages": messages}
+            else:
+                body = {"model": self.model, "temperature": 0, "max_tokens": room,
+                        **({"id_slot": self.slot, "cache_prompt": True} if self.slot is not None else {}),
+                        # No reasoning: Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
+                        "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
+                        "messages": messages}
+            response = await self._client.post(f"{self.base_url}/chat/completions", json=body)
             response.raise_for_status()
             return response.json()["choices"][0]
         choice = await answer(8)
-        if not (choice["message"].get("content") or "").strip() and choice.get("finish_reason") == "length":
+        if not self.hosted and not (choice["message"].get("content") or "").strip() \
+                and choice.get("finish_reason") == "length":
             # A model that reasons whatever it is told (Inkling 2 Mini) spent the 8 tokens thinking and gave no
             # letter: every one of 125 steps in a day's bench came back empty and went to the owner as if it
             # committed something (a search typed, a month picked). It is asked once more with room to finish.
