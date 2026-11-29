@@ -3522,10 +3522,30 @@ async function openQuickModelMenu() {
   if (!pop.hidden) { pop.hidden = true; return; }
   pop.replaceChildren(el("div", "muted small", "Loading…"));
   pop.hidden = false;
-  const data = await api("/api/models").catch(() => null);
+  const [data, saved] = await Promise.all([api("/api/models").catch(() => null), api("/api/profiles").catch(() => null)]);
   if (!data) { pop.hidden = true; return; }
   const curId = (data.active_stack || {}).planner || "";
   pop.replaceChildren();
+  // Saved setups first (models/profiles.py): a server, Claude or this Mac, switched without entering them again.
+  const profiles = (saved && saved.profiles) || [];
+  if (profiles.length > 1) {
+    const where = {server: "Your server", claude: "Claude API", local: "On this Mac"};
+    for (const p of profiles) {
+      const b = el("button", "quick-opt" + (p.active ? " on" : ""));
+      b.type = "button";
+      b.append(el("span", "", p.name), el("span", "muted small", where[p.kind] || ""));
+      b.onclick = async () => {
+        pop.hidden = true;
+        if (p.active) return;
+        try { await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: p.id})}); }
+        catch (err) { notice(err.message); return; }
+        notice("Switching…");
+        whenDaemonReturns(() => location.reload());
+      };
+      pop.appendChild(b);
+    }
+    pop.appendChild(el("div", "quick-sep"));
+  }
   for (const p of ((data.plan && data.plan.presets) || [])) {
     const b = el("button", "quick-opt" + (p.model === curId ? " on" : ""));
     b.type = "button";
