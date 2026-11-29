@@ -151,7 +151,7 @@ class Daemon:
         on_demand = mode is True or str(mode).lower() == "true"
         if str(mode).lower() == "auto":
             from ..models import hardware
-            hw = hardware.detect(float(self.config.get("sandbox.memory_gb") or 2))
+            hw = hardware.detect(config=self.config)
             on_demand = (hw.gpu == "apple" and 0 < hw.ram_gb <= 10.0
                          and (self.config.get("browser.mode") or "dedicated") != "computer")
         if on_demand:

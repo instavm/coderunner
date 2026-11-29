@@ -258,7 +258,7 @@ def qualify_ane_judge(metrics: dict[str, Any]) -> dict[str, Any]:
 async def ane_workload_bench(config, hw: hardware.Hardware | None = None,
                              progress: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
     """Benchmark real ANE workloads installed on this Mac (Tier 0 probe + Core ML embeddings + Voice STT)."""
-    hw = hw or hardware.detect(float(config.get("sandbox.memory_gb") or 2))
+    hw = hw or hardware.detect(config=config)
     out: dict[str, Any] = {"tier0": probe.run(hw=hw, include_cdn=False, progress=progress)}
     if coreml.supported():
         url = config.get("models.embedding_url") or ""

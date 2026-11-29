@@ -153,6 +153,26 @@ def ram_tier(ram_gb: float) -> dict:
     return dict(picked)
 
 
+def sandbox_reserve_gb(config=None, ram_gb: float | None = None, apple: bool | None = None) -> float:
+    """GiB the memory budget keeps for the sandbox VM: sandbox.memory_gb (2 when unset), but on Apple silicon no
+    more than the RAM tier's own sandbox_gb. With the default 2 GB an 8 GB Mac had 3.5 GiB left and rejected
+    both Qwen3.5-4B builds its tier names; there the VM starts on demand and the tier budgets 1 GB for it. Tiers
+    of 18 GB and up budget 2 GB or more, so their budgets are unchanged (16 GB is capped by the GPU limit)."""
+    configured = float((config.get("sandbox.memory_gb") if config is not None else None) or 2)
+    if ram_gb is None or apple is None:
+        system, machine = platform.system().lower(), platform.machine().lower()
+        if apple is None:
+            apple = system == "darwin" and machine == "arm64"
+        if ram_gb is None and apple:
+            try:
+                ram_gb = int((_run(["sysctl", "-n", "hw.memsize"]) or "0").strip()) / GiB
+            except ValueError:
+                ram_gb = 0.0
+    if not apple or not ram_gb:
+        return configured
+    return min(configured, float(ram_tier(ram_gb)["sandbox_gb"]))
+
+
 def parallel_tasks(config=None, hw: Hardware | None = None) -> int:
     """Shared local task concurrency and server slot capacity policy across scheduling and llama-server.
 
@@ -163,7 +183,7 @@ def parallel_tasks(config=None, hw: Hardware | None = None) -> int:
     if set_by_owner:
         return max(1, int(set_by_owner))
     if hw is None and config is not None:
-        hw = detect(float(config.get("sandbox.memory_gb") or 2))
+        hw = detect(config=config)
     if hw is not None and getattr(hw, "gpu", "") == "apple" and getattr(hw, "ram_gb", 0):
         return int(ram_tier(hw.ram_gb)["parallel_tasks"])
     return 2
@@ -318,7 +338,9 @@ def available_gb(ram_gb: float = 0, *, run: Callable[[list[str]], str | None] | 
 
 def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | None] | None = None,
            read: Callable[[str], str] | None = None, system: str | None = None,
-           machine: str | None = None) -> Hardware:
+           machine: str | None = None, config=None) -> Hardware:
+    """With `config`, the sandbox reserve comes from sandbox_reserve_gb (what every caller should use);
+    a number is for tests and probes that set it themselves."""
     run, read = run or _run, read or _read
     system = (system or platform.system()).lower()
     machine = (machine or platform.machine()).lower()
@@ -330,7 +352,10 @@ def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | Non
             hw.ram_gb = int((run(["sysctl", "-n", "hw.memsize"]) or "0").strip()) / GiB
         except ValueError:
             pass
-        if machine == "arm64" or hw.chip.startswith("Apple"):
+        apple = machine == "arm64" or hw.chip.startswith("Apple")
+        if config is not None:
+            hw.sandbox_memory_gb = sandbox_reserve_gb(config, hw.ram_gb, apple)
+        if apple:
             try:
                 wired_mb = int((run(["sysctl", "-n", "iogpu.wired_limit_mb"]) or "0").strip())
             except ValueError:
@@ -351,6 +376,8 @@ def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | Non
         hw.wsl = "microsoft" in read("/proc/version").lower()
         cpu = re.search(r"model name\s*:\s*(.+)", read("/proc/cpuinfo"))
         hw.chip = cpu.group(1).strip() if cpu else ""
+    if config is not None:
+        hw.sandbox_memory_gb = sandbox_reserve_gb(config, hw.ram_gb, False)
 
     gpus = _nvidia(run)
     if gpus:

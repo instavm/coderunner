@@ -546,8 +546,28 @@ class LlamaCppRuntime(Runtime):
         return self.binary() is not None
 
     def can_install(self) -> bool:
-        """Whether llama.cpp publishes a build for this platform (pull fetches it when no llama-server is here)."""
+        """Whether llama.cpp publishes a build for this platform (pull fetches it when CodeRunner has none)."""
         return llama_build_for_host() is not None
+
+    def own_build(self) -> bool:
+        """Whether a build CodeRunner installed (assistant_dir()/runtimes/llama-b*) is here, not only one on PATH."""
+        return any((paths.assistant_dir() / "runtimes").glob("llama-b*/**/llama-server"))
+
+    def ensure_build(self, progress: Progress | None = None) -> None:
+        """Install the pinned, checksum-verified build unless CodeRunner has one. A Homebrew llama-server on PATH
+        used to stand in for it for good, though its flags were never tested with it (and Homebrew's is often
+        older); it is used only when the pinned build cannot be installed."""
+        if self.own_build() or not self.can_install():
+            if not self.binary():
+                self.install(progress)
+            return
+        try:
+            self.install(progress)
+        except Exception as exc:
+            if not self.binary():
+                raise
+            if progress:
+                progress(f"llama.cpp's own build could not be installed ({exc}); using {self.binary()}")
 
     def running(self) -> bool:
         return _ok(f"http://127.0.0.1:{self.port}/health")
@@ -563,8 +583,7 @@ class LlamaCppRuntime(Runtime):
         self.state_path.write_text(json.dumps(state, indent=2))
 
     def pull(self, entry: dict, progress: Progress | None = None) -> None:
-        if not self.binary():
-            self.install(progress)
+        self.ensure_build(progress)
         art = entry["artifacts"]["gguf"]
         hub = self.hub or Hub()
         if art.get("url"):
@@ -852,6 +871,11 @@ class DriverRuntime(LlamaCppRuntime):
         if configured and os.access(configured, os.X_OK):
             return configured
         return super().binary()
+
+    def own_build(self) -> bool:
+        """A binary the owner named in models.driver.binary counts as theirs to keep: nothing is installed over it."""
+        configured = (self.config.get("models.driver.binary") if self.config else "") or ""
+        return bool(configured and os.access(configured, os.X_OK)) or super().own_build()
 
     def command(self, active: dict) -> list[str]:
         cmd = [self.binary() or "llama-server", "-m", active["model"]]

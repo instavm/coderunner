@@ -37,6 +37,8 @@ SLOWER_THAN_ESTIMATED = 1.5     # measured step time / estimate past which setup
 MIN_FREE_GB = 5.0           # disk kept free by downloads unless files.min_free_gb says otherwise
 MEMORY_MARGIN_GB = 1.0      # memory left free beside a model that loads: with 8.8 GB free, a 9.7 GB model swapped
 LOCAL = ("ollama", "llama.cpp", "prism")
+# True of `coderunner setup`; the app, which does not fetch a model it did not show, leaves this note out.
+DISK_NOTE = "setup uses the best model that fits the disk"
 
 
 def _is_managed_local(rt: Runtime | None) -> bool:
@@ -180,14 +182,23 @@ def downloads(config, planned: dict, hw: hardware.Hardware | None = None) -> lis
     found: list[dict] = []
     ollama = OllamaRuntime(config)
     name = (planned.get("model") or {}).get("runtime") or ""
-    uses_ollama = name == "ollama" or planned.get("embedding") or planned.get("decision")
+    judge_on = (planned.get("decision") or {}).get("runtime") or ""
+    # Only what setup runs on Ollama: on 24 GB+ Macs the decision model is a llama.cpp judge (_setup_decision),
+    # and the first screen listed an Ollama download that setup never made.
+    uses_ollama = name == "ollama" or planned.get("embedding") or judge_on == "ollama"
     if uses_ollama and (ollama.binary() is None or ollama.outdated()) and ollama.can_install():
         found.append({"what": f"Ollama {ollama.RELEASE}", "gb": RUNTIME_GB.get(ollama.build()[0])})
     mlx = MLXRuntime(config)
-    local = {"ollama": ollama, "llama.cpp": LlamaCppRuntime(config, hw=hw), "prism": PrismRuntime(config, hw=hw),
+    llama = LlamaCppRuntime(config, hw=hw)
+    local = {"ollama": ollama, "llama.cpp": llama, "prism": PrismRuntime(config, hw=hw),
              **({"mlx": mlx} if mlx.managed() else {})}
-    if name in ("llama.cpp", "prism") and local[name].binary() is None:
-        found.append({"what": "llama.cpp" if name == "llama.cpp" else "Prism's llama.cpp build", "gb": RUNTIME_GB[name]})
+    # Setup installs llama.cpp's pinned build wherever CodeRunner has none of its own (LlamaCppRuntime.ensure_build),
+    # even with a llama-server on PATH; the judge runs on that build too.
+    if (name == "llama.cpp" or judge_on == "llama.cpp") and not llama.own_build() \
+            and (llama.can_install() or llama.binary() is None):
+        found.append({"what": "llama.cpp", "gb": RUNTIME_GB["llama.cpp"]})
+    if name == "prism" and local["prism"].binary() is None:
+        found.append({"what": "Prism's llama.cpp build", "gb": RUNTIME_GB["prism"]})
     elif name == "mlx" and mlx.managed() and mlx.python() is None:
         found.append({"what": "MLX runtime (mlx-lm)", "gb": RUNTIME_GB["mlx"]})
     for role, key in (("assistant model", "model"), ("embedding model (Ollama)", "embedding"),
@@ -196,6 +207,8 @@ def downloads(config, planned: dict, hw: hardware.Hardware | None = None) -> lis
         if not cand:
             continue
         rt = local.get(cand.get("runtime") or "ollama", ollama)
+        if key == "decision" and rt.name == "llama.cpp":
+            rt = JudgeRuntime(config)               # its own state file (judge.json), as _setup_decision uses
         try:
             entry = catalog.lookup(cand["id"], hw=hw, config=config, runtime=rt.name)
         except KeyError:
@@ -231,12 +244,15 @@ def _embedding_download_gb(config, hw, embedder: Runtime | None) -> float:
 
 
 def _prism(config, hw: hardware.Hardware, rt: Runtime | None) -> PrismRuntime | None:
-    """Prism ML's llama.cpp build as a second runtime to rank models with, for ternary Bonsai models,
-    when this platform has a build and the owner has not pinned another runtime."""
+    """Prism ML's llama.cpp build as a second runtime to rank models with, for ternary Bonsai models, only when
+    the owner asked for it: its build is installed already, or models.prism is on. Offered wherever a build could
+    be downloaded, it became a 16 GB Mac's default at about 32 s a step; one runtime on Apple silicon is
+    CodeRunner's own llama.cpp. `--runtime prism` still works: it goes through _runtime, not here."""
     if (rt is not None and rt.name == "prism") or _pinned(config) is not None:
         return None
     prism = PrismRuntime(config, hw=hw)
-    return prism if prism.available() else None
+    wanted = prism.binary() is not None or bool(config.get("models.prism", False))
+    return prism if wanted and prism.available() else None
 
 
 def _chat_on_llama(hw) -> bool:
@@ -348,7 +364,11 @@ def _ranked(hw, config, rt: Runtime | None, prism: Runtime | None, extra: list[d
         found.append(cand)
     measured = _measured(hw)
     found = [_with_measured(c, measured, rt.name if rt else None) for c in found]
-    return sorted((c for c in found if c["ok"]), key=fit._order) + [c for c in found if not c["ok"]]
+    # A discovered model leads only once sample tasks have run it here; until then it ranks after every viable
+    # catalog model. Untested, Ornith 1.5 35B-A3B became a 32 GB Mac's default and "Sentiment Analysis 7B"
+    # an 18 GB Mac's Fast preset.
+    viable = sorted((c for c in found if c["ok"]), key=lambda c: (fit.untested(c), *fit._order(c)))
+    return fit.tier_default_first(hw, viable) + [c for c in found if not c["ok"]]
 
 
 def _entry(model_id: str, extra: list[dict], hw=None, config=None, runtime: str | None = None) -> dict:
@@ -365,7 +385,7 @@ class Endpoint:
 
 
 def _hardware(config, hw: hardware.Hardware | None) -> hardware.Hardware:
-    hw = hw or hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+    hw = hw or hardware.detect(config=config)
     from . import probe
     hw = probe.apply(hw, probe.load(hw))          # cached Tier 0 GPU/ANE probe (no-op if not run yet)
     if not hw.measured:
@@ -434,8 +454,8 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         entry = _entry(chosen["id"], extra) if local else None
         need = _download_gb(entry, chosen, chosen_on) if local and not chosen_on.installed(entry) else 0.0
         if need > room:
-            notes.append(f"{chosen['id']} is {_no_room(config, need)}: setup uses the best model that fits the "
-                         "disk, so free some space first for this one.")
+            notes.append(f"{chosen['id']} is {_no_room(config, need)}: {DISK_NOTE}, so free some space first "
+                         "for this one.")
     if chosen is None:
         notes.append(f"No chat model of at least {fit.MIN_CHAT_PARAMS_B:.0f}B parameters fits the "
                      f"{hw.budget_gb:.1f} GB budget. Free memory, lower sandbox.memory_gb, or point "
@@ -451,7 +471,8 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
                                          budget_gb=hardware.apple_budget(hw.ram_gb, limit, hw.sandbox_memory_gb))
             bigger = _discovered(config, raised, rt, llama=llama) if runtime is None else []    # builds that now fit
             better = max((c for c in _ranked(raised, config, rt, prism, bigger, llama)
-                          if c["ok"] and c["step_s"] <= fit.MAX_STEP_S and c["ctx"] >= fit.MIN_AGENT_CTX
+                          if c["ok"] and not fit.untested(c) and c["step_s"] <= fit.MAX_STEP_S
+                          and c["ctx"] >= fit.MIN_AGENT_CTX
                           and fit.utility(c) > fit.utility(chosen) + WORTH_A_NOTE), key=fit.utility, default=None)
             if better:
                 limit_mb = int(limit * 1024)
@@ -466,7 +487,7 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         # Mixture-of-experts models with their experts in system RAM, which only llama.cpp does.
         unserved += [{**c, "missing_runtime": True}
                      for c in fit.recommend(hw, config, "chat", "llama.cpp") if c.get("offload")]
-    missing = max((c for c in unserved if c["step_s"] <= fit.MAX_STEP_S and c["fit"] != "no"
+    missing = max((c for c in unserved if c["step_s"] <= fit.MAX_STEP_S and c["fit"] != "no" and not fit.untested(c)
                    and (chosen is None or fit.utility(c) > fit.utility(chosen) + WORTH_A_NOTE)),
                   key=fit.utility, default=None)
     if missing:
@@ -477,7 +498,9 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         chosen_rt = prism
     elif chosen and chosen.get("runtime") == "llama.cpp" and llama is not None:
         chosen_rt = llama
-    ollama = art == "ollama" or (chosen_rt is not rt and OllamaRuntime(config).available())
+    # Setup embeds and judges through Ollama only when the main runtime is Ollama (see setup's embedder and
+    # judge_rt); an Ollama that merely happens to be installed planned a download setup never made.
+    ollama = art == "ollama"
     embedder = next(iter(fit.recommend(hw, config, "embedding", "ollama")), None) if ollama else None
     judge_rt = "ollama" if ollama else ("llama.cpp" if chosen_rt and chosen_rt.name in ("llama.cpp", "prism") else None)
     judge = decision_pick(hw, config, chosen["need_gb"] + (embedder or {}).get("need_gb", 0.0), runtime=judge_rt) \
@@ -869,6 +892,8 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                                  "is free. Close some apps and try again"
                                  + (f", or use {pretty(smaller)} (--model {smaller})." if smaller else ".")}
             if isinstance(rt, LlamaCppRuntime) and not isinstance(rt, PrismRuntime):
+                if not pulled:
+                    rt.ensure_build(progress)       # weights already here: the pinned build still replaces PATH's
                 use_no_mmap = bool(hw.gpu == "apple" and hw.ram_gb >= 64 and cand.get("fit") == "good")
                 use_kv_q8 = bool(cand.get("ctx", 0) >= 65536 or cand.get("fit") == "tight")
                 model = rt.prepare(entry, cand["ctx"], offload=bool(cand.get("offload")),
@@ -918,9 +943,11 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                 now = fit.candidate(entry, measured, config, "chat", cand.get("runtime"))
                 # This model's own measurement, not the machine factors (which are kept within a range).
                 now.update(tok_s=speed["gen_tok_s"], read_tok_s=speed["read_tok_s"], step_s=speed["step_s"])
+                # Discovered models keep their place behind the catalog until sample tasks have run them.
+                untried = {c["id"] for c in queue[index + 1:] if fit.untested(c)}
                 rest = sorted((fit.candidate(_entry(c["id"], extra), measured, config, "chat", c.get("runtime"))
-                               for c in queue[index + 1:]), key=fit._order)
-                if rest and rest[0]["ok"] and fit._order(rest[0]) < fit._order(now) and (
+                               for c in queue[index + 1:]), key=lambda c: (c["id"] in untried, *fit._order(c)))
+                if rest and rest[0]["ok"] and rest[0]["id"] not in untried and fit._order(rest[0]) < fit._order(now) and (
                         now["step_s"] > fit.MAX_STEP_S or fit.utility(rest[0]) > fit.utility(now) + WORTH_A_NOTE):
                     progress(f"{entry['id']} is slower here than estimated; trying {rest[0]['id']}")
                     attempts[-1]["error"] = "slower on this machine than estimated"
@@ -1216,7 +1243,7 @@ def voice_omni_status(config) -> dict:
 
 def bench_here(config, model: str | None = None, measure=None, hw: hardware.Hardware | None = None) -> dict:
     """Time the configured model (or `model` on the configured runtime), save the calibration and re-plan."""
-    hw = hw or hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+    hw = hw or hardware.detect(config=config)
     ep = ensure_running(config)
     model = model or ep.model
     if not model or not ep.base_url:

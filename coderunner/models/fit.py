@@ -179,9 +179,17 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
             "license_link": link, "ok": ok, "ability": ability, "prior": prior, "axes": axes, "reasons": reasons}
 
 
+def untested(c: dict) -> bool:
+    """A model found on Hugging Face (discover.py) that this kind of machine has no sample-task results for."""
+    return bool(c.get("discovered")) and not c.get("tasks")
+
+
 def presets(hw: Hardware, ranked: list[dict]) -> list[dict]:
     """Plain-English Fast / Balanced / Smartest presets selected from viable ranked candidates."""
     viable = [c for c in ranked if c.get("ok")]
+    # A model found on Hugging Face is a preset only once sample tasks have run it here (an 18 GB Mac's Fast
+    # card was "Sentiment Analysis 7B"); it stays in the full list.
+    viable = [c for c in viable if not untested(c)] or viable
     if not viable:
         return []
     balanced = viable[0]
@@ -236,22 +244,29 @@ def _order_by_rank(c: dict) -> tuple:
     return (c["fit"] != "good", c["license"] != "allow", c["rank"], not c["vision"])
 
 
+def tier_default_first(hw: Hardware, ranked: list[dict]) -> list[dict]:
+    """Viable chat candidates, best first, with the Apple RAM tier's own default moved to the front when it
+    fits well (else when it fits at all), unless this machine has measured sample-task results that put
+    another model ahead: those still decide. manager._ranked sorts again after adding other runtimes and
+    discovered models, so it calls this too, or the 8 GB default lost to a better-fitting Bonsai 2 4B."""
+    if not (hw.gpu == "apple" and hw.ram_gb > 0) or any(c.get("tasks") for c in ranked):
+        return ranked
+    wanted = hardware.ram_tier(hw.ram_gb).get("default_chat") or ()
+    # A good fit first, then the most context (an 8 GB Mac gives the full 4B only 8K and the compact 16K).
+    choices = [c for c in ranked if c["id"] in wanted and c.get("ok", True)]
+    pick = min(choices, key=lambda c: (c["fit"] != "good", -c["ctx"], wanted.index(c["id"])), default=None)
+    if pick is None:
+        return ranked
+    return [pick] + [c for c in ranked if c is not pick]
+
+
 def recommend(hw: Hardware, config, role: str = "chat", runtime: str | None = None,
               include_rejected: bool = False) -> list[dict]:
     """Ranked candidates for a role. Viable ones come first; rejected ones only on request."""
     found = [candidate(e, hw, config, role, runtime) for e in catalog.by_role(role)]
     ranked = sorted((c for c in found if c["ok"]), key=_order if role == "chat" else _order_by_rank)
-    if role == "chat" and hw.gpu == "apple" and hw.ram_gb > 0:
-        # A tier's own default leads when it fits well (else when it fits at all), unless this machine has
-        # measured sample-task results that put another model ahead: those still decide.
-        measured = any(c.get("tasks") for c in ranked)
-        wanted = hardware.ram_tier(hw.ram_gb).get("default_chat") or ()
-        # A good fit first, then the most context (an 8 GB Mac gives the full 4B only 8K and the compact 16K).
-        choices = [c for c in ranked if c["id"] in wanted]
-        pick = min(choices, key=lambda c: (c["fit"] != "good", -c["ctx"], wanted.index(c["id"])), default=None)
-        if pick is not None and not measured:
-            ranked.remove(pick)
-            ranked.insert(0, pick)
+    if role == "chat":
+        ranked = tier_default_first(hw, ranked)
     if include_rejected:
         ranked += sorted((c for c in found if not c["ok"]), key=lambda c: c["rank"])
     return ranked

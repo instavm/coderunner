@@ -46,6 +46,7 @@ DEFAULTS: dict[str, Any] = {
         "embedding_media": "",       # with Core ML: the Ollama build that embeds pictures and sound (setup sets it)
         "embedding_media_url": "",
         "discover": True,            # also consider recent models found on Hugging Face (verified on device)
+        "prism": False,              # also rank models on Prism ML's llama.cpp fork; an installed Prism build counts as yes
         "guard": "",                 # decision model screening untrusted text; empty: models.decision
         "decision": "",              # decision model judging committing browser steps; empty: the chat model
         "decision_api": "",          # systemone (Ollama decision models) | chat; empty: chosen automatically

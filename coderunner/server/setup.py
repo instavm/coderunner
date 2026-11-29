@@ -204,26 +204,46 @@ class SetupJob(Job):
     def plan(self, model: str | None = None) -> dict:
         """What the app shows before setup starts: this computer, how fast it will be, the model for each job,
         what will be downloaded, where to, and what that leaves on the disk. Slow the first time in a day (model
-        discovery). `model` is the owner's choice among the models that fit; anything else is the plan's own."""
+        discovery). `model` is the owner's choice among the models that fit; anything else is the plan's own.
+        With no `model` and a best model the disk has no room for, the best one that fits is shown instead and
+        `disk_pick` says what freeing space would allow; naming the bigger one shows it as it is."""
         from ..models import manager
         from ..models.runtimes import models_dir
         planned = self._plan(self.config)
-        ranked = [c for c in (planned.get("model"), *planned.get("alternatives", [])) if c][:CHOICES]
+        viable = [c for c in (planned.get("model"), *planned.get("alternatives", [])) if c]
+        ranked = viable[:CHOICES]
         recommended = ranked[0]["id"] if ranked else ""
         chosen = next((c for c in ranked if c["id"] == model), None)
         if chosen is not None and chosen["id"] != recommended:
             planned = {**planned, "model": chosen, "alternatives": [c for c in ranked if c is not chosen]}
         items = manager.downloads(self.config, planned)
         roles = self._roles(planned, items)
+        room, free, floor = manager._room_gb(self.config)
+        disk_pick = None
+        if not model and viable and self._total(items) > room:
+            # The best model does not fit the disk and the owner has not chosen one: offer the best that does.
+            # Setup from the app stops at a download the disk has no room for (an 18 GB Mac with 12.9 GB free was
+            # shown Bonsai 2.5 27B, a disabled button and a note that setup would pick a smaller model).
+            voice_gb = sum(item["gb"] or 0 for item in items if item["what"].startswith("voice model"))
+            for cand in viable[1:]:
+                trial = {**planned, "model": cand, "alternatives": [c for c in viable if c is not cand]}
+                if self._total(manager.downloads(self.config, trial)) + voice_gb <= room:
+                    disk_pick = {"wanted": viable[0]["id"], "wanted_name": manager.pretty(viable[0]["id"]),
+                                 "free_more_gb": round(self._total(items) - room, 1)}
+                    planned, recommended = trial, cand["id"]
+                    if cand not in ranked:
+                        ranked = ranked[:CHOICES - 1] + [cand]
+                    items = manager.downloads(self.config, planned)
+                    roles = self._roles(planned, items)
+                    break
         for item in items:
             item["label"] = _download_label(item["what"])
-        room, free, floor = manager._room_gb(self.config)
         model, hw = planned.get("model"), planned["hardware"]
         # What is free at this moment, beside what fits the machine: said before anything is started.
         now = manager.hardware.available_gb(hw.get("ram_gb") or 0) if model and model.get("runtime") in manager.LOCAL else None
         swap = manager.hardware.swap_used_gb() if sys.platform == "darwin" else None
         need = float((model or {}).get("need_gb") or 0)
-        total = round(sum(item["gb"] or 0 for item in items), 2)
+        total = self._total(items)
         presets = merge_presets(planned.get("presets") or [])
         summary = {
             "hardware": {"chip": hw.get("chip") or "unknown chip", "ram_gb": round(hw.get("ram_gb") or 0),
@@ -254,7 +274,11 @@ class SetupJob(Job):
             "choices": [{"id": c["id"], "name": manager.pretty(c["id"]), "step_s": c.get("step_s"),
                          "vision": c.get("vision"), "need_gb": c.get("need_gb"),
                          "download_gb": self._model_download(c)} for c in ranked] if len(ranked) > 1 else [],
-            "notes": [n for n in planned.get("notes", []) if "sudo sysctl" not in n],
+            # The plan's "setup uses the best model that fits the disk" is true of `coderunner setup`, not of the app,
+            # which says what to do about the disk itself.
+            "notes": [n for n in planned.get("notes", []) if "sudo sysctl" not in n
+                      and not ((disk_pick or total > room) and manager.DISK_NOTE in n)],
+            "disk_pick": disk_pick,
             "downloads": items, "download_gb": total,
             "free_gb": round(free, 1), "room_gb": round(max(room, 0), 1), "floor_gb": floor,
             "after_gb": round(free - total, 1), "disk_gb": round(_disk_gb(models_dir(self.config)), 1),
@@ -264,6 +288,10 @@ class SetupJob(Job):
         with self._lock:
             self.planned = summary
         return summary
+
+    @staticmethod
+    def _total(items: list[dict]) -> float:
+        return round(sum(item["gb"] or 0 for item in items), 2)
 
     def _model_download(self, cand: dict) -> float | None:
         """GB still to fetch for this model alone (0: it is here; None: the catalog has no size for it)."""
@@ -306,7 +334,8 @@ class SetupJob(Job):
             roles.append(self._voice(items))
         pick = planned.get("decision")
         roles.append({"key": "checker", "short": "Safety check", "job": "Checks each step before it pays, books, sends or deletes",
-                      "model": manager.pretty(pick["id"]) if pick else "The planning model", "on": "Ollama" if pick else "",
+                      "model": manager.pretty(pick["id"]) if pick else "The planning model",
+                      "on": where.get(pick.get("runtime") or "ollama", "this computer") if pick else "",
                       "download_gb": sizes.get(pick["id"], 0) if pick else 0, "shared": not pick})
         return [role for role in roles if role]
 

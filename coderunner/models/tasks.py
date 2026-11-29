@@ -320,7 +320,7 @@ async def run(config, names: list[str] | None = None, visible: bool = False,
     from . import manager, remote
 
     tasks = [t for t in TASKS if not names or t.name in names]
-    hw = hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+    hw = hardware.detect(config=config)
     chosen = remote.active(config)
     if not chosen and (config.get("models.remote") or {}).get("provider") == remote.PROVIDER:
         return {"ok": False, "error": "The Claude benchmark requires the configured Anthropic key."}

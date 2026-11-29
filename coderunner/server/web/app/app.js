@@ -2583,8 +2583,9 @@ function renderPlan(plan, problem) {
   }
 
   const own = plan.recommended && plan.model.id !== plan.recommended;      // the owner chose another model
+  // Without a choice of the owner's, the plan is made afresh (a new folder may have room for a bigger model).
   const replan = async (extra) => {
-    try { renderPlan(await api("/api/setup", {method: "POST", body: JSON.stringify({model: plan.model.id, ...extra})})); }
+    try { renderPlan(await api("/api/setup", {method: "POST", body: JSON.stringify({model: own ? plan.model.id : "", ...extra})})); }
     catch (err) { renderPlan(plan, err.message); }
   };
   // Plain-English Fast / Balanced / Smartest presets (zero jargon)
@@ -2659,6 +2660,10 @@ function renderPlan(plan, problem) {
                                             `Free ${gb(plan.download_gb - plan.room_gb)} or keep the models on another disk.`));
   }
   card.appendChild(disk);
+  if (plan.disk_pick) {                   // the best model for this Mac needs more free space than there is
+    card.appendChild(el("p", "setup-note", `${plan.disk_pick.wanted_name} suits ${here} better. ` +
+                                           `Free ${gb(plan.disk_pick.free_more_gb)} to use it.`));
+  }
 
   if (plan.memory?.short) {
     card.appendChild(el("p", "setup-note", `${plan.model.name} needs ${gb(plan.memory.need_gb)} of memory and ` +
@@ -2666,7 +2671,8 @@ function renderPlan(plan, problem) {
   }
   for (const note of plan.notes) card.appendChild(el("p", "setup-note", note));
   const go = setupButton(plan.downloads.length ? "Download and set up" : "Set up", async () => {
-    await api("/api/setup", {method: "POST", body: JSON.stringify({action: "start", model: own ? plan.model.id : ""})})
+    // A model shown because the best one does not fit the disk is named: setup would otherwise take the best.
+    await api("/api/setup", {method: "POST", body: JSON.stringify({action: "start", model: own || plan.disk_pick ? plan.model.id : ""})})
       .catch(() => {});                                                                             // 409: one is running
     watchSetup();
   });

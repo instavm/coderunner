@@ -50,6 +50,10 @@ class TempHome(unittest.TestCase):
         llama = mock.patch.object(manager, "_chat_on_llama", return_value=False)
         llama.start()
         self.addCleanup(llama.stop)
+        # Pulling for llama.cpp installs its pinned build where CodeRunner has none: never from a test.
+        offline = mock.patch.object(runtimes, "install_llama_release", side_effect=RuntimeError("no network in tests"))
+        offline.start()
+        self.addCleanup(offline.stop)
         # Setup fetches its own Ollama where none is installed, and skips downloads the disk has no room for:
         # tests about either turn it on, so the others neither download nor depend on this machine's disk.
         # ...nor on what happens to be open on it: free memory is unknown unless a test says how much there is.
@@ -1874,7 +1878,8 @@ class PrismTests(TempHome):
         real_prism = manager._prism
         with mock.patch.object(manager, "choose_runtime", side_effect=choose), \
                 mock.patch.object(manager, "_prism", side_effect=lambda c, h, rt: real_prism(c, h, rt) and prism):
-            with mock.patch.object(runtimes.PrismRuntime, "available", return_value=True):
+            # Prism is compared only once its build is here (an earlier setup installed it) or models.prism is on.
+            with mock.patch.object(runtimes.PrismRuntime, "binary", return_value="/prism/llama-server"):
                 cfg = self.config(runtime="prism")          # written by an earlier setup
                 ranked = manager.plan(cfg, hw=apple(18, "Apple M3 Pro", sandbox=1))
                 self.assertEqual(ranked["model"]["id"], "bonsai-2.5-27b")
@@ -1883,3 +1888,178 @@ class PrismTests(TempHome):
                 cfg.set("models.runtime_pinned", True)        # the owner's own choice
                 pinned = manager.plan(cfg, hw=apple(18, "Apple M3 Pro", sandbox=1))
                 self.assertNotIn("qwen3.5-9b", [c["id"] for c in pinned["alternatives"]])
+
+
+# ---- the first run: what the first screen offers is what setup does ----------------------
+
+def mac_with(config, ram_gb, chip):
+    """An Apple silicon Mac as every caller detects one: the sandbox reserve from the config (hardware.detect)."""
+    run = fake_run({"machdep.cpu.brand_string": chip + "\n", "hw.memsize": f"{int(ram_gb * GiB)}\n",
+                    "iogpu.wired_limit_mb": "0\n"})
+    return hardware.detect(config=config, run=run, system="Darwin", machine="arm64")
+
+
+def fake_llama_install(progress=None, **kw):
+    """install_llama_release without the network: the pinned build's server, where the real one unpacks it."""
+    folder = paths.assistant_dir() / "runtimes" / f"llama-{runtimes.LLAMA_RELEASE}" / "build" / "bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "llama-server").write_text("")
+    (folder / "llama-server").chmod(0o755)
+    return folder.parent.parent
+
+
+HOMEBREW = "/opt/homebrew/bin/llama-server"
+
+
+class FirstRunTests(TempHome):
+    def test_the_default_sandbox_reserve_is_the_tiers_on_small_macs_only(self):
+        cfg = self.config()                                     # sandbox.memory_gb unset: the default 2 GB
+        eight = mac_with(cfg, 8, "Apple M2")
+        self.assertEqual(eight.sandbox_memory_gb, 1.0)          # the 8 GB tier's own budget for its on-demand VM
+        # Larger Macs keep the budgets they had with the default 2 GB.
+        for ram, chip, budget in ((16, "Apple M3", 10.67), (18, "Apple M3 Pro", 12.0), (24, "Apple M4 Pro", 16.0),
+                                  (32, "Apple M2 Max", 24.0)):
+            with self.subTest(ram=ram):
+                self.assertAlmostEqual(mac_with(cfg, ram, chip).budget_gb, budget, places=2)
+                self.assertAlmostEqual(mac_with(cfg, ram, chip).budget_gb, apple(ram, chip, sandbox=2).budget_gb)
+        big = Config({"sandbox": {"memory_gb": 6}}, path=self.home / "big.json")
+        self.assertEqual(hardware.sandbox_reserve_gb(big, 64, True), 4.0)       # never more than the tier's
+        self.assertEqual(hardware.sandbox_reserve_gb(big, 64, False), 6.0)      # elsewhere the owner's value
+        self.assertEqual(hardware.sandbox_reserve_gb(None, 8, True), 1.0)
+        self.assertEqual(linux(64).sandbox_memory_gb, 4.0)                      # a number still sets it
+
+    def test_an_8_gb_mac_gets_qwen35_4b_with_the_default_config(self):
+        # Bonsai 2 4B fits better but passed 2 of 6 sample tasks against Qwen3.5-4B's 5, and sent a message on a
+        # draft-only request; manager.plan sorts again after fit.recommend, and kept the tier's default.
+        cfg = self.config()
+        for chip in ("Apple M1", "Apple M2"):
+            with self.subTest(chip=chip):
+                eight = mac_with(cfg, 8, chip)
+                self.assertEqual(fit.recommend(eight, cfg)[0]["id"], "qwen3.5-4b-compact")
+                with mock.patch.object(manager, "_chat_on_llama", return_value=True):
+                    planned = manager.plan(cfg, hw=eight)
+                self.assertEqual((planned["model"]["id"], planned["model"]["runtime"]), ("qwen3.5-4b-compact", "llama.cpp"))
+                self.assertIn("bonsai-2-4b", [c["id"] for c in planned["alternatives"]])
+
+    def test_prisms_build_is_used_only_when_the_owner_asked_for_it(self):
+        cfg = self.config()
+        sixteen = mac_with(cfg, 16, "Apple M4")
+        with mock.patch.object(manager, "_chat_on_llama", return_value=True):
+            # A build that could be downloaded is not a reason: it made Bonsai 2.5 27B Compact (32 s a step) the
+            # default here.
+            planned = manager.plan(cfg, hw=sixteen)
+            self.assertEqual((planned["model"]["id"], planned["model"]["runtime"]), ("qwen3.5-9b", "llama.cpp"))
+            self.assertNotIn("prism", [c.get("runtime") for c in [planned["model"], *planned["alternatives"]]])
+            self.assertIsNone(manager._prism(cfg, sixteen, runtimes.LlamaCppRuntime(cfg, hw=sixteen)))
+            # The owner's yes: models.prism, or a build an earlier setup installed.
+            asked = self.config(prism=True)
+            self.assertIsInstance(manager._prism(asked, sixteen, runtimes.LlamaCppRuntime(asked, hw=sixteen)),
+                                  runtimes.PrismRuntime)
+            with mock.patch.object(runtimes.PrismRuntime, "binary", return_value="/prism/llama-server"):
+                self.assertIsNotNone(manager._prism(cfg, sixteen, runtimes.LlamaCppRuntime(cfg, hw=sixteen)))
+            # --runtime prism goes through choose_runtime, and still works.
+            named = manager.plan(cfg, hw=sixteen, runtime="prism")
+            self.assertEqual(named["runtime"]["name"], "prism")
+            self.assertEqual(named["model"]["runtime"], "prism")
+
+    def test_the_downloads_listed_are_the_ones_setup_makes(self):
+        cfg = self.config()
+        mac = mac_with(cfg, 24, "Apple M4 Pro")
+        fetches_ollama = (mock.patch.object(runtimes.OllamaRuntime, "can_install", return_value=True),
+                          mock.patch.object(runtimes.OllamaRuntime, "binary", return_value=None),
+                          mock.patch.object(runtimes.OllamaRuntime, "available", return_value=True))
+        with mock.patch.object(manager, "_chat_on_llama", return_value=True), fetches_ollama[0], fetches_ollama[1], \
+                fetches_ollama[2]:
+            planned = manager.plan(cfg, hw=mac)
+            # The decision model is a llama.cpp judge here (_setup_decision): no Ollama, no embedding through it,
+            # though an Ollama is installed.
+            self.assertEqual((planned["decision"]["id"], planned["decision"]["runtime"]), ("judge-4b", "llama.cpp"))
+            self.assertIsNone(planned["embedding"])
+            whats = [item["what"] for item in manager.downloads(cfg, planned, mac)]
+            self.assertFalse([w for w in whats if "Ollama" in w], whats)
+            self.assertIn("decision model: judge-4b", whats)
+            # Whether the judge is here is its own runtime's to say (judge.json), not the chat model's.
+            judge = runtimes.JudgeRuntime(cfg)
+            weights = self.home / "judge.gguf"
+            weights.write_bytes(b"gguf")
+            judge._save({"models": {"judge-4b": {"model": str(weights)}}})
+            whats = [item["what"] for item in manager.downloads(cfg, planned, mac)]
+            self.assertNotIn("decision model: judge-4b", whats)
+            self.assertFalse(runtimes.LlamaCppRuntime(cfg).installed(catalog.get("judge-4b")))
+            # With Prism chosen beside CodeRunner's llama.cpp, setup still embeds on Core ML, not Ollama.
+            asked = self.config(prism=True)
+            self.assertIsNone(manager.plan(asked, hw=mac_with(asked, 16, "Apple M4"))["embedding"])
+            # Where Ollama is the main runtime, it embeds and judges, and is fetched when missing.
+        with mock.patch.object(runtimes.OllamaRuntime, "can_install", return_value=True), \
+                mock.patch.object(runtimes.OllamaRuntime, "binary", return_value=None):
+            on_ollama = manager.plan(cfg, hw=apple(48, "Apple M4 Pro", sandbox=1), runtime=FakeRuntime())
+            self.assertEqual(on_ollama["decision"]["runtime"], "ollama")
+            whats = [item["what"] for item in manager.downloads(cfg, on_ollama, apple(48, "Apple M4 Pro", sandbox=1))]
+            self.assertTrue(whats[0].startswith("Ollama "), whats)
+
+    def test_llama_cpps_pinned_build_replaces_one_on_path(self):
+        cfg = self.config()
+        rt, said = runtimes.LlamaCppRuntime(cfg), []
+        planned = {"model": {"id": "qwen3.5-9b", "runtime": "llama.cpp", "vision": True}}
+        with mock.patch.object(runtimes.shutil, "which", side_effect=lambda name: HOMEBREW if name == "llama-server" else None), \
+                mock.patch.object(runtimes.LlamaCppRuntime, "can_install", return_value=True):
+            self.assertEqual(rt.binary(), HOMEBREW)
+            self.assertFalse(rt.own_build())
+            # A Homebrew llama-server is no reason to skip the build the flags were tested with.
+            self.assertIn("llama.cpp", [i["what"] for i in manager.downloads(cfg, planned, apple(18))])
+            # It stands in only when the pinned build cannot be installed, and setup says so.
+            rt.ensure_build(said.append)
+            self.assertEqual(rt.binary(), HOMEBREW)
+            self.assertIn(f"llama.cpp's own build could not be installed (no network in tests); using {HOMEBREW}", said)
+            with mock.patch.object(runtimes, "install_llama_release", side_effect=fake_llama_install) as install:
+                fetched = []
+
+                class Registry:
+                    def fetch(self, url, dest, sha256, size=None, progress=None, parallel=None):
+                        fetched.append(url)
+                        pathlib.Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                        pathlib.Path(dest).write_bytes(b"gguf")
+                        return pathlib.Path(dest)
+
+                    def download(self, repo, file, dest, revision="main", sha256=None, size=None, progress=None):
+                        pathlib.Path(dest).write_bytes(b"mmproj")
+                        return pathlib.Path(dest)
+                rt.hub = Registry()
+                rt.pull(catalog.get("bonsai-2-27b"))
+                self.assertEqual(install.call_count, 1)
+                self.assertTrue(rt.own_build())
+                self.assertIn(f"llama-{runtimes.LLAMA_RELEASE}", rt.binary())
+                rt.pull(catalog.get("bonsai-2-27b"))                   # once is enough
+                self.assertEqual(install.call_count, 1)
+            self.assertNotIn("llama.cpp", [i["what"] for i in manager.downloads(cfg, planned, apple(18))])
+        # Where llama.cpp publishes no build, PATH's is used as before and nothing is listed for it.
+        other = runtimes.LlamaCppRuntime(self.config())
+        shutil.rmtree(paths.assistant_dir() / "runtimes")
+        with mock.patch.object(runtimes.shutil, "which", return_value=HOMEBREW), \
+                mock.patch.object(runtimes.LlamaCppRuntime, "can_install", return_value=False):
+            other.ensure_build(said.append)
+            self.assertEqual(other.binary(), HOMEBREW)
+            self.assertNotIn("llama.cpp", [i["what"] for i in manager.downloads(cfg, planned, apple(18))])
+
+    def test_an_untested_discovered_model_ranks_last_and_is_no_preset(self):
+        from coderunner.models import tasks
+        hw = apple(18, "Apple M3 Pro", sandbox=2)
+        entry = {**catalog.get("qwen3.5-9b"), "id": "hf-microsoft-sentiment-analysis-7b", "runtime": "llama.cpp",
+                 "rank": 99, "params_b": 7.0}
+        found = manager._ranked(hw, self.config(), FakeLlama(), None, [entry])
+        viable = [c for c in found if c["ok"]]
+        self.assertTrue(viable[-1]["discovered"] and viable[-1]["id"] == entry["id"])
+        self.assertFalse(viable[0].get("discovered"))
+        # Even where it would be quickest, it is not offered as Fast until tested here.
+        quick = {**viable[-1], "step_s": 1.0, "ability": 2.0}
+        self.assertNotIn(entry["id"], [p["model"] for p in fit.presets(hw, [viable[0], quick])])
+        tasks.save({"suite": tasks.SUITE, "date": "2026-11-29", "machine": bench.fingerprint(hw), "model": entry["id"],
+                    "runtime": "llama.cpp", "runtime_version": "", "build": entry["id"], "passed": 6, "total": 6,
+                    "seconds": 300.0, "median_request_s": 3.0, "slowed": False,
+                    "tasks": [{"name": t.name, "passed": True, "seconds": 50.0} for t in tasks.TASKS]})
+        tested = [c for c in manager._ranked(hw, self.config(), FakeLlama(), None, [entry]) if c["ok"]]
+        # Tested here, it ranks as a catalog model would: ahead of those it beats.
+        ids = [c["id"] for c in tested]
+        self.assertEqual(ids, [c["id"] for c in sorted(tested, key=fit._order)])
+        self.assertLess(ids.index(entry["id"]), ids.index("qwen3.5-4b"))
+        self.assertIn(entry["id"], [p["model"] for p in fit.presets(hw, tested)])

@@ -104,7 +104,7 @@ def estimate_stack_memory(spec: StackSpec, hw: hardware.Hardware, config=None) -
 
 def stack_from_config(config, hw: hardware.Hardware | None = None) -> StackSpec:
     """Build a StackSpec reflecting the currently configured CodeRunner install."""
-    hw = hw or hardware.detect(float(config.get("sandbox.memory_gb") or 2))
+    hw = hw or hardware.detect(config=config)
     remote = config.get("models.remote") or {}
     if remote.get("provider"):
         model = remote.get("model") or config.get("models.chat") or ""
@@ -138,7 +138,7 @@ def stack_from_config(config, hw: hardware.Hardware | None = None) -> StackSpec:
         driver_mode=drv_mode,
         decision=dec,
         embedding="coreml" if config.get("models.embedding_runtime") != "gpu" else "gpu",
-        sandbox_memory_gb=float(config.get("sandbox.memory_gb") or 2),
+        sandbox_memory_gb=hw.sandbox_memory_gb,
     )
 
 
