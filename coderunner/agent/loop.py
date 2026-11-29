@@ -1681,6 +1681,8 @@ class Agent:
                             ctx.emit({"type": "activity", "event": "agent.verify", "reason": "Verified accuracy, links & completeness"})
                 except LLMError:
                     pass
+            if read_pages:
+                final += verify.sources_line(text, final, verified_pages, min_chars_for_links=LINKS_MIN_CHARS)
         final = without_meta(final)
         ctx.incomplete = ran_out or bool(UNDONE.search(final))
         if ctx.events is not None:
