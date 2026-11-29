@@ -584,7 +584,11 @@ async def run(args) -> dict:
         claude = Claude(remote.key(), args.model or remote.DEFAULT)
         judge = DecisionModel(claude.base_url, claude.model, api="chat", claude=claude)
     else:
-        judge = DecisionModel(args.target, args.model, api=args.judge, timeout=120)
+        judge = DecisionModel(args.target, args.model, api=args.judge, timeout=120,
+                              api_key=__import__("os").environ.get("CODERUNNER_MODEL_API_KEY", ""))
+        slot = __import__("os").environ.get("JUDGE_SLOT")
+        if slot:                                 # a shared server: keep to the judge's own slot
+            judge.slot = int(slot)
     question, criteria = PROMPTS[args.prompt]
     sets = {"synthetic": SYNTHETIC, "real": REAL, "heldout": HELDOUT, "driver": DRIVER}
     examples = () if args.examples == "off" else COMMIT_EXAMPLES
