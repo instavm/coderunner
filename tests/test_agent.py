@@ -1036,6 +1036,24 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((llm.think_kwargs, llm.steady_thinking), ({}, True))
         await llm.aclose()
 
+    async def test_a_template_that_reads_only_the_effort_keeps_a_task_to_one_reasoning_setting(self):
+        # Inkling's template ignores enable_thinking and writes the effort as a system line after the system
+        # prompt; a step without reasoning sends reasoning_effort "none", so every switch re-read the task.
+        def handler(request):
+            body = json.loads(request.content)
+            if request.url.path != "/apply-template":
+                return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+            effort = body.get("reasoning_effort") or (body.get("chat_template_kwargs") or {}).get("reasoning_effort")
+            level = {"none": "0", "low": "0.3", "medium": "0.6", "high": "0.8"}.get(effort, "0.9")
+            user = body["messages"][-1]["content"]
+            return httpx.Response(200, json={"prompt": f"<|system|>tools<|system|>S<|system|>Thinking effort level: "
+                                                       f"{level}<|user|>{user}"})
+        llm = LLM("http://127.0.0.1:9/v1", "test")
+        llm._client = httpx.AsyncClient(base_url=llm.base_url, transport=httpx.MockTransport(handler))
+        await llm.settle_thinking()
+        self.assertEqual((llm.think_kwargs, llm.steady_thinking), ({}, True))
+        await llm.aclose()
+
     async def test_a_run_at_its_step_budget_posts_an_interim_answer_and_carries_on_for_three_budgets_at_most(self):
         from coderunner.agent import loop as loop_module
         step = tool_call("run_python", {"code": "print(1)"})

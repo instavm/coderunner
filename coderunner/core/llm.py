@@ -203,8 +203,9 @@ class LLM:
             await self.keeper.before_side(slot)
 
     async def settle_thinking(self) -> None:
-        """Some chat templates write the reasoning setting at the top of the system prompt (Bonsai's: "Reasoning
-        effort is set to xhigh…" with reasoning on, nothing with it off), so a step with reasoning after one
+        """Some chat templates write the reasoning setting near the top of the prompt (Bonsai's: "Reasoning
+        effort is set to xhigh…" with reasoning on, nothing with it off; Inkling's: "Thinking effort level: 0.9"
+        after the system prompt, whatever enable_thinking says), so a step with reasoning after one
         without read the whole conversation again: about 40 s at 20,000 tokens on the owner's server, twice for
         every failed step. The template is rendered both ways (llama.cpp's /apply-template); where the prompts
         differ, a reasoning effort that renders like reasoning off is used, or else steady_thinking is set.
@@ -217,14 +218,17 @@ class LLM:
         tool = [{"type": "function", "function": {"name": "f", "description": "d",
                                                   "parameters": {"type": "object", "properties": {}}}}]
 
-        async def head(kwargs: dict) -> str | None:
-            body = {"messages": probe, "tools": tool, **({"chat_template_kwargs": kwargs} if kwargs else {})}
+        async def head(kwargs: dict, **top: Any) -> str | None:
+            body = {"messages": probe, "tools": tool, **top, **({"chat_template_kwargs": kwargs} if kwargs else {})}
             response = await self._client.post(f"{root}/apply-template", json=body, timeout=10)
             prompt = str(response.json().get("prompt") or "") if response.status_code == 200 else ""
             return prompt[:prompt.find(MARK)] if MARK in prompt else None
 
         try:
-            off = await head({"enable_thinking": False})
+            # Rendered as a step without reasoning is sent (_chat): the top-level effort counts too. Inkling's
+            # template ignores enable_thinking and writes "Thinking effort level" from the effort after the system
+            # prompt, so a check of enable_thinking alone found no change while every switch re-read the task.
+            off = await head({"enable_thinking": False}, reasoning_effort="none")
             if off is None:
                 return
             for kwargs in ({}, *({"reasoning_effort": effort} for effort in EFFORTS)):
