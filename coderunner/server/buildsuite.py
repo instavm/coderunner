@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import io
 import json
+import socket
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
@@ -23,7 +24,10 @@ from urllib.parse import urlsplit
 PORTS = range(8701, 8708)
 FOLDER = "/root/bench-build"
 SETTLE_S = 20                       # how long a server that the task left running may take to answer
-_host = "localhost"                  # where the browser reaches the sandbox: set by prepare()
+# Where the browser reaches the sandbox, set by prepare(): 127.0.0.1 when the browser runs on the sandbox's own
+# desktop, else the sandbox's IP address. Never "localhost" or a .local name: browser.block has both by default
+# (a block wins over browser.allow), so the run adds only this address to browser.allow and blocks nothing less.
+_host = "127.0.0.1"
 
 
 def address(port: int) -> str:
@@ -32,7 +36,7 @@ def address(port: int) -> str:
 
 def hosts() -> list[str]:
     """What browser.allow needs for the run: the sandbox's own address as the browser sees it."""
-    return sorted({_host, "localhost", "127.0.0.1"})
+    return [_host]
 
 
 @dataclass
@@ -417,8 +421,14 @@ async def prepare(svc, mode: str) -> str:
     """Free the set's ports, put a fresh copy of the seeded files in place, and learn where the browser reaches
     the sandbox (its own localhost when the browser runs on the sandbox's desktop). Returns "" or a problem."""
     global _host
-    _host = "localhost" if mode == "computer" else (urlsplit(getattr(svc.sandbox, "base_url", "")).hostname
-                                                  or "localhost")
+    if mode == "computer":
+        _host = "127.0.0.1"
+    else:
+        name = urlsplit(getattr(svc.sandbox, "base_url", "")).hostname or "127.0.0.1"
+        try:
+            _host = socket.gethostbyname(name)
+        except OSError:
+            return f"the sandbox's address ({name}) could not be found"
     lines = [_free_ports(), f"rm -rf {FOLDER} && mkdir -p {FOLDER}"]
     for path, text in (item for task in TASKS for item in task.seeds.items()):
         encoded = base64.b64encode(text.encode()).decode()
