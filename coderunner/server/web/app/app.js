@@ -1774,7 +1774,7 @@ async function toggleSpeakTasks() {
 drawSpeakToggle();
 $("speakToggle").onclick = () => toggleSpeakTasks();
 
-document.querySelectorAll(".example").forEach((b) => b.onclick = () => { $("input").value = b.textContent; grow(); $("input").focus(); });
+refreshStarters();         // the tested starters from the first paint, not only after "New task"
 $("newTask").onclick = () => openConversation(null);
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); openConversation(null); }
