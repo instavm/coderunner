@@ -137,6 +137,7 @@ class DecisionModel:
         self._prepared = False
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = httpx.AsyncClient(timeout=timeout, headers=headers, trust_env=False, transport=transport)
+        self._prefill_ok: bool | None = None    # llama.cpp's /apply-template and /completion answered (None: untried)
 
     @classmethod
     def from_config(cls, config, *, base_url: str = "", api_key: str = "", model: str = "",
@@ -209,6 +210,15 @@ class DecisionModel:
                 await planner.side_request(self.slot)
             except Exception:       # keeping the task's slot is a saving, never a reason for a judgement to fail
                 pass
+        messages = [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
+                    *shown, {"role": "user", "content": json.dumps({"state": state})}]
+        if self._prefill_ok is not False:
+            letter_given = await self._prefilled(messages)
+            if letter_given is not None:
+                text = letter_given.strip().strip('"\'*.` ')
+                if text[:1] not in labels:
+                    raise ValueError(f"model answered {text[:20]!r}")
+                return 1.0 if labels[text[:1]] in positive else 0.0
         # A plain letter, not JSON: forcing a quote as the first token skewed a model's choice in testing.
         async def answer(room: int) -> dict:
             response = await self._client.post(f"{self.base_url}/chat/completions", json={
@@ -230,6 +240,36 @@ class DecisionModel:
         if text[:1] not in labels or (len(text) > 1 and text[1].isalnum()):
             raise ValueError(f"model answered {text[:20]!r}")
         return 1.0 if labels[text[:1]] in positive else 0.0
+
+    async def _prefilled(self, messages: list[dict]) -> str | None:
+        """The first token of the answer with the model's answer already opened, on a llama.cpp server: the
+        template is rendered with a stand-in reply to learn how this model starts one, and that opening is put
+        in the prompt, so a model that reasons whatever it is told (Inkling 2 Mini, 17-19 s and sometimes no
+        letter at all through chat) gives its letter at once, in about a second. None where the server cannot."""
+        root = self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
+        kwargs = {"chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "none"}}
+        try:
+            base = await self._client.post(f"{root}/apply-template", json={"messages": messages, **kwargs})
+            full = await self._client.post(f"{root}/apply-template", json={
+                "messages": [*messages, {"role": "assistant", "content": "X"}], **kwargs})
+            if base.status_code != 200 or full.status_code != 200:
+                self._prefill_ok = False
+                return None
+            head, whole = base.json().get("prompt") or "", full.json().get("prompt") or ""
+            if not head or not whole.startswith(head) or "X" not in whole[len(head):]:
+                self._prefill_ok = False
+                return None
+            opening = whole[len(head):whole.rindex("X")]
+            done = await self._client.post(f"{root}/completion", json={
+                "prompt": head + opening, "n_predict": 1, "temperature": 0, "cache_prompt": True,
+                **({"id_slot": self.slot} if self.slot is not None else {})})
+            if done.status_code != 200:
+                self._prefill_ok = False
+                return None
+        except (httpx.HTTPError, ValueError):
+            return None                 # a busy or unreachable server: the chat request below tries as before
+        self._prefill_ok = True
+        return str(done.json().get("content") or "")
 
     async def aclose(self) -> None:
         await self._client.aclose()
