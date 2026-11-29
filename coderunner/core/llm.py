@@ -16,6 +16,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from .text import clean
+
 THINK = re.compile(r"<think>.*?</think>\s*", re.S)
 MARK = "QZX7"                               # where the probe's request sits in a rendered prompt
 EFFORTS = ("medium", "high", "low")         # reasoning efforts tried for one that renders like reasoning off
@@ -304,7 +306,7 @@ class LLM:
                                    "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
                                    **({"id_slot": slot} if slot is not None else {})}
         try:
-            response = await self._client.post("/chat/completions", json=payload, timeout=timeout)
+            response = await self._client.post("/chat/completions", json=clean(payload), timeout=timeout)
         except httpx.HTTPError as exc:
             raise LLMError(f"Model runtime at {self.base_url} is unreachable: {type(exc).__name__}") from exc
         if response.status_code >= 400:
@@ -331,6 +333,7 @@ class LLM:
         return response
 
     async def _send(self, payload: dict) -> httpx.Response:
+        payload = clean(payload)            # half an emoji cut from a page cannot be encoded: core/text.py
         try:
             return await self._client.post("/chat/completions", json=payload)
         except httpx.RemoteProtocolError:

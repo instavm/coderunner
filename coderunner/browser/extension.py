@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 from ..core import paths
 from .cdp import CDPError, CDPPipe
+from ..core.text import loads_clean
 
 HOST_NAME = "com.coderunner.browser"
 EXTENSION_ID = "glpfnkaafpjpikcbbgopomgpbekfamak"     # fixed by the "key" in extension/manifest.json
@@ -191,7 +192,7 @@ async def read_frame(reader: asyncio.StreamReader) -> Any:
     size = FRAME.unpack(header)[0]
     if size > MAX_FRAME:
         raise ValueError("frame too large")
-    return json.loads(await reader.readexactly(size))
+    return loads_clean(await reader.readexactly(size), json.loads)
 
 
 def encode(message: dict) -> bytes:

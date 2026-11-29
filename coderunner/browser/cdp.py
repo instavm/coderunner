@@ -16,6 +16,8 @@ import logging
 import os
 from typing import Any, Callable, Protocol
 
+from ..core.text import loads_clean
+
 log = logging.getLogger(__name__)
 
 
@@ -49,7 +51,7 @@ class _FrameReader(asyncio.Protocol):
             del self._buf[:end + 1]
             self._scan = 0
             try:
-                message = json.loads(frame)
+                message = loads_clean(frame, json.loads)
             except ValueError:
                 log.warning("dropping malformed CDP frame")
                 continue

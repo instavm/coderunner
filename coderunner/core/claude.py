@@ -20,6 +20,7 @@ import time
 from typing import Any
 
 from .llm import LLMError
+from .text import clean
 
 log = logging.getLogger("coderunner")
 MODEL = "claude-haiku-5-5"
@@ -178,7 +179,7 @@ class Claude:
     async def _create(self, request: dict):
         sdk = self._sdk
         try:
-            reply = await self._client.messages.create(**request)
+            reply = await self._client.messages.create(**clean(request))     # see core/text.py
             usage = reply.usage
             self.last = {"model": reply.model, "request_id": getattr(reply, "_request_id", None)}
             # What answered and what it cost, never what was said.

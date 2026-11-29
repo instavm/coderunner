@@ -15,6 +15,7 @@ import logging
 from typing import Callable
 
 from .cdp import CDPError, CDPPipe
+from ..core.text import loads_clean
 
 log = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ class WebSocketTransport:
             try:
                 async for frame in self.socket:
                     try:
-                        on_message(json.loads(frame))
+                        on_message(loads_clean(frame, json.loads))
                     except ValueError:
                         log.warning("dropping malformed CDP frame from the sandbox")
             except Exception as exc:          # closed by the sandbox, or the VM went away
