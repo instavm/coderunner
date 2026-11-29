@@ -328,7 +328,9 @@ class FitTests(TempHome):
             with self.subTest(chip=chip):
                 picks = fit.recommend(apple(8, chip, sandbox=1), self.config())
                 self.assertTrue(picks)
-                self.assertIn(picks[0]["id"], ("bonsai-2-4b", "bonsai-2-9b", "qwen3.5-4b-compact"))
+                # The tier's default: Qwen3.5-4B, here its compact quant, which keeps 16K of context.
+                self.assertEqual(picks[0]["id"], "qwen3.5-4b-compact")
+                self.assertIn("bonsai-2-4b", [c["id"] for c in picks])          # still offered, not the default
                 # Under a tighter 1.5 GB sandbox budget, qwen3.5-4b-compact drops its vision projector to still fit.
                 tight_picks = fit.recommend(apple(8, chip, sandbox=1.5), self.config())
                 compact = next(c for c in tight_picks if c["id"] == "qwen3.5-4b-compact")

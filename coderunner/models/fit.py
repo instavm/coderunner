@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 
-from . import catalog, evidence, licenses
+from . import catalog, hardware, evidence, licenses
 from .hardware import READ_PER_BANDWIDTH, GiB, Hardware, cpu_budget
 
 GB = 1e9 / GiB                  # decimal GB (artifact sizes) -> GiB (budgets)
@@ -241,6 +241,17 @@ def recommend(hw: Hardware, config, role: str = "chat", runtime: str | None = No
     """Ranked candidates for a role. Viable ones come first; rejected ones only on request."""
     found = [candidate(e, hw, config, role, runtime) for e in catalog.by_role(role)]
     ranked = sorted((c for c in found if c["ok"]), key=_order if role == "chat" else _order_by_rank)
+    if role == "chat" and hw.gpu == "apple" and hw.ram_gb > 0:
+        # A tier's own default leads when it fits well (else when it fits at all), unless this machine has
+        # measured sample-task results that put another model ahead: those still decide.
+        measured = any(c.get("tasks") for c in ranked)
+        wanted = hardware.ram_tier(hw.ram_gb).get("default_chat") or ()
+        # A good fit first, then the most context (an 8 GB Mac gives the full 4B only 8K and the compact 16K).
+        choices = [c for c in ranked if c["id"] in wanted]
+        pick = min(choices, key=lambda c: (c["fit"] != "good", -c["ctx"], wanted.index(c["id"])), default=None)
+        if pick is not None and not measured:
+            ranked.remove(pick)
+            ranked.insert(0, pick)
     if include_rejected:
         ranked += sorted((c for c in found if not c["ok"]), key=lambda c: c["rank"])
     return ranked

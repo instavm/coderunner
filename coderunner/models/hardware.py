@@ -125,7 +125,10 @@ def apple_budget(ram_gb: float, gpu_limit_gb: float, sandbox_gb: float, ane_gb: 
 
 # Unified RAM tier profiles for Apple Silicon (8 GB through 512 GB).
 APPLE_TIERS: tuple[dict, ...] = (
-    {"min_gb": 0,   "tier_gb": 8,   "label": "8 GB",   "target_ctx": 16384,  "parallel_tasks": 1, "sandbox_gb": 1.0, "sandbox_on_demand": True,  "driver_mode": "off",         "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
+    # Qwen3.5-4B (or its compact quant where the full one is tight) is the 8 GB default: on the six sample tasks
+    # it passed 5 against Bonsai 2 4B's 2, and Bonsai sent a message on a draft-only request (29 Nov 2026).
+    {"min_gb": 0,   "tier_gb": 8,   "label": "8 GB",   "target_ctx": 16384,  "parallel_tasks": 1, "sandbox_gb": 1.0, "sandbox_on_demand": True,  "driver_mode": "off",         "dedicated_judge": False, "dual_resident": False, "no_mmap": False,
+     "default_chat": ("qwen3.5-4b", "qwen3.5-4b-compact")},
     {"min_gb": 14,  "tier_gb": 16,  "label": "16 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 1.5, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
     {"min_gb": 17,  "tier_gb": 18,  "label": "18 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
     {"min_gb": 22,  "tier_gb": 24,  "label": "24 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": False, "no_mmap": False},
