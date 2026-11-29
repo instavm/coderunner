@@ -233,6 +233,36 @@ console.log(JSON.stringify([
             with self.assertRaisesRegex(RuntimeError, "no build for this platform"):
                 appshell.install()
 
+    def test_a_download_that_fails_or_is_interrupted_says_so_plainly_and_leaves_no_partial_file(self):
+        class Dropped:
+            def __init__(self, error):
+                self.error = error
+
+            def __enter__(self):
+                return self
+
+            def raise_for_status(self):
+                pass
+
+            def iter_bytes(self, size):
+                yield b"half of it"
+                raise self.error
+
+            def __exit__(self, *exc):
+                return False
+
+        for error in (appshell.httpx.ConnectError("offline"), OSError("broken pipe")):
+            with mock.patch.object(appshell, "build", return_value=("darwin-arm64", "0" * 64)), \
+                    mock.patch.object(appshell.httpx, "stream", return_value=Dropped(error)):
+                with self.assertRaisesRegex(RuntimeError, r"could not be downloaded.*run `coderunner app` again"):
+                    appshell.install()
+            self.assertEqual(list(appshell.managed_dir().iterdir()), [])
+        with mock.patch.object(appshell, "build", return_value=("darwin-arm64", "0" * 64)), \
+                mock.patch.object(appshell.httpx, "stream", return_value=Dropped(KeyboardInterrupt())):
+            with self.assertRaises(KeyboardInterrupt):
+                appshell.install()
+        self.assertEqual(list(appshell.managed_dir().iterdir()), [])
+
     def test_the_app_opens_on_this_home_in_a_process_of_its_own(self):
         binary = self.fake_electron(appshell.managed_dir())
         with mock.patch.object(appshell.subprocess, "Popen") as popen, \

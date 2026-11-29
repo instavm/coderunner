@@ -8,6 +8,7 @@ CODERUNNER_HOME/runtime. Opening the app therefore needs no Node.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -101,13 +102,24 @@ def install(progress: Callable[[str], None] | None = None) -> str:
     if progress:
         progress(f"downloading Electron {ELECTRON} for the app (about 120 MB, once)")
     digest = hashlib.sha256()
-    with httpx.stream("GET", f"https://github.com/electron/electron/releases/download/v{ELECTRON}/{name}",
-                      follow_redirects=True, timeout=httpx.Timeout(30, read=300)) as response:
-        response.raise_for_status()
-        with open(archive, "wb") as handle:
-            for chunk in response.iter_bytes(1 << 20):
-                handle.write(chunk)
-                digest.update(chunk)
+    try:
+        with httpx.stream("GET", f"https://github.com/electron/electron/releases/download/v{ELECTRON}/{name}",
+                          follow_redirects=True, timeout=httpx.Timeout(30, read=300)) as response:
+            response.raise_for_status()
+            with open(archive, "wb") as handle:
+                for chunk in response.iter_bytes(1 << 20):
+                    handle.write(chunk)
+                    digest.update(chunk)
+    except (httpx.HTTPError, OSError) as exc:
+        archive.unlink(missing_ok=True)         # a half file would only be in the way of the next run
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            raise RuntimeError("There is not enough free disk space for the app (about 120 MB). "
+                               "Free some space and run `coderunner app` again.") from exc
+        raise RuntimeError("The app could not be downloaded (about 120 MB, once). "
+                           "Check the connection and run `coderunner app` again.") from exc
+    except BaseException:                       # interrupted with Ctrl-C
+        archive.unlink(missing_ok=True)
+        raise
     if digest.hexdigest() != sha256:
         archive.unlink()
         raise RuntimeError(f"{name} does not match its published checksum")

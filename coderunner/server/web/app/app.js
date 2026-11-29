@@ -2548,7 +2548,7 @@ async function showPlan() {
 // takes and where, and one button. How it was all chosen is a click away, not on the screen.
 function renderPlan(plan, problem) {
   const hw = plan.hardware, speed = plan.speed, here = hw.os === "mac" ? "this Mac" : "this computer";
-  const card = setupCard("Set up your assistant", `Private AI that runs on ${here}. Nothing you ask leaves it.`);
+  const card = setupCard("Set up your assistant", `Private AI that runs on ${here}. Only what it looks up on the web leaves it.`);
 
   const tiles = el("div", "tiles");
   const tile = (value, label, hint) => {

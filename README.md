@@ -23,7 +23,9 @@ git clone https://github.com/instavm/coderunner.git && cd coderunner
 coderunner app
 ```
 
-No separate model runtime is required. On macOS, setup probes your chip, unified memory, GPU bandwidth, and Neural Engine, fetches `llama.cpp` and Core ML embeddings automatically, verifies free disk space before downloading weights, smoke-tests tool calls and vision, and opens the desktop app.
+You do not need to install a model runtime. On macOS, setup probes your chip, memory and Neural Engine, fetches `llama.cpp` and Core ML embeddings, checks free disk space before downloading weights, and smoke-tests tool calls and vision. On Linux it fetches its own copy of Ollama.
+
+The installer asks for your admin password once, to install Apple's container tool. The full desktop needs macOS 26. Model setup runs in the terminal during the install; `coderunner app` opens the desktop app and finishes setup there if it was interrupted. If `coderunner` is not found, add `~/.local/bin` to your PATH.
 
 ### On-device search only (for Claude Code, Codex, or Claude Desktop)
 
@@ -35,7 +37,7 @@ coderunner files sources add mail           # optional: mail, messages, notes, c
 claude mcp add coderunner-search -- coderunner mcp --tools search
 ```
 
-Works on Apple silicon macOS 15+ (embeddings run on the Neural Engine via Core ML) or Linux with Ollama. Codex: `codex mcp add coderunner-search -- coderunner mcp --tools search`. Terminal search: `coderunner find "apartment lease notice period"`.
+Works on Apple silicon macOS 15+ (embeddings run on the Neural Engine via Core ML) or Linux, where setup fetches its own copy of Ollama for the embedding model. Codex: `codex mcp add coderunner-search -- coderunner mcp --tools search`. Terminal search: `coderunner find "apartment lease notice period"`.
 
 ## What is in v2
 

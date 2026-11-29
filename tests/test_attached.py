@@ -292,6 +292,38 @@ class RestartTests(Home):
                          [("cancelled", "app:one", "Stopped: the assistant was restarted while this was running.")])
 
 
+class DeleteTests(Home):
+    async def test_deleting_a_thread_removes_its_text_files_and_pictures_and_only_its_own(self):
+        svc = Svc()
+        store = svc.store
+        bus = tasks_module.EventBus(store)
+        tasks = tasks_module.Tasks(FakeDaemon(svc), bus)
+        mine, theirs = await attached.save(chunks(PNG), "a.png", 1 << 20), await attached.save(chunks(PNG), "b.png", 1 << 20)
+        for task, conversation, prompt in (("aaaaaaaaaaaa", "app:one", "Plan the trip"), ("bbbbbbbbbbbb", "app:two", "Other")):
+            store.execute("INSERT INTO tasks(id, conversation, prompt, status, reply, created, finished) "
+                          "VALUES (?, ?, ?, 'done', 'ok', 1.0, 2.0)", (task, conversation, prompt))
+            store.execute("INSERT INTO messages(conversation, role, content, created) VALUES (?, 'user', ?, 1.0)",
+                          (conversation, '"' + prompt + '"'))
+            store.execute("INSERT INTO task_journal(task, job, state) VALUES (?, '{}', '{}')", (task,))
+        bus.publish({"task": "aaaaaaaaaaaa", "conversation": "app:one", "type": "started", "attachments": [mine]})
+        bus.publish({"task": "bbbbbbbbbbbb", "conversation": "app:two", "type": "started", "attachments": [theirs]})
+        shots = tasks_module.shots_dir()
+        shots.mkdir(parents=True)
+        for name in ("aaaaaaaaaaaa-1.jpg", "aaaaaaaaaaaa-i2.jpg", "bbbbbbbbbbbb-1.jpg"):
+            (shots / name).write_bytes(b"x")
+        self.assertTrue(tasks.delete_conversation("app:one"))
+        for table in ("messages", "tasks", "task_events"):
+            self.assertEqual(store.query(f"SELECT 1 AS x FROM {table} WHERE conversation = 'app:one'"), [], table)
+        self.assertEqual(store.query("SELECT 1 AS x FROM task_journal WHERE task = 'aaaaaaaaaaaa'"), [])
+        self.assertEqual(sorted(p.name for p in shots.iterdir()), ["bbbbbbbbbbbb-1.jpg"])
+        self.assertIsNone(attached.path_of(mine["id"]))
+        # The other thread keeps everything.
+        self.assertEqual(len(store.query("SELECT 1 AS x FROM messages WHERE conversation = 'app:two'")), 1)
+        self.assertEqual(len(store.query("SELECT 1 AS x FROM tasks WHERE conversation = 'app:two'")), 1)
+        self.assertEqual(len(store.query("SELECT 1 AS x FROM task_journal WHERE task = 'bbbbbbbbbbbb'")), 1)
+        self.assertIsNotNone(attached.path_of(theirs["id"]))
+
+
 class SandboxPathTests(Home):
     async def test_code_that_names_an_attached_file_by_its_host_path_is_given_the_sandboxs(self):
         from coderunner.agent.loop import RunContext

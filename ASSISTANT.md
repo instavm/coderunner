@@ -3,7 +3,9 @@
 CodeRunner runs a capable assistant entirely on hardware you own: a local
 language/vision model, an isolated sandbox VM for code, your own browser under
 guard rails, opt-in connectors to your apps, and messaging channels so you can
-reach it from your phone. Nothing leaves your machine unless you approve it.
+reach it from your phone. The model, your files, the index and the history stay on
+your machine; web searches and the pages a task opens go to those sites, and a
+remote model or a chat channel gets data only after you turn it on.
 
 ```bash
 git clone https://github.com/instavm/coderunner.git && cd coderunner

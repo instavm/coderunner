@@ -712,11 +712,13 @@ install_sandbox_linux() {
 
 # --------------------------------------------------------- host runtime ----
 
-# EmbeddingGemma 2 needs Ollama 0.36.0 and decision models 0.35.0. Homebrew installs are upgraded
-# here; otherwise `coderunner setup` fetches its own pinned copy on macOS (leaving the Ollama app
-# alone) or explains how to update.
+# Where Ollama is the model runtime (Linux, and Macs without Apple silicon), EmbeddingGemma 2 needs Ollama
+# 0.36.0 and decision models 0.35.0. Homebrew installs are upgraded here; otherwise `coderunner setup` fetches
+# its own pinned copy on a Mac (leaving the Ollama app alone) or this explains how to update. On Apple silicon
+# models run on CodeRunner's own llama.cpp with Core ML embeddings, so an installed Ollama is not used.
 MIN_OLLAMA="0.36.0"
 check_ollama_version() {
+    [[ "$OSTYPE" == "darwin"* && "$(uname -m)" == "arm64" ]] && return 0
     command -v ollama &> /dev/null || return 0
     local found
     found=$(ollama --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
@@ -815,6 +817,19 @@ setup_host_runtime() {
         *":$bin:"*) ;;
         *) echo "Add $bin to your PATH to use the 'coderunner' command (or run $venv_dir/bin/coderunner)." ;;
     esac
+    # What the next steps print, so each command works as typed: the full path when the folder is not on PATH yet.
+    local cr="coderunner"
+    local path_note=""
+    case ":$PATH:" in
+        *":$bin:"*) ;;
+        *)
+            cr="$bin/coderunner"
+            case "${SHELL##*/}" in
+                zsh) path_note="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc   # then open a new terminal, to type just: coderunner" ;;
+                bash) path_note="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc   # then open a new terminal, to type just: coderunner" ;;
+                *) path_note="Add $bin to your PATH (in your shell's startup file), then open a new terminal, to type just: coderunner" ;;
+            esac ;;
+    esac
     [ "$ASSISTANT" = "1" ] || return 0
 
     if [ "$SEARCH" = "1" ]; then
@@ -829,15 +844,16 @@ setup_host_runtime() {
         fi
         echo
         echo "Next steps:"
-        echo "  coderunner files add ~/Documents                  index a folder (more with further adds)"
-        echo "  coderunner files sources add mail                 also messages, notes, calendar"
-        echo "  claude mcp add coderunner-search -- coderunner mcp --tools search"
-        echo "  coderunner find \"the lease for the apartment\"      search from the terminal"
+        [ -n "$path_note" ] && echo "  $path_note"
+        echo "  $cr files add ~/Documents                  index a folder (more with further adds)"
+        echo "  $cr files sources add mail                 also messages, notes, calendar"
+        echo "  claude mcp add coderunner-search -- $cr mcp --tools search"
+        echo "  $cr find \"the lease for the apartment\"      search from the terminal"
         return 0
     fi
 
-    # No Ollama or llama.cpp here is fine: `coderunner setup` fetches its own pinned copy of Ollama into
-    # $CODERUNNER_HOME/runtime (macOS and Linux), checked against its published checksum.
+    # No model runtime installed here is fine: `coderunner setup` fetches what it needs, checked against its
+    # published checksum (llama.cpp and Core ML on Apple silicon; its own copy of Ollama elsewhere).
     check_ollama_version
 
     setup_args=(setup --network "$NETWORK_MODE")
@@ -852,10 +868,11 @@ setup_host_runtime() {
     fi
     echo
     echo "Next steps:"
-    echo "  coderunner app                      open the app: tasks, the computer's screen, and setup if it did not finish"
-    echo "  coderunner chat                     talk to your assistant (approvals are asked in the terminal)"
-    echo "  coderunner status                   check the sandbox, model and daemon"
-    echo "  coderunner remote enable            reach it privately from your phone over Tailscale"
+    [ -n "$path_note" ] && echo "  $path_note"
+    echo "  $cr app                      open the app: tasks, the computer's screen, and setup if it did not finish"
+    echo "  $cr chat                     talk to your assistant (approvals are asked in the terminal)"
+    echo "  $cr status                   check the sandbox, model and daemon"
+    echo "  $cr remote enable            reach it privately from your phone over Tailscale"
     echo "  See ASSISTANT.md for channels, connectors and the safety model."
 }
 
