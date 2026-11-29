@@ -271,6 +271,22 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         first_prices = set(re.findall(r"₹[\d,]+", " ".join(str(m.get("content")) for m in summarized_at_first)))
         self.assertTrue(kept & first_prices)                       # some from the first compaction carried forward
 
+    async def test_a_screenshot_message_among_the_compacted_steps_does_not_stop_the_task(self):
+        # A step's screenshot reaches the model as a message whose content is a list of parts; compaction looked each
+        # user message up in a set of the owner's words and crashed on it (TypeError: unhashable type: 'list').
+        def with_screenshot(messages):
+            messages.append({"role": "user", "content": [
+                {"type": "text", "text": "Screenshot of the page"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]})
+            return opened(1)
+        model = Model(16384, [opened(0), with_screenshot, *[opened(n) for n in range(2, 30)]])
+        agent, svc = agent_for(model)
+        ctx = RunContext(conversation="c1")
+        ctx.heard = ["Only kettles under 2000, please."]
+        answer = await agent.run(ctx, REQUEST)
+        self.assertTrue(compacted(svc))
+        self.assertIn("cheapest", answer)
+
     async def test_the_request_plan_and_the_owners_words_are_kept_verbatim(self):
         plan = {"content": "", "tool_calls": [{"id": "p", "type": "function", "function": {
             "name": "plan_update", "arguments": json.dumps({"steps": [

@@ -877,7 +877,10 @@ class Agent:
                 tail[i] = {**m, "content": cut_down(m["content"], numbers[cut + i], words)}
         # The owner's words while it ran are theirs, never only inside a summary.
         heard = set(ctx.heard)
-        steers = [m for m in messages[head:cut] if m.get("role") == "user" and m.get("content") in heard]
+        # Only text can be the owner's words; a step's screenshot message has a list of parts (and a list cannot be
+        # looked up in a set: compaction crashed long tasks that had taken screenshots).
+        steers = [m for m in messages[head:cut] if m.get("role") == "user" and isinstance(m.get("content"), str)
+                  and m["content"] in heard]
         plan = [{"role": "user", "content": PLAN_REMINDER + render_plan(ctx.plan)}] if ctx.plan else []
         # The summarized results' key lines, carried with those of earlier compactions: figures and links as given.
         blocks: list[str] = []
