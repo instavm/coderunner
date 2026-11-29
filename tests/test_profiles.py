@@ -107,7 +107,7 @@ class RouteTests(Home):
                                  ("inkling2-mini", "gpu-key"))
                 local = (await client.post("/api/profiles", headers=admin, json={
                     "action": "add", "kind": "local", "model": "anything"})).json()
-                self.assertIn("set up in Models", local["error"])
+                self.assertIn("chosen from the menu", local["error"])
 
 
 if __name__ == "__main__":

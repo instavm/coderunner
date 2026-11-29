@@ -115,7 +115,12 @@ def describe(site: str, path: str, action: str, role: str, name: str, *, title: 
     return "\n".join(lines)
 
 
+HOSTED_ROOM = 1024          # tokens a hosted judge (OpenAI's API) may use before its letter
+
+
 class DecisionModel:
+    hosted = False              # OpenAI's API rather than llama.cpp or Ollama (models/remote.py hosted)
+
     def __init__(self, base_url: str, model: str, *, api: str = "systemone", timeout: float = 20.0,
                  api_key: str = "", transport=None, claude=None):
         self.base_url = base_url.rstrip("/")
@@ -210,13 +215,18 @@ class DecisionModel:
             except Exception:       # keeping the task's slot is a saving, never a reason for a judgement to fail
                 pass
         # A plain letter, not JSON: forcing a quote as the first token skewed a model's choice in testing.
-        response = await self._client.post(f"{self.base_url}/chat/completions", json={
-            "model": self.model, "temperature": 0, "max_tokens": 8,
-            **({"id_slot": self.slot, "cache_prompt": True} if self.slot is not None else {}),
-            # No reasoning: Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
-            "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
-                         *shown, {"role": "user", "content": json.dumps({"state": state})}]})
+        messages = [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
+                    *shown, {"role": "user", "content": json.dumps({"state": state})}]
+        if self.hosted:
+            # OpenAI's API: none of llama.cpp's fields, and room for a reasoning model to think before its letter.
+            body = {"model": self.model, "max_completion_tokens": HOSTED_ROOM, "messages": messages}
+        else:
+            body = {"model": self.model, "temperature": 0, "max_tokens": 8,
+                    **({"id_slot": self.slot, "cache_prompt": True} if self.slot is not None else {}),
+                    # No reasoning: Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
+                    "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": messages}
+        response = await self._client.post(f"{self.base_url}/chat/completions", json=body)
         response.raise_for_status()
         text = (response.json()["choices"][0]["message"].get("content") or "").strip().strip('"\'*.` ')
         if text[:1] not in labels or (len(text) > 1 and text[1].isalnum()):

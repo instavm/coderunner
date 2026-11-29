@@ -793,7 +793,8 @@ def admin_app(svc, daemon) -> Starlette:
 
         def state() -> dict:
             now = remote.active(svc.config)
-            warning = remote.server_warning(now["host"]) if now and now["provider"] == remote.SERVER else remote.WARNING
+            warning = remote.server_warning(now["host"], bool(now.get("hosted"))) \
+                if now and now["provider"] == remote.SERVER else remote.WARNING
             return {"on": now is not None, **(now or {}), "has_key": bool(remote.key()), "warning": warning,
                     "models": [{"id": key, "name": name} for key, name in remote.MODELS.items()],
                     "local": svc.config.get("models.chat") or ""}
@@ -850,8 +851,9 @@ def admin_app(svc, daemon) -> Starlette:
         try:
             if action == "add":
                 kind = str(body.get("kind") or "")
-                if kind not in ("server", "claude"):
-                    raise ValueError("Add a model server or Claude; a model on this computer is set up in Models.")
+                if kind not in ("server", "claude", "openai"):
+                    raise ValueError("Add a model server, OpenAI or Claude; a model on this computer is chosen "
+                                     "from the menu.")
                 profile = profiles.add(svc.config, kind, str(body.get("model") or ""), str(body.get("base_url") or ""),
                                        str(body.get("key") or ""), str(body.get("name") or ""))
                 svc.audit.write("profile.added", kind=kind, model=profile["model"], origin=principal(request))

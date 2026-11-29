@@ -3524,45 +3524,102 @@ async function openQuickModelMenu() {
   pop.hidden = false;
   const [data, saved] = await Promise.all([api("/api/models").catch(() => null), api("/api/profiles").catch(() => null)]);
   if (!data) { pop.hidden = true; return; }
-  const curId = (data.active_stack || {}).planner || "";
   pop.replaceChildren();
-  // Saved setups first (models/profiles.py): a server, Claude or this Mac, switched without entering them again.
-  const profiles = (saved && saved.profiles) || [];
-  if (profiles.length > 1) {
-    const where = {server: "Your server", claude: "Claude API", local: "On this Mac"};
-    for (const p of profiles) {
-      const b = el("button", "quick-opt" + (p.active ? " on" : ""));
-      b.type = "button";
-      b.append(el("span", "", p.name), el("span", "muted small", where[p.kind] || ""));
-      b.onclick = async () => {
-        pop.hidden = true;
-        if (p.active) return;
-        try { await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: p.id})}); }
-        catch (err) { notice(err.message); return; }
-        notice("Switching…");
-        whenDaemonReturns(() => location.reload());
-      };
-      pop.appendChild(b);
-    }
-    pop.appendChild(el("div", "quick-sep"));
-  }
-  for (const p of ((data.plan && data.plan.presets) || [])) {
-    const b = el("button", "quick-opt" + (p.model === curId ? " on" : ""));
+  const opt = (label, side, on, title) => {
+    const b = el("button", "quick-opt" + (on ? " on" : ""));
     b.type = "button";
-    b.append(el("span", "", `${p.label} · ${modelName(p.model)}`), el("span", "muted small", `~${Math.round(p.step_s || 0)}s`));
-    b.onclick = async () => {
-      pop.hidden = true;
-      if (p.model === curId) return;
-      await api("/api/models", {method: "POST", body: JSON.stringify({action: "switch", model: p.model})}).catch((e) => notice(e.message));
-      checkSetup(); loadModels();
-    };
+    b.append(el("span", "", label), el("span", "muted small", side || ""));
+    if (title) b.title = title;
     pop.appendChild(b);
+    return b;
+  };
+  // Saved setups (models/profiles.py): a server, OpenAI, Claude or this Mac, switched without entering them again.
+  const profiles = ((saved && saved.profiles) || []).filter((p) => p.kind !== "local");
+  for (const p of profiles) {
+    const where = p.kind === "claude" ? "Claude API" : p.hosted ? "OpenAI API" : "Your server";
+    opt(p.name, where, p.active).onclick = async () => {
+      pop.hidden = true;
+      if (p.active) return;
+      try { await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: p.id})}); }
+      catch (err) { notice(err.message); return; }
+      notice("Switching…");
+      whenDaemonReturns(() => location.reload());
+    };
+  }
+  if (profiles.length) pop.appendChild(el("div", "quick-sep"));
+  // Every model this Mac can run (manager.choices): set up on pick, smaller ones with their warning.
+  for (const c of data.choices || []) {
+    const side = (c.installed ? `~${Math.round(c.step_s || 0)}s` : "Download") + (c.warning ? " · small" : "");
+    opt(c.name, side, c.active, c.warning || "").onclick = () => { pop.hidden = true; if (!c.active) switchLocal(c); };
   }
   pop.appendChild(el("div", "quick-sep"));
+  const openai = el("button", "quick-opt", "Add an OpenAI key…");
+  openai.type = "button";
+  // Kept open: the click-outside handler would see a button no longer in the menu and close it.
+  openai.onclick = (e) => { e.stopPropagation(); pop.replaceChildren(openaiForm(pop)); };
+  pop.appendChild(openai);
   const more = el("button", "quick-opt", "Models, servers & benchmarks…");
   more.type = "button";
   more.onclick = () => { pop.hidden = true; settingsUI.open("models"); };
   pop.appendChild(more);
+}
+
+// A model on this computer: set up (downloaded first when it is not here yet), then used. Progress and any
+// failure are shown, since setup runs in the background (/api/setup).
+async function switchLocal(choice, acceptLicense = false) {
+  try {
+    await api("/api/models", {method: "POST", body: JSON.stringify({action: "switch", model: choice.id,
+                                                                     accept_license: acceptLicense})});
+  } catch (err) { notice(err.message); return; }
+  notice(`Setting up ${choice.name}…`);
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const job = await api("/api/setup").catch(() => null);
+    if (!job) continue;
+    if (job.state === "running") {
+      const last = (job.lines || []).slice(-1)[0];
+      if (last) notice(`${choice.name}: ${last}`);
+      continue;
+    }
+    const result = job.result || {};
+    if (result.ok) { notice("Switching…"); whenDaemonReturns(() => location.reload()); return; }
+    if (result.needs_license && !acceptLicense) {
+      const lic = result.needs_license;
+      if (confirm(`${lic.name}: ${lic.reason}\n\nAccept this license and set it up?`)) switchLocal(choice, true);
+      else notice(`${lic.name} was not set up: its license was not accepted.`);
+      return;
+    }
+    notice(result.error || `${choice.name} could not be set up.`);
+    return;
+  }
+}
+
+function openaiForm(pop) {
+  const form = el("form", "quick-form");
+  const model = el("input", "");
+  model.placeholder = "Model, e.g. gpt-5-mini";
+  const key = el("input", "");
+  key.type = "password";
+  key.placeholder = "OpenAI API key";
+  key.autocomplete = "off";
+  const add = el("button", "btn primary", "Add and use");
+  add.type = "submit";
+  form.append(el("div", "muted small", "Not private: requests go to OpenAI."), model, key, add);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    add.disabled = true;
+    try {
+      const done = await api("/api/profiles", {method: "POST", body: JSON.stringify(
+        {action: "add", kind: "openai", model: model.value.trim(), key: key.value.trim()})});
+      key.value = "";
+      await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: done.added})});
+    } catch (err) { notice(err.message); add.disabled = false; return; }
+    pop.hidden = true;
+    notice("Switching…");
+    whenDaemonReturns(() => location.reload());
+  };
+  setTimeout(() => model.focus(), 0);
+  return form;
 }
 
 const THINK_MODES = ["auto", "on", "off"];

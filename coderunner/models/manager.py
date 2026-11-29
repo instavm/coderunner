@@ -90,7 +90,7 @@ NAMES = {"embeddinggemma-2": "EmbeddingGemma 2", "embeddinggemma-300m": "Embeddi
          "judge-4b": "Safety Judge 4B", "gpt-oss-20b": "gpt-oss 20B", "gpt-oss-120b": "gpt-oss 120B",
          "qwen3-embedding-0.6b": "Qwen3 Embedding 0.6B", "bonsai-2.5-27b": "Bonsai 2.5 27B",
          "bonsai-2.5-27b-compact": "Bonsai 2.5 27B Compact", "bonsai-2-9b": "Bonsai 2 9B", "bonsai-2-4b": "Bonsai 2 4B",
-         "inkling-2-mini": "Inkling 2 Mini", "inkling-2-small": "Inkling 2 Small",
+         "inkling-2-mini": "Inkling 2 Mini", "lfm3-1.7b": "LFM3 1.7B", "inkling-2-small": "Inkling 2 Small",
          "ornith-1.5-122b": "Ornith 1.5 122B", "mimo-v2.6-flash-rl": "MiMo V2.6 Flash",
          "mimo-v2.6-distill-9b": "MiMo V2.6 Distill 9B", "glm-5.3-flash": "GLM 5.3 Flash",
          "deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash", "qwen3.8-flash-next": "Qwen3.8 Flash Next",
@@ -746,8 +746,12 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
     extra = _discovered(config, hw, rt, progress, llama) if runtime is None else []
     if model_id:
         entry = _entry(model_id, extra)
-        if "chat" not in entry["roles"] or entry["params_b"] < fit.MIN_CHAT_PARAMS_B:
-            return {"ok": False, "error": f"{model_id} is not a chat model of at least {fit.MIN_CHAT_PARAMS_B:.0f}B"}
+        if "chat" not in entry["roles"]:
+            return {"ok": False, "error": f"{model_id} is not a chat model"}
+        if entry["params_b"] < fit.MIN_CHAT_PARAMS_B:
+            # Chosen by the owner: set up, with the reason it is never picked by itself. On an 18 GB Mac LFM3-1.7B
+            # passed 3 of 6 sample tasks at 97 tok/s against Qwen3.5-4B's 5 of 6 at 38.
+            progress(f"warning: {model_id}: {SMALL_WARNING}")
         on = entry.get("runtime") or ("prism" if prism is not None and catalog.artifact(entry, rt.name) is None
                                       and catalog.artifact(entry, "prism") else rt.name)
         if on == "ollama" and llama is not None and _chat_on_llama(hw) and catalog.artifact(entry, "llama.cpp"):
@@ -1286,6 +1290,50 @@ def bench_candidates(config, count: int = 2, progress: Callable[[str], None] = p
             choose_runtime(config, hw, name).remove(entry)
             progress(f"removed {entry['id']}'s weights")
     return {"ok": True, "runs": runs, "model": best, "plan": after}
+
+
+SMALL_WARNING = (f"Under {fit.MIN_CHAT_PARAMS_B:.0f}B parameters: fast, but it gets tool arguments wrong more "
+                 "often, so long tasks fail more")
+
+
+def choices(config, hw: hardware.Hardware | None = None) -> list[dict]:
+    """Every chat model this machine can run, for the model menu: what the planner would pick from (best first),
+    then smaller ones that fit, which it never picks by itself (each with SMALL_WARNING). Each says whether it is
+    downloaded already and whether it is the one in use."""
+    hw = _hardware(config, hw)
+    runtime = _pinned(config)
+    rt = _main_runtime(config, hw, runtime)
+    prism = _prism(config, hw, rt) if runtime is None else None
+    llama = _llama(config, rt, hw) if runtime is None else None
+    extra = _discovered(config, hw, rt, llama=llama) if runtime is None else []
+    found = _ranked(hw, config, rt, prism, extra, llama)
+    if llama is not None:
+        found += fit.recommend(hw, config, "chat", "llama.cpp", include_rejected=True)
+    from . import remote
+    using = entry_id(config) if remote.active(config) is None else ""
+    picked, seen = [], set()
+    for small in (False, True):
+        for cand in found:
+            is_small = cand["params_b"] < fit.MIN_CHAT_PARAMS_B
+            if cand["id"] in seen or is_small != small:
+                continue
+            unbuilt = any(r == f"no {cand.get('runtime')} build" or r.startswith("this build has only been run")
+                          for r in cand["reasons"])
+            usable = cand["ok"] or (is_small and cand["fit"] != "no" and not unbuilt and cand["license"] != "block")
+            if not usable:
+                continue
+            seen.add(cand["id"])
+            on = prism if cand.get("runtime") == "prism" and prism is not None else \
+                llama if cand.get("runtime") == "llama.cpp" and llama is not None else rt
+            try:
+                installed = bool(on is not None and on.installed(_entry(cand["id"], extra)))
+            except Exception:
+                installed = False
+            picked.append({"id": cand["id"], "name": pretty(cand["id"]), "params_b": cand["params_b"],
+                           "vision": bool(cand.get("vision")), "fit": cand["fit"], "step_s": cand.get("step_s"),
+                           "need_gb": cand.get("need_gb"), "installed": installed, "active": cand["id"] == using,
+                           "warning": SMALL_WARNING if is_small else ""})
+    return picked
 
 
 def entry_id(config) -> str:
