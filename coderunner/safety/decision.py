@@ -203,6 +203,9 @@ class DecisionModel:
             if text[:1] not in labels or (len(text) > 1 and text[1].isalnum()):
                 raise ValueError(f"model answered {text[:20]!r}")
             return 1.0 if labels[text[:1]] in positive else 0.0
+        messages = [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
+                    *shown, {"role": "user", "content": json.dumps({"state": state})}]
+        # Before either request below: the task's slot is kept first when the judge shares the server.
         planner = self.planner
         if self.slot is not None and planner is not None and \
                 str(getattr(planner, "base_url", "")).rstrip("/") == self.base_url:
@@ -210,8 +213,6 @@ class DecisionModel:
                 await planner.side_request(self.slot)
             except Exception:       # keeping the task's slot is a saving, never a reason for a judgement to fail
                 pass
-        messages = [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
-                    *shown, {"role": "user", "content": json.dumps({"state": state})}]
         if self._prefill_ok is not False:
             letter_given = await self._prefilled(messages)
             if letter_given is not None:
@@ -250,9 +251,12 @@ class DecisionModel:
         kwargs = {"chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "none"}}
         try:
             base = await self._client.post(f"{root}/apply-template", json={"messages": messages, **kwargs})
+            if base.status_code != 200:     # not llama.cpp: one request to learn it, then chat from here on
+                self._prefill_ok = False
+                return None
             full = await self._client.post(f"{root}/apply-template", json={
                 "messages": [*messages, {"role": "assistant", "content": "X"}], **kwargs})
-            if base.status_code != 200 or full.status_code != 200:
+            if full.status_code != 200:
                 self._prefill_ok = False
                 return None
             head, whole = base.json().get("prompt") or "", full.json().get("prompt") or ""
@@ -266,8 +270,10 @@ class DecisionModel:
             if done.status_code != 200:
                 self._prefill_ok = False
                 return None
+        except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError):
+            raise                       # the server is down: probability() restarts it and asks again
         except (httpx.HTTPError, ValueError):
-            return None                 # a busy or unreachable server: the chat request below tries as before
+            return None                 # a slow or odd answer: the chat request below tries as before
         self._prefill_ok = True
         return str(done.json().get("content") or "")
 

@@ -105,7 +105,7 @@ console.log(JSON.stringify([
     def test_dictation_puts_the_words_in_the_box_and_never_sends_them(self):
         web = appshell.app_dir().parent / "coderunner" / "server" / "web" / "app"
         page, markup = (web / "app.js").read_text(), (web / "index.html").read_text()
-        code = page[page.index("// ---- dictation"):page.index('document.querySelectorAll(".example")')]
+        code = page[page.index("// ---- dictation"):page.index("refreshStarters();         // the tested starters")]
         self.assertIn('fetch("/api/voice", {method: "POST"', code)
         self.assertIn("box.setRangeText(", code)                 # at the cursor, after what is there
         self.assertNotIn("requestSubmit", code)                  # the owner reads it and sends it

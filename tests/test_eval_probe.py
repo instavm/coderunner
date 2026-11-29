@@ -375,6 +375,8 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
             calls += 1
             if calls == 1:
                 raise httpx.ConnectError("connection refused", request=req)
+            if req.url.path.endswith(("/apply-template", "/completion")):
+                return httpx.Response(404)          # not llama.cpp: the chat request is used
             return httpx.Response(200, json={"choices": [{"message": {"content": "B"}}]})
 
         dm = DecisionModel(jrt.base_url, "coderunner-judge-4b", api="chat",
@@ -388,7 +390,8 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         dm.recover = do_recover
         p = await dm.probability("Pay now", "Commit?", {"safe": "No", "commit": "Yes"}, {"commit"})
         await dm.aclose()
-        self.assertEqual((p, len(recovered), calls), (1.0, 1, 2))
+        # Refused, restarted, then the template request (404 here) and the chat request.
+        self.assertEqual((p, len(recovered), calls), (1.0, 1, 3))
 
         # 4. FileIndex honors ModelPool.should_yield_indexing during busy LLM turns.
         from coderunner.core.audit import AuditLog
