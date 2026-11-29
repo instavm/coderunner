@@ -211,17 +211,16 @@ class BrowserIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--lang=en-US", argv)
         self.assertIn("--disable-blink-features=AutomationControlled", argv)
         self.assertIn("--disable-background-timer-throttling", argv)
-        self.assertTrue(any(a.startswith("--user-agent=Mozilla/5.0 (Macintosh;") for a in argv))
+        self.assertFalse(any(a.startswith("--user-agent=") for a in argv))
 
         local_args = launcher.browser_args(pathlib.Path("/tmp/p"), headless=True)
         self.assertIn("--disable-blink-features=AutomationControlled", local_args)
         self.assertIn("--lang=en-US", local_args)
         self.assertIn("--disable-background-timer-throttling", local_args)
 
-    async def test_broker_applies_chrome_identity_only_for_sandbox_and_headless(self):
+    async def test_broker_keeps_honest_browser_identity_and_syncs_vm_locale(self):
         from test_browser import FakeLauncher
         from coderunner.browser.broker import BrowserBroker
-        from coderunner.safety.policy import Policy
 
         class VersionedLauncher(FakeLauncher):
             async def launch(self, executable, profile_dir, headless):
@@ -243,31 +242,23 @@ class BrowserIdentityTests(unittest.IsolatedAsyncioTestCase):
             launcher = VersionedLauncher()
             return BrowserBroker(svc.config, svc.policy, svc.audit, launcher=launcher, mode=mode), launcher
 
-        # 1. Sandbox VM browser (mode="computer"): gets full Chrome identity + stealth init script
+        # 1. Sandbox VM browser (mode="computer"): syncs locale/timezone natively without UA spoofing or JS tampering.
         b_vm, l_vm = make_broker("computer")
         await b_vm.start()
         await b_vm.tabs()
         sid = await b_vm._session("P1")
         self.assertTrue(sid)
-        ua_calls = l_vm.browser.sent("Emulation.setUserAgentOverride")
-        self.assertEqual(len(ua_calls), 1)
-        self.assertIn("Chrome/158.0.0.0", ua_calls[0]["userAgent"])
-        self.assertEqual(ua_calls[0]["platform"], "MacIntel")
-        self.assertEqual(ua_calls[0]["userAgentMetadata"]["platform"], "macOS")
+        self.assertEqual(l_vm.browser.sent("Emulation.setUserAgentOverride"), [])
+        self.assertEqual(l_vm.browser.sent("Page.addScriptToEvaluateOnNewDocument"), [])
         self.assertEqual(len(l_vm.browser.sent("Emulation.setLocaleOverride")), 1)
-        self.assertEqual(len(l_vm.browser.sent("Page.addScriptToEvaluateOnNewDocument")), 1)
         await b_vm.stop()
 
-        # 2. Built-in Mac browser (mode="mac"): gets version-matched Chrome UA/Client Hints override
-        #    (so navigator.userAgentData matches desktop Google Chrome) without VM-only stealth script injection.
+        # 2. Built-in Mac browser (mode="mac"): stays completely untouched (native Electron UA & Client Hints).
         b_mac, l_mac = make_broker("mac")
         await b_mac.start()
         await b_mac.tabs()
         await b_mac._session("P1")
-        mac_ua = l_mac.browser.sent("Emulation.setUserAgentOverride")
-        self.assertEqual(len(mac_ua), 1)
-        self.assertIn("Chrome/158.0.0.0", mac_ua[0]["userAgent"])
-        self.assertNotIn("Electron", mac_ua[0]["userAgent"])
+        self.assertEqual(l_mac.browser.sent("Emulation.setUserAgentOverride"), [])
         self.assertEqual(l_mac.browser.sent("Emulation.setLocaleOverride"), [])
         self.assertEqual(l_mac.browser.sent("Page.addScriptToEvaluateOnNewDocument"), [])
         await b_mac.stop()
@@ -292,8 +283,9 @@ class BrowserIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('show("CodeRunner is starting", "")', main_js)
 
         browser_js = (root / "app" / "browser.js").read_text()
-        self.assertIn('setUserAgent(identity.userAgent, "en-US,en")', browser_js)
-        self.assertIn('"Sec-CH-UA"', browser_js)
+        self.assertNotIn("setUserAgent(", browser_js)
+        self.assertNotIn("Sec-CH-UA", browser_js)
+        self.assertNotIn("Emulation.setUserAgentOverride", browser_js)
 
         if sys.platform == "darwin":
             from coderunner.core.config import Config

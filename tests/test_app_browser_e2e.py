@@ -192,6 +192,13 @@ class AppBrowserEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.tell("state"))["state"]["canBack"])
         self.assertIn("cookie: none", (await self.broker.navigate(self.base + "/cookie"))["content"])
 
+        # Releasing the broker detaches CDP from all tabs, and still() continues to work via capturePage().
+        await self.broker.stop()
+        attached = (await self.tell("debuggers"))["attached"]
+        self.assertTrue(attached)
+        self.assertTrue(all(v is False for v in attached.values()), attached)
+        self.assertTrue(str(await self.act(action="still")).startswith("data:image/jpeg;base64,"))
+
     async def test_a_blocked_site_continues_in_the_apps_browser_once_allowed(self):
         class Walled:                   # the sandbox's browser, turned away by the site
             config, origin = self.config, "agent"

@@ -7,10 +7,9 @@
 // views live here in the main process, where webContents.debugger is, and the page never reaches into a site.
 // The page only draws the tabs, the address field and the buttons, and says where the view goes.
 //
-// The Mac's real platform, GPU, fonts and timezone are left as-is; only Electron's custom app/runtime tokens
-// ("CodeRunner/..." and "Electron/...") are stripped from this session's User-Agent and Sec-CH-UA Client Hints are
-// aligned to standard desktop Chrome matching the real underlying Chromium version so Google Sign-In and bot checks
-// do not reject the embedded browser.
+// Nothing about the browser is disguised: Electron's own user agent, Client Hints, platform, GPU, fonts and
+// timezone are left untouched so HTTP headers, navigator.userAgentData, cross-origin iframes and Web Workers stay
+// self-consistent. webContents.debugger is attached only while the assistant is actively driving a tab.
 //
 // The assistant drives it as it drives the owner's Chrome through the extension (extension/background.js): the
 // daemon's broker speaks the DevTools protocol over a unix socket in the owner's assistant folder (0600), the app
@@ -40,59 +39,6 @@ const SEARCH = "https://duckduckgo.com/?q=";
 // Mac's through on the strength of its cookies (Cloudflare's cf_clearance, DataDome's datadome), and the sign-ins
 // the owner chose to bring over are cookies too: cleared at every quit, each would be asked for again.
 const KEEP_DEFAULT = "always";
-const GREASE_BRANDS = [
-  ["Not(A:Brand", "99"],
-  ["Not/A)Brand", "8"],
-  ["Not;A=Brand", "24"],
-];
-
-// Strip Electron's app/runtime tokens ("CodeRunner/x.y.z", "Electron/x.y.z") and normalize Chrome/<major>.0.0.0
-// with matching Sec-CH-UA Client Hints derived from the actual running Chromium version.
-function desktopChromeIdentity(rawUA, chromeVersion = (process.versions && process.versions.chrome) || "") {
-  const fromUA = /Chrome\/(\d+)(?:\.(\d+\.\d+\.\d+))?/.exec(String(rawUA || ""));
-  const full = /^\d+\.\d+\.\d+\.\d+$/.test(chromeVersion)
-    ? chromeVersion
-    : (fromUA ? (fromUA[2] ? `${fromUA[1]}.${fromUA[2]}` : `${fromUA[1]}.0.0.0`) : "136.0.0.0");
-  const major = full.split(".")[0];
-  let ua = String(rawUA || "")
-    .replace(/\s+CodeRunner\/[^\s]+/gi, "")
-    .replace(/\s+Electron\/[^\s]+/gi, "")
-    .replace(/Chrome\/\d+\.\d+\.\d+\.\d+/g, `Chrome/${major}.0.0.0`)
-    .replace(/\s{2,}/g, " ")
-    .trim();
-  if (!ua || !/Chrome\/\d+/.test(ua)) {
-    ua = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
-  }
-  const [greaseName, greaseVer] = GREASE_BRANDS[(parseInt(major, 10) || 0) % GREASE_BRANDS.length];
-  const secChUa = `"Chromium";v="${major}", "Google Chrome";v="${major}", "${greaseName}";v="${greaseVer}"`;
-  const secChUaFull = `"Chromium";v="${full}", "Google Chrome";v="${full}", "${greaseName}";v="${greaseVer}.0.0.0"`;
-  const cdpParams = {
-    userAgent: ua,
-    acceptLanguage: "en-US,en",
-    platform: "MacIntel",
-    userAgentMetadata: {
-      brands: [
-        {brand: "Chromium", version: major},
-        {brand: "Google Chrome", version: major},
-        {brand: greaseName, version: greaseVer},
-      ],
-      fullVersionList: [
-        {brand: "Chromium", version: full},
-        {brand: "Google Chrome", version: full},
-        {brand: greaseName, version: `${greaseVer}.0.0.0`},
-      ],
-      fullVersion: full,
-      platform: "macOS",
-      platformVersion: "15.4.0",
-      architecture: "arm",
-      model: "",
-      mobile: false,
-      bitness: "64",
-      wow64: false,
-    },
-  };
-  return {userAgent: ua, full, major, secChUa, secChUaFull, cdpParams};
-}
 
 class AppBrowser {
   // assistantDir: the daemon's assistant folder (its token and socket address are there); daemonOrigin: the
@@ -145,13 +91,15 @@ class AppBrowser {
   }
 
   // A still of the active page, shown in its place while the page's own menu or a form covers the browser (a view
-  // is drawn over the page, so nothing of the page could be seen on top of it).
+  // is drawn over the page, so nothing of the page could be seen on top of it). Uses capturePage() rather than CDP
+  // so idle tabs never need webContents.debugger attached.
   async still() {
     const contents = this.tabs.get(this.active)?.view.webContents;
     if (!contents || contents.isDestroyed()) return "";
     try {
-      const shot = await contents.debugger.sendCommand("Page.captureScreenshot", {format: "jpeg", quality: 80});
-      return `data:image/jpeg;base64,${shot.data}`;
+      const image = await contents.capturePage();
+      if (!image || image.isEmpty()) return "";
+      return `data:image/jpeg;base64,${image.toJPEG(80).toString("base64")}`;
     } catch {
       return "";
     }
@@ -161,32 +109,6 @@ class AppBrowser {
 
   guardSession() {
     const ses = this.session;
-    // Strip "CodeRunner/..." and "Electron/..." from this browser session's User-Agent and align Sec-CH-UA Client
-    // Hints with the real underlying Chromium version so Google Sign-In and WAFs see standard desktop Chrome.
-    // Note: Electron's setUserAgent(ua, acceptLanguages) takes bare language codes ("en-US,en") and adds ;q= itself.
-    const identity = desktopChromeIdentity(typeof ses.getUserAgent === "function" ? ses.getUserAgent() : "");
-    this.chromeIdentity = identity;
-    if (typeof ses.setUserAgent === "function") ses.setUserAgent(identity.userAgent, "en-US,en");
-    if (ses.webRequest && typeof ses.webRequest.onBeforeSendHeaders === "function") {
-      ses.webRequest.onBeforeSendHeaders({urls: ["http://*/*", "https://*/*"]}, (details, callback) => {
-        const headers = {...details.requestHeaders};
-        const isHttps = String(details.url || "").startsWith("https://");
-        let hasChUa = false, hasChMob = false, hasChPlat = false;
-        for (const key of Object.keys(headers)) {
-          const low = key.toLowerCase();
-          if (low === "sec-ch-ua") { headers[key] = identity.secChUa; hasChUa = true; }
-          else if (low === "sec-ch-ua-mobile") { headers[key] = "?0"; hasChMob = true; }
-          else if (low === "sec-ch-ua-platform") { headers[key] = '"macOS"'; hasChPlat = true; }
-          else if (low === "sec-ch-ua-full-version-list") headers[key] = identity.secChUaFull;
-        }
-        if (isHttps) {
-          if (!hasChUa) headers["Sec-CH-UA"] = identity.secChUa;
-          if (!hasChMob) headers["Sec-CH-UA-Mobile"] = "?0";
-          if (!hasChPlat) headers["Sec-CH-UA-Platform"] = '"macOS"';
-        }
-        callback({requestHeaders: headers});
-      });
-    }
     // Fullscreen video and copy buttons; every other permission (camera, location, notifications...) is refused,
     // as the broker refuses them in the assistant's other browsers.
     const fine = new Set(["fullscreen", "clipboard-sanitized-write"]);
@@ -271,8 +193,14 @@ class AppBrowser {
     this.layout();
     this.watch(tab);
     try {
+      // Attach briefly before any page loads to read Chromium's real targetId (= main frameId), then detach so
+      // idle / owner-driven tabs browse with no CDP debugger attached.
       contents.debugger.attach("1.3");
-      tab.targetId = (await contents.debugger.sendCommand("Target.getTargetInfo")).targetInfo.targetId;
+      try {
+        tab.targetId = (await contents.debugger.sendCommand("Target.getTargetInfo")).targetInfo.targetId;
+      } finally {
+        try { if (!tab.session && contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* gone */ }
+      }
     } catch (error) {
       this.closeTab(tab.id);
       throw error;
@@ -281,11 +209,8 @@ class AppBrowser {
     this.layout();
     this.announce(tab);
     // Even a blank tab gets its page loaded: until a view has loaded something it has no page process, and the
-    // protocol's page commands (Page.enable, Emulation.setUserAgentOverride) wait for one.
+    // protocol's page commands (Page.enable) wait for one.
     contents.loadURL(url || "about:blank").catch(() => {});
-    if (this.chromeIdentity) {
-      contents.debugger.sendCommand("Emulation.setUserAgentOverride", this.chromeIdentity.cdpParams).catch(() => {});
-    }
     this.changed();
     return tab;
   }
@@ -306,22 +231,10 @@ class AppBrowser {
       }};
     });
     contents.debugger.on("message", (event, method, params, sessionId) => this.onEvent(tab, method, params, sessionId));
-    contents.debugger.on("detach", (event, reason) => {
+    // Never auto-reattach on detach: idle tabs stay detached (and Chromium can emit "detach" during teardown).
+    contents.debugger.on("detach", () => {
       if (tab.session) this.emit("Target.detachedFromTarget", {sessionId: tab.session, targetId: tab.targetId});
       tab.session = null;
-      // Never re-attach synchronously (or at all while closing/releasing/target-closed): Chromium can emit
-      // "detach" during teardown before isDestroyed() flips, and synchronous re-attach spins the main thread at 100%.
-      if (tab.closing || tab.releasing || !this.tabs.has(tab.id) || contents.isDestroyed()) return;
-      if (reason === "target closed" || reason === "canceled_by_user" || reason === "replaced_with_devtools") return;
-      const now = Date.now();
-      tab.reattachTimes = (tab.reattachTimes || []).filter((t) => now - t < 5000);
-      if (tab.reattachTimes.length >= 3) return;
-      tab.reattachTimes.push(now);
-      clearTimeout(tab.reattachTimer);
-      tab.reattachTimer = setTimeout(() => {
-        if (tab.closing || !this.tabs.has(tab.id) || contents.isDestroyed() || contents.debugger.isAttached()) return;
-        try { contents.debugger.attach("1.3"); } catch { /* gone */ }
-      }, 150);
     });
     contents.on("destroyed", () => this.forget(tab.id));
   }
@@ -340,9 +253,10 @@ class AppBrowser {
     tab.ready = (async () => {
       try {
         view.webContents.debugger.attach("1.3");
-        tab.targetId = (await view.webContents.debugger.sendCommand("Target.getTargetInfo")).targetInfo.targetId;
-        if (this.chromeIdentity) {
-          view.webContents.debugger.sendCommand("Emulation.setUserAgentOverride", this.chromeIdentity.cdpParams).catch(() => {});
+        try {
+          tab.targetId = (await view.webContents.debugger.sendCommand("Target.getTargetInfo")).targetInfo.targetId;
+        } finally {
+          try { if (!tab.session && view.webContents.debugger.isAttached()) view.webContents.debugger.detach(); } catch { /* gone */ }
         }
         this.announce(tab);
       } catch { /* closed already */ }
@@ -355,7 +269,6 @@ class AppBrowser {
     const tab = this.tabs.get(id);
     if (!tab) return;
     tab.closing = true;
-    clearTimeout(tab.reattachTimer);
     const contents = tab.view.webContents;
     if (!contents.isDestroyed()) {
       try { contents.debugger.removeAllListeners(); } catch { /* gone */ }
@@ -370,7 +283,6 @@ class AppBrowser {
     const tab = this.tabs.get(id);
     if (!tab) return;
     tab.closing = true;
-    clearTimeout(tab.reattachTimer);
     this.tabs.delete(id);
     this.order = this.order.filter((other) => other !== id);
     for (const [child, owner] of this.children) if (owner === id) this.children.delete(child);
@@ -603,6 +515,7 @@ class AppBrowser {
   }
 
   async attach(tab) {
+    if (tab.ready) await tab.ready;
     if (tab.session) return tab.session;
     const debuggee = tab.view.webContents.debugger;
     if (!debuggee.isAttached()) debuggee.attach("1.3");
@@ -618,8 +531,8 @@ class AppBrowser {
     return tab.session;
   }
 
-  // Let go of a tab: the debugger is attached afresh, so nothing the assistant set (request interception, an
-  // emulated size) stays on the owner's tab.
+  // Let go of a tab: detach the debugger and leave it detached, so nothing the assistant set (request interception,
+  // an emulated size) stays on the owner's tab and manual browsing runs without CDP attached.
   async release(tab) {
     if (!tab.session) return;
     const sessionId = tab.session;
@@ -627,20 +540,7 @@ class AppBrowser {
     for (const [child, owner] of this.children) if (owner === tab.id) this.children.delete(child);
     const contents = tab.view.webContents;
     if (!contents.isDestroyed() && !tab.closing && this.tabs.has(tab.id)) {
-      tab.releasing = true;
-      try {
-        try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* not attached */ }
-        if (!contents.isDestroyed() && !tab.closing && this.tabs.has(tab.id)) {
-          try {
-            contents.debugger.attach("1.3");
-            if (this.chromeIdentity) {
-              contents.debugger.sendCommand("Emulation.setUserAgentOverride", this.chromeIdentity.cdpParams).catch(() => {});
-            }
-          } catch { /* gone */ }
-        }
-      } finally {
-        tab.releasing = false;
-      }
+      try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* not attached */ }
     }
     this.emit("Target.detachedFromTarget", {sessionId, targetId: tab.targetId});
     this.changed();
@@ -759,4 +659,4 @@ function addressOf(text) {
   return SEARCH + encodeURIComponent(typed);
 }
 
-module.exports = {AppBrowser, PARTITION, KEEP_DEFAULT, addressOf, desktopChromeIdentity};
+module.exports = {AppBrowser, PARTITION, KEEP_DEFAULT, addressOf};
