@@ -340,6 +340,9 @@ a.att-file:hover { border-color: var(--accent); }
   color: var(--text); font: inherit; font-size: 12.5px; text-align: left; padding: 7px 10px; border-radius: 8px; cursor: pointer; }
 .quick-opt:hover { background: var(--surface-hover); }
 .quick-opt.on { color: var(--accent); font-weight: 520; }
+#quickModelPop { max-height: min(70vh, 520px); overflow-y: auto; }
+.quick-form { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-width: 240px; }
+.quick-form input { width: 100%; box-sizing: border-box; }
 .quick-sep { height: 1px; background: var(--line); margin: 4px 4px; }
 #input { width: 100%; border: 0; outline: none; background: none; resize: none; font: inherit; font-size: 14px; line-height: 1.5; color: var(--text); max-height: 200px; padding: 13px 15px 6px; }
 #input::placeholder { color: var(--faint); }

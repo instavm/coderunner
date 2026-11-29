@@ -86,11 +86,24 @@ def server_key() -> str:
         return ""
 
 
-def server_warning(host: str) -> str:
+HOSTED_HOSTS = ("api.openai.com",)     # model servers run by a company, not the owner: a hosted API
+
+
+def hosted(base_url: str, flagged: bool = False) -> bool:
+    """A hosted API (OpenAI's) rather than the owner's own llama.cpp server: none of llama.cpp's extras (slots,
+    /props, /health, template kwargs), and not private."""
+    from urllib.parse import urlsplit
+    return bool(flagged) or (urlsplit(base_url or "").hostname or "") in HOSTED_HOSTS
+
+
+def server_warning(host: str, is_hosted: bool = False) -> str:
+    if is_hosted:
+        return (f"Not private: your requests, the pages it reads and the files it opens are sent to {host}, a "
+                "company's servers.")
     return f"Your requests, the pages it reads and the files it opens are sent to your model server at {host}."
 
 
-def use_server(config, base_url: str, model: str, api_key: str = "") -> dict:
+def use_server(config, base_url: str, model: str, api_key: str = "", is_hosted: bool = False) -> dict:
     """Remote mode on the owner's own server: base_url is its OpenAI-compatible API (ending in /v1)."""
     from urllib.parse import urlsplit
     base_url = (base_url or "").strip().rstrip("/")
@@ -109,7 +122,8 @@ def use_server(config, base_url: str, model: str, api_key: str = "") -> dict:
         os.replace(tmp, path)
     else:
         path.unlink(missing_ok=True)
-    config.set("models.remote", {"provider": SERVER, "base_url": base_url, "model": model.strip()})
+    config.set("models.remote", {"provider": SERVER, "base_url": base_url, "model": model.strip(),
+                                 **({"hosted": True} if hosted(base_url, is_hosted) else {})})
     config.save()
     return active(config)
 
@@ -122,6 +136,7 @@ def active(config) -> dict | None:
         from urllib.parse import urlsplit
         return {"provider": SERVER, "model": chosen["model"], "name": chosen["model"], "base_url": chosen["base_url"],
                 "host": urlsplit(chosen["base_url"]).netloc, "effort": "medium",
+                "hosted": hosted(chosen["base_url"], chosen.get("hosted")),
                 "keep_slots": chosen.get("keep_slots") is not False, "slots": chosen.get("slots")}
     if chosen.get("provider") != PROVIDER or not key():
         return None
@@ -261,6 +276,11 @@ def server_client(chosen: dict):
         except Exception:
             return None
     llm.rename = rename
+    if hosted(chosen["base_url"], chosen.get("hosted")):
+        # OpenAI's API: one conversation per request, no slots, nothing of ours to restart or keep.
+        llm.hosted, llm.slots, llm.context, llm.recover = True, 1, 128_000, None
+        llm.page_chars, llm.link_chars = 9_000, 200
+        return llm
     context = 32768
     try:
         headers = {"Authorization": f"Bearer {server_key()}"} if server_key() else {}

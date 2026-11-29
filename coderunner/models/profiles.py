@@ -20,6 +20,7 @@ from ..core import paths
 from . import remote
 
 KINDS = ("local", "claude", "server")
+OPENAI = "https://api.openai.com/v1"     # "openai" is added as a hosted server at this address
 
 
 def keys_dir() -> pathlib.Path:
@@ -48,6 +49,8 @@ def profile_key(profile_id: str) -> str:
 
 
 def _label(kind: str, model: str, base_url: str = "") -> str:
+    if kind == "server" and remote.hosted(base_url):
+        return f"{model} · OpenAI"
     if kind == "server":
         return f"{model} · {urlsplit(base_url).hostname or 'server'}"
     if kind == "claude":
@@ -65,7 +68,8 @@ def current(config) -> dict | None:
     else the model on this computer. None when nothing is set up."""
     now = remote.active(config)
     if now and now["provider"] == remote.SERVER:
-        return {"kind": "server", "model": now["model"], "base_url": now["base_url"]}
+        return {"kind": "server", "model": now["model"], "base_url": now["base_url"],
+                **({"hosted": True} if now.get("hosted") else {})}
     chosen = config.get("models.remote") or {}
     if chosen.get("provider") == remote.PROVIDER:
         return {"kind": "claude", "model": chosen.get("model") or remote.DEFAULT}
@@ -96,7 +100,7 @@ def ensure(config) -> list[dict]:
     now = current(config)
     match = next((p for p in profiles if now and _same(p, now)), None)
     if now and match is None:
-        match = _new(now["kind"], now["model"], now.get("base_url", ""))
+        match = _new(now["kind"], now["model"], now.get("base_url", ""), hosted=bool(now.get("hosted")))
         if now["kind"] == "server" and remote.server_key():
             _write_key(match["id"], remote.server_key())
         profiles.append(match)
@@ -108,16 +112,23 @@ def ensure(config) -> list[dict]:
             for p in profiles]
 
 
-def _new(kind: str, model: str, base_url: str = "", name: str = "") -> dict:
+def _new(kind: str, model: str, base_url: str = "", name: str = "", hosted: bool = False) -> dict:
     profile: dict[str, Any] = {"id": secrets.token_hex(4), "kind": kind, "model": model,
                                "name": name.strip() or _label(kind, model, base_url)}
     if kind == "server":
         profile["base_url"] = base_url.strip().rstrip("/")
+        if remote.hosted(profile["base_url"], hosted):
+            profile["hosted"] = True
     return profile
 
 
 def add(config, kind: str, model: str, base_url: str = "", key: str = "", name: str = "") -> dict:
-    """A new saved profile (not switched to). A server's key is kept in a file of its own."""
+    """A new saved profile (not switched to). A server's key is kept in a file of its own. kind "openai" is OpenAI's
+    API: a hosted server at OPENAI with the owner's OpenAI key."""
+    if kind == "openai":
+        if not (key or "").strip():
+            raise ValueError("Give your OpenAI API key.")
+        kind, base_url = "server", OPENAI
     if kind not in KINDS:
         raise ValueError(f"A profile is one of {', '.join(KINDS)}.")
     if not (model or "").strip():
@@ -163,7 +174,8 @@ def switch(config, profile_id: str, progress=lambda line: None) -> dict:
     ensure(config)          # the setup in use now is saved before it is replaced
     profile = find(config, profile_id)
     if profile["kind"] == "server":
-        remote.use_server(config, profile["base_url"], profile["model"], profile_key(profile_id))
+        remote.use_server(config, profile["base_url"], profile["model"], profile_key(profile_id),
+                          is_hosted=bool(profile.get("hosted")))
     elif profile["kind"] == "claude":
         remote.turn_on(config, profile["model"], progress)
     else:

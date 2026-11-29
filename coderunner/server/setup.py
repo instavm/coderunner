@@ -352,14 +352,15 @@ class SetupJob(Job):
 
     # ---- setup -----------------------------------------------------------------
 
-    def start(self, model: str | None = None, accept_license: bool = False) -> bool:
-        """Run setup in the background; False when one is already running."""
+    def start(self, model: str | None = None, accept_license: bool = False, local: bool = False) -> bool:
+        """Run setup in the background; False when one is already running. local: the owner switched to this
+        model on this computer, so remote mode goes off once it is set up (remote wins while it is on)."""
         with self._lock:
             if self.state != "running":
                 self._stage, self._seen = "", {}
-        return self._begin(self._run, model, accept_license)
+        return self._begin(self._run, model, accept_license, local)
 
-    def _run(self, model: str | None, accept_license: bool) -> None:
+    def _run(self, model: str | None, accept_license: bool, local: bool = False) -> None:
         try:
             # The first screen showed one model and its size: setup does not go on to fetch another by itself.
             result = self._setup(self.config, model_id=model or None, accept_license=accept_license,
@@ -385,5 +386,11 @@ class SetupJob(Job):
         if self.audit is not None:
             self.audit.write("setup.finished", ok=bool(result.get("ok")), model=result.get("entry") or "",
                              error=str(result.get("error") or "")[:300])
+        if result.get("ok") and local:
+            # The setup in use was saved as a profile when the switch began (models/profiles.py): turning remote
+            # mode off loses nothing, and the model just set up is used.
+            from ..models import profiles, remote
+            remote.turn_off(self.config)
+            profiles.ensure(self.config)
         if result.get("ok") and self.on_done is not None:
             self.on_done(result)

@@ -274,7 +274,10 @@ def settings_routes(svc, daemon) -> list[Route]:
                 model_id = str(body.get("model") or "")
                 if not model_id:
                     return JSONResponse({"error": "model is required"}, status_code=400)
-                started = daemon.setup.start(model=model_id, accept_license=bool(body.get("accept_license")))
+                from ..models import profiles
+                profiles.ensure(cfg)            # the setup in use now is kept before this one replaces it
+                started = daemon.setup.start(model=model_id, accept_license=bool(body.get("accept_license")),
+                                             local=True)
                 return JSONResponse({"ok": started, "started": started}, status_code=200 if started else 409)
             if action == "remove_weights":
                 folder_id = str(body.get("id") or "")
@@ -300,6 +303,8 @@ def settings_routes(svc, daemon) -> list[Route]:
             "active_stack": eval_pkg.stack_from_config(cfg, hw).to_dict(),
             "candidates": candidates,
             "weights": _installed_weights(cfg),
+            # Every chat model this machine can run, for the model menu (smaller ones last, with a warning).
+            "choices": await asyncio.to_thread(manager.choices, cfg, hw),
             "models_dir": str(runtimes.models_dir(cfg)),
             "models_dir_default": not cfg.get("models.dir"),
         }))
