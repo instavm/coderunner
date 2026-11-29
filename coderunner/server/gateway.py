@@ -764,6 +764,25 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse(daemon.tasks.start(conversation, message, principal(request), attachments=files,
                                                **({"remote": on_claude} if on_claude else {})))
 
+    async def serves(base_url: str, model: str, key: str) -> str:
+        """The owner's own OpenAI-compatible server has to answer, with that model, before it is used: the model's
+        name as the server gives it, or ValueError saying what is wrong."""
+        from ..models import remote
+        try:
+            async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+                listed = (await client.get(f"{base_url}/models", headers={"Authorization": f"Bearer {key}"}
+                                           if key else {})).json()
+            served = [m.get("id") for m in listed.get("data", [])]
+        except Exception:
+            raise ValueError(f"No model server answered at {base_url}.") from None
+        # A name the server dropped in an upgrade (bonsai2 to bonsai2.5) is taken as its successor; the
+        # answer names the model used.
+        if model not in served and "bonsai" in model.lower():
+            model = next((name for name in [remote.successor(served, model)] if name and "bonsai" in name.lower()), model)
+        if model not in served:
+            raise ValueError(f"That server serves {', '.join(map(str, served)) or 'no model'}, not {model}.")
+        return model
+
     async def remote_mode(request: Request):
         """Remote mode: the assistant's model on Anthropic's API with the owner's key (models/remote.py). GET says
         how it stands; POST {"action": "on", "key" or "key_file", "model"} turns it on, {"action": "off"} goes
@@ -781,6 +800,8 @@ def admin_app(svc, daemon) -> Starlette:
         if request.method == "GET":
             return JSONResponse(state())
         body = await request.json()
+        from ..models import profiles
+        profiles.ensure(svc.config)         # the setup in use now is kept as a profile before anything replaces it
         try:
             if body.get("action") == "key":
                 # Only kept, for a task sent to Claude now and then; remote mode stays as it is.
@@ -798,22 +819,8 @@ def admin_app(svc, daemon) -> Starlette:
                 await asyncio.to_thread(remote.turn_on, svc.config, str(body.get("model") or remote.DEFAULT),
                                         lambda line: None)
             elif body.get("action") == "server":
-                # The owner's own OpenAI-compatible server: it has to answer, with that model, before it is used.
-                base_url, model = str(body.get("base_url") or "").rstrip("/"), str(body.get("model") or "")
-                key = str(body.get("key") or "")
-                try:
-                    async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
-                        listed = (await client.get(f"{base_url}/models", headers={"Authorization": f"Bearer {key}"}
-                                                   if key else {})).json()
-                    served = [m.get("id") for m in listed.get("data", [])]
-                except Exception:
-                    raise ValueError(f"No model server answered at {base_url}.") from None
-                # A name the server dropped in an upgrade (bonsai2 to bonsai2.5) is taken as its successor; the
-                # answer names the model used.
-                if model not in served and "bonsai" in model.lower():
-                    model = next((name for name in [remote.successor(served, model)] if name and "bonsai" in name.lower()), model)
-                if model not in served:
-                    raise ValueError(f"That server serves {', '.join(map(str, served)) or 'no model'}, not {model}.")
+                base_url, key = str(body.get("base_url") or "").rstrip("/"), str(body.get("key") or "")
+                model = await serves(base_url, str(body.get("model") or ""), key)
                 remote.use_server(svc.config, base_url, model, key)
             elif body.get("action") == "off":
                 remote.turn_off(svc.config, forget=bool(body.get("forget")))
@@ -826,6 +833,48 @@ def admin_app(svc, daemon) -> Starlette:
         if restart is not None:
             restart()
         return JSONResponse({**state(), "restarting": restart is not None})
+
+    async def model_profiles(request: Request):
+        """Saved model profiles (models/profiles.py). GET lists them, the active one marked; POST {"action": "add",
+        "kind": "server" or "claude", "model", "base_url", "key", "name"} saves one, {"action": "switch", "id"}
+        uses one (a server has to answer with its model first; the daemon starts again in place), {"action":
+        "remove", "id"} deletes one that is not in use. Keys are never sent back."""
+        from ..models import profiles, remote
+
+        def listing() -> dict:
+            return {"profiles": profiles.ensure(svc.config), "active": svc.config.get("models.active_profile") or ""}
+        if request.method == "GET":
+            return JSONResponse(listing())
+        body = await request.json()
+        action = body.get("action")
+        try:
+            if action == "add":
+                kind = str(body.get("kind") or "")
+                if kind not in ("server", "claude"):
+                    raise ValueError("Add a model server or Claude; a model on this computer is set up in Models.")
+                profile = profiles.add(svc.config, kind, str(body.get("model") or ""), str(body.get("base_url") or ""),
+                                       str(body.get("key") or ""), str(body.get("name") or ""))
+                svc.audit.write("profile.added", kind=kind, model=profile["model"], origin=principal(request))
+                return JSONResponse({**listing(), "added": profile["id"]})
+            if action == "remove":
+                profiles.remove(svc.config, str(body.get("id") or ""))
+                svc.audit.write("profile.removed", origin=principal(request))
+                return JSONResponse(listing())
+            if action != "switch":
+                return JSONResponse({**listing(), "error": "action must be add, switch or remove"}, status_code=400)
+            profile = profiles.find(svc.config, str(body.get("id") or ""))
+            if profile["kind"] == "server":
+                await serves(profile["base_url"], profile["model"], profiles.profile_key(profile["id"]))
+            elif profile["kind"] == "claude" and not remote.key():
+                raise ValueError("No Anthropic key is kept yet.")
+            await asyncio.to_thread(profiles.switch, svc.config, profile["id"])
+        except (ValueError, RuntimeError) as exc:
+            return JSONResponse({**listing(), "error": str(exc)}, status_code=400)
+        svc.audit.write("profile.switched", kind=profile["kind"], model=profile["model"], origin=principal(request))
+        restart = getattr(daemon, "restart_soon", None)
+        if restart is not None:
+            restart()
+        return JSONResponse({**listing(), "restarting": restart is not None})
 
     async def check(request: Request):
         """`coderunner check`: the core tasks run on this install and checked (server/check.py)."""
@@ -1193,6 +1242,7 @@ def admin_app(svc, daemon) -> Starlette:
         Route("/api/tasks/{id}/cancel", cancel_task, methods=["POST"]),
         Route("/api/shots/{name}", shot, methods=["GET"]),
         Route("/api/check", check, methods=["GET", "POST"]),
+        Route("/api/profiles", model_profiles, methods=["GET", "POST"]),
         Route("/api/remote", remote_mode, methods=["GET", "POST"]),
         Route("/api/uploads", upload, methods=["POST"]),
         Route("/api/uploads/{id}", uploaded, methods=["GET"]),
