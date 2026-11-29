@@ -600,7 +600,7 @@ def cmd_models(args, config: Config) -> int:
         return 0 if result.get("ok") else 1
     elif args.action == "discover":
         from .models import discover, evidence, hardware
-        hw = hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+        hw = hardware.detect(config=config)
         models = discover.cached(progress=print, refresh=True, guess_mlx=hw.gpu == "apple")
         rows = []
         for model in models:
@@ -654,7 +654,7 @@ def cmd_models(args, config: Config) -> int:
     elif args.action == "bench" and args.tasks and args.candidates:
         from .models import tasks
         result = manager.bench_candidates(config, count=args.candidates, progress=print)
-        machine = tasks.fingerprint(tasks.hardware.detect(float(config.get("sandbox.memory_gb") or 1)))
+        machine = tasks.fingerprint(tasks.hardware.detect(config=config))
         print(tasks.report([r for r in tasks.load() if r["machine"] == machine and r["suite"] == tasks.SUITE]))
         print(f"Assistant model: {(result['model'] or {}).get('id', 'none')}")
         return 0

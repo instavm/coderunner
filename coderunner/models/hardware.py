@@ -153,12 +153,19 @@ def ram_tier(ram_gb: float) -> dict:
     return dict(picked)
 
 
+SANDBOX_GB = 2.0             # sandbox.memory_gb's default (core/config.py)
+
+
 def sandbox_reserve_gb(config=None, ram_gb: float | None = None, apple: bool | None = None) -> float:
-    """GiB the memory budget keeps for the sandbox VM: sandbox.memory_gb (2 when unset), but on Apple silicon no
-    more than the RAM tier's own sandbox_gb. With the default 2 GB an 8 GB Mac had 3.5 GiB left and rejected
-    both Qwen3.5-4B builds its tier names; there the VM starts on demand and the tier budgets 1 GB for it. Tiers
-    of 18 GB and up budget 2 GB or more, so their budgets are unchanged (16 GB is capped by the GPU limit)."""
-    configured = float((config.get("sandbox.memory_gb") if config is not None else None) or 2)
+    """GiB the memory budget keeps for the sandbox VM: sandbox.memory_gb, except that on Apple silicon the
+    default gives way to the RAM tier's own sandbox_gb where that is smaller. With the default 2 GB an 8 GB Mac
+    had 3.5 GiB left and rejected both Qwen3.5-4B builds its tier names; there the VM starts on demand and the
+    tier budgets 1 GB for it. A value the owner set is kept as it is (a saved config holds every setting, so the
+    default itself cannot be told from a choice of 2). Tiers of 18 GB and up budget 2 GB or more, so their
+    budgets are unchanged (16 GB is capped by the GPU limit)."""
+    configured = float((config.get("sandbox.memory_gb") if config is not None else None) or SANDBOX_GB)
+    if configured != SANDBOX_GB:
+        return configured
     if ram_gb is None or apple is None:
         system, machine = platform.system().lower(), platform.machine().lower()
         if apple is None:

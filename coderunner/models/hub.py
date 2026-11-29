@@ -79,12 +79,13 @@ def _busy(response: httpx.Response, tries: int) -> _Busy:
     return _Busy(response.status_code, wait)
 
 
-def _disk_full(exc: OSError) -> Exception:
-    """A full disk as a plain error (the partial file stays, so the download goes on from where it stopped)."""
+def _disk_full(exc: OSError) -> None:
+    """A full disk as a plain error (the partial file stays, so the download goes on from where it stopped);
+    any other error from the disk goes up as it is."""
     if exc.errno == errno.ENOSPC:
-        return HubError("The disk filled up during the download. Free some space and try again; "
-                        "it continues where it stopped.")
-    return exc
+        raise HubError("The disk filled up during the download. Free some space and try again; "
+                       "it continues where it stopped.") from exc
+    raise exc
 
 
 class RateLimited(HubError):
@@ -357,7 +358,7 @@ class Hub:
                     progress(f"downloading {file}: the server is busy; trying again shortly")
                 time.sleep(wait.wait)
             except OSError as exc:
-                raise _disk_full(exc) from exc
+                _disk_full(exc)
             except httpx.HTTPError as exc:
                 # Hugging Face's CDN closed connections every 1.4-1.7 GB in testing: carry on from where it stopped
                 # while each attempt gets further.
@@ -425,7 +426,7 @@ class Hub:
                                        "run again to resume") from None
                     time.sleep(wait.wait)
                 except OSError as exc:
-                    raise _disk_full(exc) from exc
+                    _disk_full(exc)
                 except httpx.HTTPError as exc:
                     resumes += 1
                     if r[2] <= before or resumes > RESUMES:

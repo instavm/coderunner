@@ -1923,7 +1923,9 @@ class FirstRunTests(TempHome):
                 self.assertAlmostEqual(mac_with(cfg, ram, chip).budget_gb, budget, places=2)
                 self.assertAlmostEqual(mac_with(cfg, ram, chip).budget_gb, apple(ram, chip, sandbox=2).budget_gb)
         big = Config({"sandbox": {"memory_gb": 6}}, path=self.home / "big.json")
-        self.assertEqual(hardware.sandbox_reserve_gb(big, 64, True), 4.0)       # never more than the tier's
+        self.assertEqual(hardware.sandbox_reserve_gb(big, 64, True), 6.0)       # a value the owner set is kept
+        small = Config({"sandbox": {"memory_gb": 4}}, path=self.home / "small.json")
+        self.assertEqual(hardware.sandbox_reserve_gb(small, 18, True), 4.0)     # also above the tier's
         self.assertEqual(hardware.sandbox_reserve_gb(big, 64, False), 6.0)      # elsewhere the owner's value
         self.assertEqual(hardware.sandbox_reserve_gb(None, 8, True), 1.0)
         self.assertEqual(linux(64).sandbox_memory_gb, 4.0)                      # a number still sets it
