@@ -669,6 +669,23 @@ class BrowserBroker:
         return await self._run("scroll", {"direction": direction, "amount": amount, "tab": tab, "tainted": tainted},
                                lambda: self._scroll(direction, amount, tab, tainted))
 
+    async def inspect(self, expression: str, tab: str | None = None) -> dict:
+        """The value of one of the check's own fixed probe scripts (server/buildsuite.py), run in the isolated
+        world of a page it opened: read-only, and never a script the model wrote (no tool reaches it)."""
+        return await self._run("inspect", {"tab": tab}, lambda: self._inspect(expression, tab))
+
+    async def _inspect(self, expression: str, tab: str | None) -> dict:
+        target = await self._target(tab)
+        url, host = await self._web_page(target)
+        await self._allow("browser.read", host, f"Check {url}", False)
+        sid = await self._session(target)
+        found = await self._send(sid, "Runtime.evaluate", {
+            "expression": expression, "contextId": await self._world(sid, target), "returnByValue": True,
+            "awaitPromise": True}, timeout=30)
+        if found.get("exceptionDetails"):
+            return {"ok": False, "url": url, "error": str(found["exceptionDetails"].get("text") or "script error")}
+        return {"ok": True, "url": url, "value": (found.get("result") or {}).get("value")}
+
     async def screenshot(self, tab: str | None = None, full_page: bool = False, format: str = "jpeg",
                          quality: int = 70, tainted: bool = False) -> dict:
         return await self._run("screenshot", {"tab": tab, "full_page": full_page, "tainted": tainted},
