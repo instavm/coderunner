@@ -25,6 +25,25 @@ class DecisionTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ActionCheckTests(DecisionTestCase):
+    async def test_a_judge_that_reasons_before_its_letter_is_asked_again_with_room_to_finish(self):
+        def reply(request):
+            room = json.loads(request.content)["max_tokens"]
+            if room <= 8:       # cut off while still thinking, as Inkling 2 Mini is whatever it is told
+                return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning_content": "The"},
+                                                              "finish_reason": "length"}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "A"}, "finish_reason": "stop"}]})
+        check = ActionCheck(self.model(reply, api="chat"), audit=self.audit)
+        state = describe("shop.example", "/", "type", "combobox", "Search", typed="iPhone 16")
+        self.assertFalse(await check.commits(state))
+        self.assertEqual([r["max_tokens"] for r in self.requests], [8, 768])
+
+    async def test_a_judge_that_answers_at_once_is_asked_once(self):
+        def reply(request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "B"}, "finish_reason": "stop"}]})
+        check = ActionCheck(self.model(reply, api="chat"), audit=self.audit)
+        self.assertTrue(await check.commits(describe("shop.example", "/checkout", "click", "button", "Pay now")))
+        self.assertEqual([r["max_tokens"] for r in self.requests], [8])
+
     async def test_systemone_probabilities_and_threshold(self):
         answers = iter([{"safe": 0.2, "commit": 0.7, "unclear": 0.1}, {"safe": 0.4, "commit": 0.5, "unclear": 0.1}])
         model = self.model(lambda r: httpx.Response(200, json={"answers": {"q": {"probabilities": next(answers)}}}))

@@ -220,6 +220,9 @@ def chrome_argv(profile: pathlib.Path) -> list[str]:
             "--lang=en-US",
             "--disable-infobars", "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+            # The VM has no GPU and its display no GL, so Chrome gave pages no WebGL at all: a three.js scene the
+            # assistant built could not be shown. SwiftShader renders WebGL 2 in software, inside the sandbox.
+            "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
             # DevTools control otherwise sets navigator.webdriver, which sites read as a bot.
             "--disable-blink-features=AutomationControlled", "about:blank"]
 
