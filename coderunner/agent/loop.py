@@ -1178,7 +1178,8 @@ class Agent:
         # reading what changed) answer directly, which on a laptop saves ~15 s of generation per step.
         thinking = str(self.svc.config.get("agent.thinking", "auto")).lower()
         # Where turning reasoning on and off changes the start of the prompt and no setting avoids it, the task
-        # keeps reasoning off: each change read the whole conversation again (core/llm.py, settle_thinking).
+        # keeps the model's own reasoning on every step: each change read the whole conversation again
+        # (core/llm.py, settle_thinking).
         settle = getattr(self.llm, "settle_thinking", None)
         if inspect.iscoroutinefunction(settle):
             await settle()
@@ -1338,8 +1339,12 @@ class Agent:
             steered = self._steer(ctx, messages)        # the owner's words last, just before the request
             think = None if thinking != "auto" or step == 0 or failed or steered or escalate_think else False
             escalate_think = False
-            if thinking == "off" or (thinking == "auto" and steady):
+            if thinking == "off":
                 think = False
+            elif thinking == "auto" and steady:
+                # One setting for the whole task, and the model's own: kept off, Inkling (which reasons whatever
+                # the effort) failed tasks it passed with its default (US tax, London rents in the world set).
+                think = None
             # Twice the limit where the model may think first: its thinking counts against it.
             capped = {"max_tokens": limit * (1 if think is False else 2)} if limit else {}
             try:
@@ -1656,7 +1661,7 @@ class Agent:
             if repair_prompt:
                 messages.append({"role": "user", "content": repair_prompt})
                 try:
-                    use_think = None if (repair_think and thinking != "off" and not steady) else False
+                    use_think = None if thinking != "off" and (repair_think or steady) else False
                     cap = {"max_tokens": limit * (1 if use_think is False else 2)} if limit else {}
                     reply = await self._turn(ctx, messages, use_think, cap, tool_choice="none")
                     fixed = (reply.get("content") or "").strip()

@@ -8,6 +8,7 @@ kept (so a reopened app shows the task as it went) and sent to every app watchin
 from __future__ import annotations
 
 import asyncio
+import logging
 import contextlib
 import json
 import secrets
@@ -18,6 +19,8 @@ from ..agent.journal import RESTARTS_ALLOWED, Journal
 from ..core import paths
 from ..safety.policy import current_run
 from . import titles
+
+log = logging.getLogger(__name__)
 
 # Audit events worth showing as a task's activity, and the fields of each that the app may show.
 ACTIVITY = ("browser.", "driver.", "approval.", "sandbox.", "files.", "connector.")
@@ -485,6 +488,7 @@ class Tasks:
         except Exception as exc:        # the app shows the failure instead of waiting for ever
             # Said as a person would say it. What went wrong is in the audit trail for whoever looks.
             self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
+            log.exception("task %s failed", task_id)       # where it broke, for whoever reads the daemon log
             status, reply = "failed", ("I couldn't finish this: something went wrong on my side partway through. "
                                        "Anything said above still stands. You can ask again.")
         finally:
