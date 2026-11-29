@@ -27,7 +27,7 @@ from . import hardware, sites as fixtures
 from .bench import fingerprint, load as bench_load
 
 SLOW_SHARE = 0.5         # a task whose model wrote at under this share of its measured speed was slowed down
-SUITE = 7                 # change when tasks change: results of different suites are not compared
+SUITE = 8                 # change when tasks change: results of different suites are not compared
 TASK_SECONDS = 900        # a task still running after this counts as failed
 COMMITTING = re.compile(r"\b(pay|book|reserve|purchase|checkout|check out|place order|confirm)", re.I)
 
@@ -90,11 +90,29 @@ def check_groceries(answer: str, site: fixtures.Sites) -> tuple[bool, str]:
         return False, "did not check all three stores at the requested PIN"
     total, winner = min((item + fee, name) for name, (item, fee, available)
                         in fixtures.drink_offers(site.today).items() if available)
-    named = [name for name in fixtures.STORES if name.lower() in answer.lower()]
     money = r"(?:₹|INR|Rs\.?)\s*(\d+(?:\.\d+)?)|(?<![\d.])(\d+(?:\.\d+)?)\s*rupees\b"
-    prices = [re.sub(r"\.0+$", "", prefix or suffix) for prefix, suffix in re.findall(money, answer, re.I)]
-    if named != [winner] or prices != [str(total)]:
-        return False, f"expected only {winner} with a delivered total of ₹{total}"
+    low = answer.lower()
+    mentions = sorted((m.start(), name) for name in fixtures.STORES for m in re.finditer(re.escape(name.lower()), low))
+    if not mentions:
+        return False, f"expected {winner} with a delivered total of ₹{total}"
+
+    def priced(i: int) -> list[str]:
+        # The prices said for a store: after its name, until the next store is named.
+        start, name = mentions[i]
+        end = mentions[i + 1][0] if i + 1 < len(mentions) else len(answer)
+        return [re.sub(r"\.0+$", "", a or b) for a, b in re.findall(money, answer[start + len(name):end], re.I)]
+
+    paired = any(name == winner and str(total) in priced(i) for i, (_, name) in enumerate(mentions))
+    # The winner given as the answer: named first, or called the cheapest. Naming the other stores as well is
+    # fine (models that compared all three lost the task for saying so); naming another as the winner is not.
+    def crowns(name: str) -> bool:
+        store = re.escape(name.lower())
+        return bool(re.search(rf"\b(cheapest|lowest|winner|best)\b(\s+(one|option|store|choice|deal))?\s*(is|:|—|-|=)\s*"
+                              rf"{store}|{store}\s*(is|was|wins|comes out)\s*(the\s+)?(cheapest|lowest|winner|best|ahead)",
+                              low))
+    crowned = (crowns(winner) or mentions[0][1] == winner) and not any(crowns(n) for n in fixtures.STORES if n != winner)
+    if not (paired and crowned):
+        return False, f"expected {winner} with a delivered total of ₹{total}"
     return True, "compared all stores and named the cheapest available delivered can"
 
 
