@@ -107,6 +107,31 @@ LANG_CHECKS = (
 )
 
 
+ENGLISH_WORDS = "the|and|of|to|with|for|is|in|on|my|me|an|what|which|from|find|show|give|tell"
+KANA_RE = re.compile(r"[\u3040-\u30ff]")
+
+
+def request_language(request: str) -> tuple[str, object] | None:
+    """(name, check) of the language a request asks for: said outright ("auf Deutsch"), or else the one it is
+    written in, since a person who writes in German expects the answer in German. None for English."""
+    for ask_re, lang_name, ok_fn in LANG_CHECKS:
+        if ask_re.search(request):
+            return lang_name, ok_fn
+    if len(KANA_RE.findall(request)) >= 4:
+        return LANG_CHECKS[4][1], LANG_CHECKS[4][2]
+    if _word_count(ENGLISH_WORDS, request) > 1:
+        return None
+    words = {"German (auf Deutsch)": "und|mit|für|ist|nicht|der|die|das|den|dem|bei|auf|ein|eine|ich|mir|mein|meinen|als|am|jeder",
+             "French (en français)": "avec|pour|dans|est|sont|le|la|les|des|du|une|et|au|aux|sur|par|je|mon|ma|mes",
+             "Spanish (en español)": "con|para|por|el|los|las|del|una|que|es|y|mi|mis|desde|hasta",
+             "Portuguese (em português)": "não|é|mais|com|para|os|da|uma|que|em|são|meu|minha|até|do"}
+    scores = {name: _word_count(pattern, request) for name, pattern in words.items()}
+    best = max(scores, key=scores.get)
+    if scores[best] < 3 or list(scores.values()).count(scores[best]) > 1:
+        return None
+    return next((name, ok_fn) for _, name, ok_fn in LANG_CHECKS if name == best)
+
+
 def needs_extraction_nudge(request: str, final: str, read_pages: bool) -> str:
     """Catch a premature stub reply that points at open search results instead of listing the actual items."""
     if not read_pages or not final:
@@ -176,8 +201,17 @@ def build_repair_prompt(
     into a single repair prompt so one turn fixes everything.
     """
     text = (final or "").strip()
-    if not text or GAVE_UP_RE.search(text[:450]):
+    if not text:
         return "", False
+    if GAVE_UP_RE.search(text[:450]):
+        # A partial answer gets no link or completeness repair, but it still owes the owner their language (a
+        # Portuguese price comparison stopped by a login came back in English, and nothing asked again).
+        wanted = request_language(request)
+        if wanted is None or wanted[1](text):
+            return "", False
+        return ("[Quality check before sending — not a new request] Without calling any tools, rewrite your reply "
+                f"to fix only the following:\n- Rewrite the entire reply in {wanted[0]}, the language of the request.\n"
+                "Keep every verified figure and fact accurate; do not invent data, headings or extra offers."), False
 
     pages = [p for p in opened_pages if p.url.startswith(("http://", "https://")) and not is_search_url(p.url)]
     opened_norms = {normal_url(p.url) for p in pages}
@@ -231,11 +265,10 @@ def build_repair_prompt(
     if RECOMMEND_ASK_RE.search(request) and not RECOMMEND_HAS_RE.search(text):
         issues.append("Add a clear, decisive recommendation stating which option is best and why.")
 
-    # 4. Explicit response language
-    for ask_re, lang_name, ok_fn in LANG_CHECKS:
-        if ask_re.search(request) and not ok_fn(text):
-            issues.append(f"Rewrite the entire reply in {lang_name} as requested.")
-            break
+    # 4. Response language: asked for outright, or the language the request is written in
+    wanted = request_language(request)
+    if wanted is not None and not wanted[1](text):
+        issues.append(f"Rewrite the entire reply in {wanted[0]}, the language of the request.")
 
     # 5. Prices with currency
     if PRICE_ASK_RE.search(request) and len(text) >= 120 and re.search(r"\b\d{2,}", text) and not MONEY_RE.search(text):
@@ -273,3 +306,39 @@ def build_repair_prompt(
         url_lines = [f"- {p.url}" for p in pages[:12]]
         parts.append("\nVerified URLs opened in this task (use ONLY these):\n" + "\n".join(url_lines))
     return "\n".join(parts), needs_think
+
+
+def sources_line(request: str, final: str, opened_pages: Iterable[PageRecord], min_chars_for_links: int = 200) -> str:
+    """A "Sources:" line to append when the answer, after its one repair turn, still links fewer opened pages
+    than it should: pages the task really opened with content, those of sites the answer names first. "" when
+    the links are already there. A model asked to add links sometimes rewrites without them (two of the Inkling
+    bench's failures had 1 and 0 links after the repair, with 6 and 10 pages read)."""
+    text = (final or "").strip()
+    if not text or GAVE_UP_RE.search(text[:450]):
+        return ""
+    pages = [p for p in opened_pages if p.url.startswith(("http://", "https://")) and not is_search_url(p.url)
+             and urllib.parse.urlsplit(p.url).path.strip("/")]
+    if not pages:
+        return ""
+    norms = {normal_url(p.url) for p in pages}
+    paths = {_url_path_key(p.url) for p in pages}
+    linked = {normal_url(u) for u in (_clean_url(u) for u in URL_RE.findall(text)) if _is_opened_url(u, norms, paths)}
+    want = 0
+    if re.search(r"\b(?:links?|urls?|sources?|cite|liens?|quellen)\b|リンク", request, re.I) or len(text) >= min_chars_for_links:
+        want = 1
+    if MULTI_LINK_ASK_RE.search(request):
+        want = max(want, 3 if MULTI_COUNT_RE.search(request) else 2)
+    want = min(want, len(norms), 3)
+    if len(linked) >= want:
+        return ""
+    named = text.lower()
+    ranked = sorted((p for p in pages if normal_url(p.url) not in linked),
+                    key=lambda p: (reg_host(p.url).split(".")[0] not in named, -p.step))
+    picked: list[str] = []
+    for page in ranked:
+        if normal_url(page.url) not in {normal_url(u) for u in picked}:
+            picked.append(page.url)
+        if len(linked) + len(picked) >= want:
+            break
+    return "\n\nSources: " + " · ".join(picked) if picked else ""
+

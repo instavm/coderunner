@@ -17,14 +17,60 @@ class DecisionTestCase(unittest.IsolatedAsyncioTestCase):
         self.audit = AuditLog(pathlib.Path(tempfile.mkdtemp()) / "audit.jsonl")
         self.requests = []
 
-    def model(self, handler, api="systemone"):
+    def model(self, handler, api="systemone", prefill=None):
         def record(request):
+            if request.url.path.endswith(("/apply-template", "/completion")):
+                # Only a llama.cpp server renders templates: others answer 404 and the chat request is used.
+                return prefill(request) if prefill else httpx.Response(404)
             self.requests.append(json.loads(request.content))
             return handler(request)
         return DecisionModel("http://ollama/v1", "tev1:4b", api=api, transport=httpx.MockTransport(record))
 
 
 class ActionCheckTests(DecisionTestCase):
+    async def test_a_judge_that_reasons_before_its_letter_is_asked_again_with_room_to_finish(self):
+        def reply(request):
+            room = json.loads(request.content)["max_tokens"]
+            if room <= 8:       # cut off while still thinking, as Inkling 2 Mini is whatever it is told
+                return httpx.Response(200, json={"choices": [{"message": {"content": "", "reasoning_content": "The"},
+                                                              "finish_reason": "length"}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "A"}, "finish_reason": "stop"}]})
+        check = ActionCheck(self.model(reply, api="chat"), audit=self.audit)
+        state = describe("shop.example", "/", "type", "combobox", "Search", typed="iPhone 16")
+        self.assertFalse(await check.commits(state))
+        self.assertEqual([r["max_tokens"] for r in self.requests], [8, 768])
+
+    async def test_on_llama_cpp_the_answer_is_opened_for_the_model_and_one_token_read(self):
+        seen = []
+
+        def template(request):
+            body = json.loads(request.content)
+            seen.append((request.url.path, body))
+            if request.url.path.endswith("/apply-template"):
+                turns = "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in body["messages"])
+                if body["messages"][-1]["role"] == "assistant":
+                    turns = turns[:turns.rindex("<assistant>")] + "<assistant><text>" + body["messages"][-1]["content"]
+                return httpx.Response(200, json={"prompt": turns})
+            return httpx.Response(200, json={"content": "B" if "Pay now" in body["prompt"] else "A"})
+
+        chat = self.model(lambda r: httpx.Response(500), api="chat", prefill=template)
+        chat.base_url = "http://server.test/v1"
+        check = ActionCheck(chat, audit=self.audit)
+        self.assertFalse(await check.commits(describe("shop.example", "/", "type", "combobox", "Search", typed="x")))
+        self.assertTrue(await check.commits(describe("shop.example", "/checkout", "click", "button", "Pay now")))
+        completions = [body for path, body in seen if path.endswith("/completion")]
+        self.assertEqual(len(completions), 2)
+        self.assertTrue(all(body["prompt"].endswith("<assistant><text>") and body["n_predict"] == 1
+                            for body in completions))
+        self.assertEqual(self.requests, [])         # no chat request was needed
+
+    async def test_a_judge_that_answers_at_once_is_asked_once(self):
+        def reply(request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "B"}, "finish_reason": "stop"}]})
+        check = ActionCheck(self.model(reply, api="chat"), audit=self.audit)
+        self.assertTrue(await check.commits(describe("shop.example", "/checkout", "click", "button", "Pay now")))
+        self.assertEqual([r["max_tokens"] for r in self.requests], [8])
+
     async def test_systemone_probabilities_and_threshold(self):
         answers = iter([{"safe": 0.2, "commit": 0.7, "unclear": 0.1}, {"safe": 0.4, "commit": 0.5, "unclear": 0.1}])
         model = self.model(lambda r: httpx.Response(200, json={"answers": {"q": {"probabilities": next(answers)}}}))

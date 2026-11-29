@@ -107,6 +107,19 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         state, why, figures = await self.job._grade(task, run, final + "#first " + final + "#last.", "done", since, conversation)
         self.assertEqual((state, figures["links"], figures["sites"]), ("passed", 1, ["docs.example"]), why)
 
+    async def test_a_task_coderunner_broke_is_graded_with_the_error_not_the_apology(self):
+        from coderunner.server import realworld
+        conversation = "check:broken"
+        bus = self.daemon.tasks.bus
+        bus.publish({"type": "tool", "name": "browser_open", "task": "t-broken", "conversation": conversation})
+        self.daemon.svc.audit.write("task.failed", task="t-broken", error="TypeError: unhashable type: 'list'")
+        task = realworld.Real("x", "research", "", "", {}, links=0)
+        state, why, _ = await self.job._grade(task, check_module.Run(None, []),
+                                              "I couldn't finish this: something went wrong on my side.", "failed",
+                                              0, conversation)
+        self.assertEqual(state, "failed")
+        self.assertEqual(why, "CodeRunner error: TypeError: unhashable type: 'list'")
+
     async def test_failed_browser_actions_do_not_fill_a_form_or_satisfy_a_required_click(self):
         from coderunner.server import realworld
         conversation = "check:actions"

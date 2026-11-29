@@ -119,6 +119,52 @@ class RecoveryUnitTests(unittest.TestCase):
         self.assertIsNone(recovery.result_list("https://shop.example/p/cola-500ml"))
 
 class VerifyUnitTests(unittest.TestCase):
+    def test_a_request_written_in_another_language_wants_the_answer_in_it(self):
+        german = ("Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
+                  "10-km-Lauf, Start am Montag, 4. Januar 2027, als Tabelle mit den Läufen jeder Woche.")
+        self.assertEqual(verify.request_language(german)[0], "German (auf Deutsch)")
+        self.assertEqual(verify.request_language("東京から新大阪までの新幹線を調べてください")[0], "Japanese (日本語)")
+        for english in ("Find three laptops under 60,000 rupees and give me the links.",
+                        "Compare the price of the Sony WH-1000XM6 on amazon.de and idealo.de",
+                        "Plan a trip to Lyon with a table of trains and a hotel"):
+            self.assertIsNone(verify.request_language(english), english)
+        english_plan = "Week 1: run 2 km on Monday, 3 km on Saturday. Rest on the other days. " * 3
+        fix, _ = verify.build_repair_prompt(german, english_plan, [], read_pages=False)
+        self.assertIn("German", fix)
+        german_plan = ("| Woche | Montag | Samstag |\n|---|---|---|\n| 1 | 2 km | 3 km |\n"
+                       "Die anderen Tage sind Ruhetage, und am Sonntag ist eine Pause mit einem Spaziergang. " * 2)
+        self.assertEqual(verify.build_repair_prompt(german, german_plan, [], read_pages=False), ("", False))
+
+    def test_a_partial_answer_is_still_asked_for_the_request_language(self):
+        request = "Compare o preço do iPhone 16 de 128 GB na Amazon e no Mercado Livre. Diga qual é mais barato."
+        english = "Amazon has it at R$4.776,67. I couldn't open the Mercado Livre price without logging in."
+        fix, _ = verify.build_repair_prompt(request, english, [], read_pages=False)
+        self.assertIn("Portuguese", fix)
+        self.assertNotIn("link", fix.lower())
+        portuguese = "Na Amazon custa R$4.776,67. Não consegui abrir o preço no Mercado Livre, que pede login para isso."
+        self.assertNotIn("Portuguese", verify.build_repair_prompt(request, portuguese, [], read_pages=False)[0])
+        self.assertEqual(verify.build_repair_prompt("Compare the iPhone 16 price on two shops.", english, [],
+                                                    read_pages=False), ("", False))
+
+    def test_an_answer_still_without_links_after_its_repair_gets_the_pages_it_read(self):
+        pages = [recovery.PageRecord("https://www.zillow.com/home-values/20330/san-francisco-ca/", "zillow.com", "", 3),
+                 recovery.PageRecord("https://www.redfin.com/city/17151/CA/San-Francisco/housing-market", "redfin.com", "", 5),
+                 recovery.PageRecord("https://www.bing.com/search?q=sf+homes", "bing.com", "", 1),
+                 recovery.PageRecord("https://reinsf.com/", "reinsf.com", "", 2)]
+        request = "San Francisco home prices: the median and its change, with links to three sources."
+        answer = "The median is $1.3M per Redfin, up 4% in a year; Zillow shows a similar typical value. " * 3
+        line = verify.sources_line(request, answer, pages)
+        self.assertTrue(line.startswith("\n\nSources: "))
+        self.assertIn("redfin.com/city", line)
+        self.assertIn("zillow.com/home-values", line)
+        self.assertNotIn("bing.com", line)
+        self.assertNotIn("reinsf.com", line)                     # a home page is not where a fact came from
+        linked = answer + " [Redfin](https://www.redfin.com/city/17151/CA/San-Francisco/housing-market) " \
+                          "[Zillow](https://www.zillow.com/home-values/20330/san-francisco-ca/)"
+        self.assertEqual(verify.sources_line(request, linked, pages), "")
+        self.assertEqual(verify.sources_line(request, "I couldn't find the prices.", pages), "")
+        self.assertEqual(verify.sources_line(request, answer, []), "")
+
     def test_stub_and_python_nudges(self):
         req = "Trouve trois appartements T2 à louer à Lyon pour moins de 1 000 € par mois."
         stub = "J'ai trouvé trois T2 à louer à Lyon sur LeSiteImmo. Les trois annonces les plus récentes sont en haut des résultats."

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+import pathlib
+import tempfile
 import re
 import urllib.parse
 from html.parser import HTMLParser
@@ -25,6 +27,7 @@ from ..safety.policy import _matches
 MAX_URLS = 4
 FETCH_TIMEOUT = 12.0
 MAX_BYTES = 1_500_000
+MAX_PDF_BYTES = 25_000_000      # a PDF larger than this is left to the browser
 DEFAULT_CHARS = 3500
 USER_AGENT = desktop_user_agent()
 
@@ -220,6 +223,7 @@ async def _fetch_one(
     focus: str,
     max_chars: int,
     distiller=None,
+    pdf_pages=None,
 ) -> dict[str, Any]:
     try:
         clean_url, host = parse_url(url)
@@ -245,8 +249,28 @@ async def _fetch_one(
 
     ctype = (resp.headers.get("content-type") or "").lower()
     if resp.status_code >= 400:
+        error = f"HTTP {resp.status_code}"
+        if resp.status_code in (404, 410):
+            # 18 of a day's 73 failed reads were addresses written from memory that the site never had.
+            error += (": the site has no page at this address (a guessed address often does not exist). Search the "
+                      "site or the web for the page instead of trying another guess")
         return {"url": final_url, "ok": False, "status": resp.status_code,
-                "error": f"HTTP {resp.status_code}", "needs_browser": resp.status_code in (401, 403, 429, 503)}
+                "error": error, "needs_browser": resp.status_code in (401, 403, 429, 503)}
+    if "pdf" in ctype and pdf_pages is not None and len(resp.content) <= MAX_PDF_BYTES:
+        # Official figures are often published as PDFs; read as the owner's own PDFs are (files/extract.py).
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = pathlib.Path(tmp) / "page.pdf"
+                path.write_bytes(resp.content)
+                pages = await pdf_pages(path)
+        except Exception as exc:
+            return {"url": final_url, "ok": False, "error": f"Could not read the PDF: {str(exc)[:120]}",
+                    "needs_browser": True}
+        text = "\n".join(f"--- page {n} ---\n{page.strip()}" for n, page in enumerate(pages, 1) if page.strip())
+        if not text.strip():
+            return {"url": final_url, "ok": False, "error": "The PDF has no text to read", "needs_browser": True}
+        return {"url": final_url, "ok": True, "title": final_url.rsplit("/", 1)[-1] or final_url,
+                "content": text[:max_chars], "needs_browser": False}
     if "html" not in ctype and "text/" not in ctype and "xml" not in ctype and "json" not in ctype:
         return {"url": final_url, "ok": False, "error": f"Non-text content ({ctype[:40]})", "needs_browser": True}
 
@@ -291,6 +315,7 @@ async def read_many(
     max_chars_each: int = DEFAULT_CHARS,
     distiller=None,
     transport=None,
+    pdf_pages=None,
 ) -> list[dict[str, Any]]:
     """Fetch and extract up to MAX_URLS web pages in parallel."""
     picked = [str(u).strip() for u in (urls or []) if str(u or "").strip()][:MAX_URLS]
@@ -301,6 +326,6 @@ async def read_many(
     async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, headers=headers, trust_env=False, transport=transport) as client:
         return list(await asyncio.gather(*(
             _fetch_one(client, u, allow=allow or [], block=block or [], focus=focus,
-                       max_chars=per_page, distiller=distiller)
+                       max_chars=per_page, distiller=distiller, pdf_pages=pdf_pages)
             for u in picked
         )))

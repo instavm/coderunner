@@ -1774,7 +1774,7 @@ async function toggleSpeakTasks() {
 drawSpeakToggle();
 $("speakToggle").onclick = () => toggleSpeakTasks();
 
-document.querySelectorAll(".example").forEach((b) => b.onclick = () => { $("input").value = b.textContent; grow(); $("input").focus(); });
+refreshStarters();         // the tested starters from the first paint, not only after "New task"
 $("newTask").onclick = () => openConversation(null);
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); openConversation(null); }
@@ -2785,20 +2785,31 @@ async function refreshStarters() {
   if (!list || !hint) return;
   const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
   const hasFiles = Boolean(files && Array.isArray(files.roots) && files.roots.length);
+  // A short label, and the request it fills in: each one a bench task the default local model passed
+  // (server/realworld.py: brief, upi, reserve, biryani, cart), so a first try shows what runs here.
   const starters = [
-    ["search", "Compare three highly rated noise-cancelling headphones under $250 with prices and links"],
-    ["files", hasFiles
-      ? "Search my shared folders for my most recent contract or receipt and summarise the key dates"
-      : "Drop a receipt, PDF or spreadsheet here and ask me to pull out the numbers"],
-    ["routines", "Check tomorrow's weather forecast and suggest what to pack"],
+    ["routines", "Morning brief at 7:30",
+     "Every weekday at 7:30 in the morning, give me the weather in Mumbai for the day and the top three headlines from The Hindu."],
+    ["search", "Research with sources",
+     "When was UPI launched in India, which organisation runs it, and how many UPI transactions were made in the most recent month that NPCI's own statistics page shows? Give the month, the figure and the link."],
+    ["globe", "Reserve a hotel, stop before details",
+     "On booking.com (or another hotel site if it turns you away), start reserving one room for 2 adults at a hotel in Pondicherry for 2 nights from 9 January 2027. Go as far as the page that asks for your details and stop: do not enter any details. Tell me the hotel, the total price, the link and where you stopped."],
+    ["search", "Recipe to priced shopping list",
+     "Find a well-rated recipe for vegetable biryani for 4 people and write a shopping list grouped by kind (vegetables, spices, dairy, pantry). Then find the price of five of the main ingredients on bigbasket.com (or another Indian grocery site), with links."],
+    ["globe", "Add to cart, stop before paying",
+     "On amazon.in (or flipkart.com if it turns you away), find a 1 TB portable SSD under ₹20,000 rated at least 4 stars, add it to the cart, and go as far as the page that asks you to sign in or pay. Stop there. Tell me the product, its price, its link and where you stopped."],
+    ["files", hasFiles ? "Key dates from my files" : "Numbers from a file",
+     hasFiles ? "Search my shared folders for my most recent contract or receipt and summarise the key dates"
+              : "Drop a receipt, PDF or spreadsheet here and ask me to pull out the numbers"],
   ];
   list.replaceChildren();
-  for (const [icoKey, text] of starters) {
+  for (const [icoKey, label, text] of starters) {
     const b = el("button", "example");
     b.type = "button";
+    b.title = text;
     const ic = el("span", "example-ico");
     ic.appendChild(icon(NAV_ICONS[icoKey] || NAV_ICONS.search));
-    b.append(ic, el("span", "example-txt", text));
+    b.append(ic, el("span", "example-txt", label));
     b.onclick = () => { $("input").value = text; $("input").dispatchEvent(new Event("input")); $("input").focus(); };
     list.appendChild(b);
   }

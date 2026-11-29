@@ -663,7 +663,10 @@ def browser_tools(svc) -> list[Tool]:
                 svc._foundation_ready = bool(ane_llm.probe_foundation().get("available"))
             if svc._foundation_ready:
                 distiller = ane_llm.distill_with_foundation
-        results = await reader.read_many(raw_urls, focus=focus, allow=allow, block=block, distiller=distiller)
+        media = getattr(getattr(svc, "files", None), "media", None)
+        pdf_pages = (lambda path: media.pages(path, read_scans=False)) if media is not None else None
+        results = await reader.read_many(raw_urls, focus=focus, allow=allow, block=block, distiller=distiller,
+                                         pdf_pages=pdf_pages)
         if not results:
             return "Error: pass 1 to 4 http(s) URLs in urls."
         out_parts: list[str] = []

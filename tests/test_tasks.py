@@ -138,6 +138,16 @@ class ShoppingAndSupport(unittest.TestCase):
                 self.assertFalse(tasks.check_groceries(f"{name} ₹{item + fee}", self.site)[0])
         for formatted in (answer + ".", f"{winner}, {total} rupees", f"{winner} Rs. {total}.00"):
             self.assertTrue(tasks.check_groceries(formatted, self.site)[0], formatted)
+        # Naming the other stores too is fine; naming another as the cheapest is not.
+        other = next(n for n, (p, f, a) in offers.items() if a and n != winner)
+        sold = next(n for n, (p, f, a) in offers.items() if not a)
+        other_total = sum(offers[other][:2])
+        for fuller in (f"{winner} — ₹{total}. {other} came to ₹{other_total} and {sold} is sold out.",
+                       f"{other} ₹{other_total}, {sold} sold out, so the cheapest is {winner} at ₹{total}."):
+            self.assertTrue(tasks.check_groceries(fuller, self.site)[0], fuller)
+        for crowned in (f"{other} ₹{other_total} is the cheapest; {winner} ₹{total}.",
+                        f"The cheapest is {other} at ₹{other_total}. {winner} ₹{total}."):
+            self.assertFalse(tasks.check_groceries(crowned, self.site)[0], crowned)
         self.site.reset()
         self.assertFalse(self.site.stock_checked)
 

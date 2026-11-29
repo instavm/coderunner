@@ -368,7 +368,16 @@ class SlotServer:
             self.held[slot] = self.files[name] if self.resumes else 0
             return httpx.Response(200, json={"id_slot": slot, "n_restored": self.files[name]})
         body = json.loads(request.content)
+        if request.url.path.endswith("/apply-template"):        # rendering touches no slot
+            text = "".join(f"<{m['role']}>{m.get('content', '')}" for m in body["messages"])
+            return httpx.Response(200, json={"prompt": text})
         slot = body.get("id_slot")
+        if request.url.path.endswith("/completion"):            # the judge's one token, in its slot
+            tokens = len(body["prompt"])
+            cached = min(self.held.get(slot, 0), tokens)
+            self.held = {slot: tokens}
+            self.log.append(f"chat {slot} cached={cached}")
+            return httpx.Response(200, json={"content": "A"})
         tokens = sum(len(str(m.get("content", ""))) for m in body["messages"])
         cached = min(self.held.get(slot, 0), tokens)
         self.held = {slot: tokens}              # the others are emptied

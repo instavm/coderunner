@@ -35,7 +35,7 @@ from ..files import attached
 from ..models import sites as fixtures
 from ..models import tasks as sample
 from ..safety.policy import current_run
-from . import realworld
+from . import buildsuite, realworld
 
 FIXTURES = pathlib.Path(sample.__file__).parent / "fixtures"
 SAMPLE = {task.name: task for task in sample.TASKS}
@@ -161,7 +161,7 @@ CHECKS = [
 
 
 SUITES = {"check": CHECKS, "real": realworld.EVERY, "research": realworld.RESEARCH, "world": realworld.WORLD,
-          "everyday": realworld.EVERYDAY}
+          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS}
 WEB = ("real", "research", "world", "everyday")         # the sets run on real websites
 ANSWER_CHARS = 6000                 # of each answer kept in the result, to read one model's against another's
 REAL_STEPS = 60                     # a trip plan over several sites needs more steps than a day's ordinary task
@@ -213,7 +213,7 @@ class CheckJob:
                 "real": {"names": [{"name": t.name, "what": t.what, "long": t.long, "kind": t.kind} for t in realworld.EVERY],
                          "result": self.result if self.suite == "real" and self.result else last("real")},
                 "check": last("check"), "research": last("research"), "world": last("world"),
-                "everyday": last("everyday")}
+                "everyday": last("everyday"), "build": last("build")}
 
     @staticmethod
     async def _started(tasks, task_id: str):
@@ -249,7 +249,8 @@ class CheckJob:
         unknown = [n for n in names or [] if n not in {c.name for c in pool}]
         if unknown:
             return f"No such check: {', '.join(unknown)}. There are: {', '.join(c.name for c in pool)}."
-        chosen = [c for c in pool if (c.name in names if names else long or suite in WEB or not c.long)]
+        chosen = [c for c in pool if (c.name in names if names else long or suite in WEB or suite == "build"
+                                      or not c.long)]
         self.state, self.lines, self.result, self.suite, self.minutes = "running", [], None, suite, max(0, int(minutes or 0))
         self.tasks = [{"name": c.name, "what": c.what, "kind": getattr(c, "kind", ""), "state": "waiting", "why": "",
                        "seconds": None, "steps": None,
@@ -279,7 +280,7 @@ class CheckJob:
             "browser": "" if browser is not None else "no browser is set up",
             "search": "" if getattr(files, "embedder", None) is not None else "file search is not set up",
             "driver": "" if getattr(svc, "driver", None) is not None else
-                      "the browser driver is not used with Claude" if getattr(svc, "remote", None) else "no browser driver is set up",
+                      "the browser driver is not used in remote mode" if getattr(svc, "remote", None) else "no browser driver is set up",
             "routines": "" if getattr(svc, "scheduler", None) is not None else "routines are not set up",
         }
 
@@ -345,6 +346,12 @@ class CheckJob:
                 run.site.host = self.daemon.driver.gateway_address() if config.get("browser.mode") == "computer" else "127.0.0.1"
                 server, serving = await run.site.start()
                 config.set("browser.allow", allow_before + [run.site.host])
+            if self.suite == "build" and not able["sandbox"]:
+                # Programs served from the sandbox, opened by the browser at its address for the run only.
+                problem = await buildsuite.prepare(svc, str(config.get("browser.mode") or ""))
+                if problem:
+                    able["sandbox"] = problem
+                config.set("browser.allow", allow_before + buildsuite.hosts())
             if "search" in needs and not able["search"]:
                 fixtures.write_documents(documents)
                 svc.files.add_root(str(documents))
@@ -373,6 +380,8 @@ class CheckJob:
             with contextlib.suppress(ValueError):
                 svc.policy._listeners.remove(approve)
             config.set("browser.allow", allow_before)
+            if self.suite == "build":
+                await buildsuite.tidy(svc)
             config.set("agent.max_steps", steps_before)
             config.set("agent.site_recipes", recipes_before)
             self._drop_routines()
@@ -501,7 +510,18 @@ class CheckJob:
                 # Ended before a single step: the model server switched or went away under it. Not the model's
                 # doing, so not counted either way (a run's passportfees "failed" with 0 steps at a switch).
                 return "invalid", answer[:200] or "ended before its first step", {}
+            if status == "failed":
+                # A task CodeRunner itself broke says only "something went wrong on my side": the error is in the
+                # audit trail. Named here, a bug reads as one (two crashes read as model failures for a day).
+                ids = {e.get("task") for e in events if e.get("task")}
+                error = next((e.get("error") for e in reversed(self.daemon.svc.audit.tail(2000))
+                              if e.get("event") == "task.failed" and e.get("task") in ids), "")
+                if error:
+                    return "failed", f"CodeRunner error: {error[:180]}", {}
             return "failed", answer[:200] or f"the task ended as {status}", {}
+        if isinstance(check, buildsuite.Build):         # graded on the running page, not on the words
+            passed, why = await check.grade(answer, events, self.daemon.svc)
+            return ("passed" if passed else "failed"), why, {}
         if not isinstance(check, realworld.Real):
             passed, why = check.check(answer, run)
             if passed and check.tool and check.tool not in run.tools:
