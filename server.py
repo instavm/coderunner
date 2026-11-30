@@ -1535,6 +1535,7 @@ import desktop  # noqa: E402
 app.add_route("/v1/desktop", desktop.api_desktop, methods=["GET", "POST"])
 from starlette.routing import WebSocketRoute  # noqa: E402
 app.router.routes.append(WebSocketRoute("/v1/browser/cdp", desktop.cdp_socket))
+app.router.routes.append(WebSocketRoute("/v1/desktop/screen", desktop.screen_socket))
 if terminal is not None:              # the owner's terminal: a PTY as the desktop user, behind the same token
     app.router.routes.append(WebSocketRoute("/v1/terminal", terminal.terminal_socket))
 

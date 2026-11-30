@@ -269,6 +269,25 @@ class RepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await keeper.ensure(desktop=True))
         self.assertEqual(events(keeper, "computer.repair")[0]["problem"], "screen")
 
+    async def test_a_vm_reached_on_loopback_shows_its_screen_through_its_server_never_this_machines_port(self):
+        # Docker publishes only the server's port: 127.0.0.1:5900 is this machine's, on a Linux PC sharing its
+        # desktop the owner's real screen.
+        vm = FakeVM()
+        vm.base_url = "http://127.0.0.1:8222"
+        keeper = make(vm)
+        dialled, asked = [], []
+
+        async def vnc(host, port):
+            dialled.append((host, port))
+            return True
+
+        async def screen(sandbox):
+            asked.append(sandbox)
+            return vm.session
+        keeper._vnc_check, keeper._screen_check = vnc, screen
+        self.assertTrue(await keeper.ensure(desktop=True))
+        self.assertEqual((dialled, asked), ([], [vm]))
+
     async def test_a_server_that_stops_answering_gets_the_vm_stopped_and_started(self):
         vm = FakeVM()
         keeper = make(vm)
