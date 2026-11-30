@@ -472,6 +472,24 @@ class HubTests(TempHome):
         self.assertEqual(files[-1]["kind"], "mmproj")
         self.assertEqual(len(hub.gguf_files("org/M-GGUF", "Q4_K_M", vision=False)), 3)
 
+    def test_the_file_the_catalog_names_is_taken_over_the_resolvers_when_the_repository_has_it(self):
+        # prism-ml's repositories hold a Prism-only packing beside the stock one, and the resolver gives that one.
+        routes = {"/v2/prism-ml/B-gguf/manifests/Q2_0": {
+                      "ggufFile": {"rfilename": "B-PQ2_0.gguf", "size": 24, "lfs": {"sha256": "p" * 64}},
+                      "mmprojFile": {"rfilename": "B-mmproj-Q8_0.gguf", "size": 6, "lfs": {"sha256": "m" * 64}}},
+                  "/api/models/prism-ml/B-gguf": {"sha": "abc", "siblings": [
+                      {"rfilename": "B-PQ2_0.gguf", "size": 24, "lfs": {"sha256": "p" * 64}},
+                      {"rfilename": "B-Q2_0.gguf", "size": 25, "lfs": {"sha256": "q" * 64}},
+                      {"rfilename": "B-mmproj-Q8_0.gguf", "size": 6, "lfs": {"sha256": "m" * 64}}]}}
+        hub = Hub(httpx.Client(transport=hf_transport(routes)), cache_dir=False)
+        files = hub.gguf_files("prism-ml/B-gguf", "Q2_0", file="B-Q2_0.gguf")
+        self.assertEqual([(f["file"], f["size"], f["sha256"][0]) for f in files],
+                         [("B-Q2_0.gguf", 25, "q"), ("B-mmproj-Q8_0.gguf", 6, "m")])
+        # Without a name, or with one the repository no longer has, the resolver's file stands.
+        self.assertEqual(hub.gguf_files("prism-ml/B-gguf", "Q2_0")[0]["file"], "B-PQ2_0.gguf")
+        self.assertEqual(hub.gguf_files("prism-ml/B-gguf", "Q2_0", file="B-Q2_0-00001-of-00002.gguf")[0]["file"],
+                         "B-PQ2_0.gguf")
+
     def test_a_rate_limit_says_when_to_try_again_and_yesterdays_answer_still_serves(self):
         limited = {"/api/models/org/M": lambda request: httpx.Response(
             429, headers={"ratelimit": '"api";r=0;t=252', "ratelimit-policy": '"fixed window";"api";q=500;w=300'},
@@ -1537,6 +1555,25 @@ class OllamaVersionTests(TempHome):
         with self.assertRaisesRegex(RuntimeError, "install zstd|could not be unpacked"):
             runtimes._unpack(work / "bad.tar.zst", work / "out")
 
+
+    def test_a_prism_packing_fetched_for_stock_llama_cpp_is_not_an_install(self):
+        # What a setup from before the fix left: the file only Prism's build reads, recorded as the model.
+        folder = self.home / "models" / "prism-ml--B-gguf"
+        folder.mkdir(parents=True)
+        (folder / "B-PQ2_0.gguf").write_bytes(b"prism")
+        (folder / "B-Q2_0.gguf").write_bytes(b"stock")
+        rt = runtimes.LlamaCppRuntime(Config({}, path=self.home / "config.json"))
+        state = rt._state()
+        state.setdefault("models", {})["b"] = {"model": str(folder / "B-PQ2_0.gguf"), "mmproj": None}
+        rt._save(state)
+        self.assertFalse(rt.installed({"id": "b"}))
+        state["models"]["b"]["model"] = str(folder / "B-Q2_0.gguf")
+        rt._save(state)
+        self.assertTrue(rt.installed({"id": "b"}))
+        for name in ("B-PTQ1_0.gguf", "B-PQ2_0-MTP-Q8_0.gguf"):
+            self.assertTrue(rt._prism_packed(str(folder / name)), name)
+        for name in ("B-Q2_0.gguf", "Qwen3.5-9B-Q4_K_M.gguf", "M-UD-Q4_K_XL-00001-of-00003.gguf", "B-mmproj-Q8_0.gguf"):
+            self.assertFalse(rt._prism_packed(str(folder / name)), name)
 
     def test_an_archive_is_kept_inside_its_folder_on_a_python_without_the_filter(self):
         # Python 3.10.11, the last 3.10 with a macOS installer, refuses extractall's filter argument.

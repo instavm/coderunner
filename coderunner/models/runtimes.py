@@ -677,7 +677,9 @@ class LlamaCppRuntime(Runtime):
             self._save(state)
             return
         commit = hub.model_info(art["repo"]).get("sha") or "main"
-        files = hub.gguf_files(art["repo"], art["quant"], vision=catalog.needs_mmproj(entry, self.name))
+        files = hub.gguf_files(art["repo"], art["quant"], vision=catalog.needs_mmproj(entry, self.name),
+                               file=art.get("file"))
+        mistaken = (self._state().get("models", {}).get(entry["id"]) or {}).get("model")
         folder = self.root / art["repo"].replace("/", "--")
         record = {"repo": art["repo"], "commit": commit, "model": None, "mmproj": None}
         for f in files:
@@ -690,10 +692,22 @@ class LlamaCppRuntime(Runtime):
         state = self._state()
         state.setdefault("models", {})[entry["id"]] = record
         self._save(state)
+        if self._prism_packed(mistaken) and mistaken != record["model"]:
+            with contextlib.suppress(OSError):          # the packing fetched by mistake: gigabytes nothing reads
+                os.unlink(mistaken)
 
     def installed(self, entry: dict) -> bool:
         record = self._state().get("models", {}).get(entry["id"]) or {}
+        if self._prism_packed(record.get("model")):
+            return False            # fetched by mistake: fetched again as the stock file, and removed then (pull)
         return bool(record.get("model")) and os.path.exists(record["model"])
+
+    def _prism_packed(self, path: str | None) -> bool:
+        """Whether a model file is one of Prism's own packings (…-PQ2_0.gguf, …-PTQ1_0.gguf) under a runtime
+        that cannot read them: only Prism's build of llama.cpp can. Hugging Face's resolver gave these for the
+        stock Q2_0 (Hub.gguf_files), and a model fetched so never loads."""
+        import re
+        return self.name != "prism" and bool(path) and bool(re.search(r"-PT?Q\d+_\d+(-|\.gguf$)", os.path.basename(path)))
 
     def remove(self, entry: dict) -> None:
         state = self._state()

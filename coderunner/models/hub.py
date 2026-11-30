@@ -210,13 +210,21 @@ class Hub:
         return self._get_json(f"{endpoint()}/v2/{repo}/manifests/{quant}", f"manifest-{repo}-{quant}",
                               {"User-Agent": "llama-cpp"})
 
-    def gguf_files(self, repo: str, quant: str, vision: bool = True, revision: str | None = None) -> list[dict]:
-        """Every file to fetch for a quant: all shards of a split GGUF, then the projector."""
+    def gguf_files(self, repo: str, quant: str, vision: bool = True, revision: str | None = None,
+                   file: str | None = None) -> list[dict]:
+        """Every file to fetch for a quant: all shards of a split GGUF, then the projector. `file`: the file the
+        catalog names for it, taken when the repository has it. The resolver matches a quant by the end of a
+        name, and prism-ml's repositories hold Ternary-Bonsai-2-9B-PQ2_0.gguf (Prism's packing, which stock
+        llama.cpp cannot read) beside ...-Q2_0.gguf: asked for Q2_0 it gave the first, and setup ended at
+        "llama-server exited with code 1" after the whole download. A named file the repository no longer has
+        (shards counted again, a file renamed) leaves the resolver's answer."""
         data = self.manifest(repo, quant)
         main = data.get("ggufFile") or {}
         if not main.get("rfilename"):
             raise HubError(f"{repo} has no GGUF for {quant}")
         siblings = {s["rfilename"]: s for s in self.model_info(repo, revision).get("siblings", [])}
+        if file and file != main["rfilename"] and file in siblings:
+            main = {"rfilename": file}
 
         def describe(name: str, kind: str, meta: dict | None = None) -> dict:
             sib = siblings.get(name, {})
