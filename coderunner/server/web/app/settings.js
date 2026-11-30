@@ -646,7 +646,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       }
       srcRows.push(row(label, fullDesc, ctrls));
     }
-    body.appendChild(group("Apps in search", srcRows));
+    if (onMac()) body.appendChild(group("Apps in search", srcRows));     // Mail, Messages, Notes, Calendar: the Mac's
 
     body.appendChild(group("Indexing preferences", [
       row("Index photos, audio and video", "Uses Core ML on the Neural Engine to search pictures and recordings.",
