@@ -1109,14 +1109,49 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse(shown)
 
     async def computer_screen(websocket: WebSocket):
-        """The VM's VNC server, relayed as a binary websocket for the app's viewer (noVNC)."""
+        """The VM's VNC server, relayed as a binary websocket for the app's viewer (noVNC). A VM reached on a port
+        published to loopback (Docker, a VM on a host-only network) sends its screen through its own server's
+        websocket: this machine's port 5900 is not the VM's, and on a Linux PC sharing its desktop it was the
+        owner's real screen, unprotected."""
         from urllib.parse import urlsplit
+
+        from websockets.asyncio.client import connect
+
+        from ..sandbox.client import on_loopback
         offered = websocket.scope.get("subprotocols") or []
         await websocket.accept(subprotocol="binary" if "binary" in offered else None)
-        host = urlsplit(svc.sandbox.base_url).hostname or "127.0.0.1"
+        sandbox = svc.sandbox
         try:
-            info = await svc.sandbox.desktop(start=True)
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(info.get("port") or 5900)), 10)
+            info = await sandbox.desktop(start=True)
+            if on_loopback(sandbox.base_url):
+                remote = await connect(sandbox.screen_url(), additional_headers={"Authorization": f"Bearer {sandbox.token}"},
+                                       max_size=None, open_timeout=10, ping_interval=None, proxy=None)
+
+                async def send(data: bytes) -> None:
+                    await remote.send(data)
+
+                async def chunks():
+                    async for data in remote:
+                        yield data if isinstance(data, bytes) else data.encode()
+
+                async def close() -> None:
+                    await remote.close()
+            else:
+                host = urlsplit(sandbox.base_url).hostname
+                if not host:
+                    raise ConnectionError("the sandbox has no address")
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(info.get("port") or 5900)), 10)
+
+                async def send(data: bytes) -> None:
+                    writer.write(data)
+                    await writer.drain()
+
+                async def chunks():
+                    while chunk := await reader.read(65536):
+                        yield chunk
+
+                async def close() -> None:
+                    writer.close()
         except Exception:
             keeper = getattr(svc, "computer", None)
             if keeper is not None:
@@ -1131,24 +1166,23 @@ def admin_app(svc, daemon) -> Starlette:
                     message = await websocket.receive()
                     if message["type"] == "websocket.disconnect":
                         return
-                    data = message.get("bytes") or (message.get("text") or "").encode()
-                    writer.write(data)
-                    await writer.drain()
-            except (WebSocketDisconnect, ConnectionError, RuntimeError):
+                    await send(message.get("bytes") or (message.get("text") or "").encode())
+            except Exception:             # the app or the VM's side went away
                 return
 
         async def downstream():
             try:
-                while chunk := await reader.read(65536):
+                async for chunk in chunks():
                     await websocket.send_bytes(chunk)
-            except (ConnectionError, RuntimeError):
+            except Exception:
                 return
 
         tasks = [asyncio.create_task(upstream()), asyncio.create_task(downstream())]
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in tasks:
             task.cancel()
-        writer.close()
+        with contextlib.suppress(Exception):
+            await close()
         with contextlib.suppress(Exception):
             await websocket.close()
 

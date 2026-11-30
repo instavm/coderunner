@@ -36,6 +36,8 @@ import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
+from .client import on_loopback
+
 READY, WORKING, FAILED, DISK_FULL, ABSENT = "ready", "working", "failed", "disk_full", "absent"
 _DISK = "Your Mac's disk" if sys.platform == "darwin" else "This computer's disk"
 MESSAGES = {
@@ -114,6 +116,18 @@ async def _vnc_answers(host: str, port: int) -> bool:
         writer.close()
 
 
+async def _screen_answers(sandbox) -> bool:
+    """The same greeting through the sandbox server's websocket, for a VM reached on a loopback port."""
+    from websockets.asyncio.client import connect
+    try:
+        async with connect(sandbox.screen_url(), additional_headers={"Authorization": f"Bearer {sandbox.token}"},
+                           open_timeout=5, ping_interval=None, proxy=None) as remote:
+            first = await asyncio.wait_for(remote.recv(), 5)
+    except Exception:
+        return False
+    return (first if isinstance(first, bytes) else first.encode()).startswith(b"RFB ")
+
+
 class Keeper:
     BACKOFF = (5, 15, 45, 120)      # seconds between attempts
     REST_S = 300                    # after the attempts fail, asking again only tries after this (doubling)
@@ -132,6 +146,7 @@ class Keeper:
     def __init__(self, config, driver, sandbox, audit, *, installer: Callable | None = None,
                  on_mode: Callable[[], Any] | None = None, disk_free_gb: Callable[[], float] | None = None,
                  vnc_check: Callable[[str, int], Awaitable[bool]] | None = None,
+                 screen_check: Callable[[Any], Awaitable[bool]] | None = None,
                  sleep: Callable[[float], Awaitable] | None = None, clock: Callable[[], float] = time.monotonic,
                  busy: Callable[[], bool] | None = None, owner_away: Callable[[], bool] | None = None,
                  recreate: Callable[[Any], bool] | None = None, tidy_file: pathlib.Path | None = None,
@@ -150,6 +165,7 @@ class Keeper:
         self._on_mode = on_mode
         self._disk_free_gb = disk_free_gb or self._mac_disk_free_gb
         self._vnc_check = vnc_check or _vnc_answers
+        self._screen_check = screen_check or _screen_answers
         self._sleep = sleep or asyncio.sleep
         self._clock = clock
         self.state = "idle"
@@ -307,8 +323,13 @@ class Keeper:
             return "unavailable" if kind == "installed" else kind
         if not info.get("running"):
             return "session"
-        host = urlsplit(getattr(self.sandbox, "base_url", "") or "").hostname or "127.0.0.1"
-        if not await self._vnc_check(host, int(info.get("port") or 5900)):
+        if on_loopback(getattr(self.sandbox, "base_url", "") or ""):
+            # Only the server's port is published: this machine's own 5900 can be the owner's screen sharing.
+            answered = await self._screen_check(self.sandbox)
+        else:
+            host = urlsplit(getattr(self.sandbox, "base_url", "") or "").hostname
+            answered = bool(host) and await self._vnc_check(host, int(info.get("port") or 5900))
+        if not answered:
             return "screen"
         await self._browser()
         return None

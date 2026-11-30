@@ -1,8 +1,9 @@
 """The sandbox's own computer: a Linux desktop (Xvnc + Xfce) the owner can watch and take over, with Google Chrome
 on it for the assistant's browsing.
 
-The screen is served over VNC (password from /v1/desktop) on the VM's private network; the daemon relays it to the
-app. Chrome runs as the unprivileged desktop user with --remote-debugging-pipe, so it opens no DevTools port; the
+The screen is served over VNC (password from /v1/desktop) on the VM's private network, and relayed on the server's
+authenticated websocket /v1/desktop/screen for a sandbox whose only published port is the server's (Docker, a VM on
+a host-only network); the daemon relays it to the app. Chrome runs as the unprivileged desktop user with --remote-debugging-pipe, so it opens no DevTools port; the
 pipe is relayed to the daemon's browser broker over the server's authenticated websocket /v1/browser/cdp, one
 client at a time. Chrome outlives a client: the owner's tabs and logins stay on screen between tasks, and when a
 client goes, the relay detaches its sessions and stops its request interception so nothing is left waiting.
@@ -381,3 +382,42 @@ async def cdp_socket(websocket: WebSocket):
             CHROME_RELAY.client = None
             if CHROME_RELAY.running():
                 CHROME_RELAY.release()
+
+
+async def screen_socket(websocket: WebSocket):
+    """The screen's VNC server as binary websocket messages, for a daemon that reaches this sandbox only through
+    the server's own port. The daemon never dials VNC on a published loopback port: on the owner's machine that
+    port can be their own screen sharing."""
+    await websocket.accept()
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", VNC_PORT), 10)
+    except (OSError, asyncio.TimeoutError):
+        await websocket.close(code=1011, reason="The screen is not running.")
+        return
+
+    async def up():
+        try:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    return
+                data = message.get("bytes") or (message.get("text") or "").encode()
+                writer.write(data)
+                await writer.drain()
+        except (WebSocketDisconnect, ConnectionError, RuntimeError):
+            return
+
+    async def down():
+        try:
+            while chunk := await reader.read(65536):
+                await websocket.send_bytes(chunk)
+        except (ConnectionError, RuntimeError):
+            return
+
+    tasks = [asyncio.create_task(up()), asyncio.create_task(down())]
+    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    for task in tasks:
+        task.cancel()
+    writer.close()
+    with contextlib.suppress(Exception):
+        await websocket.close()

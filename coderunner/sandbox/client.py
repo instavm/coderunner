@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 
 EXEC_TIMEOUT = 600          # the sandbox's own limit for a run (CODERUNNER_EXEC_TIMEOUT in the image)
+
+
+def on_loopback(url: str) -> bool:
+    """The VM is reached on a port published to this machine's loopback (Docker, a VM on a host-only network), so
+    its other ports are not this address's: this machine's 5900 can be the owner's own screen sharing."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class ShellUnsupported(Exception):
@@ -101,6 +115,10 @@ class SandboxClient:
     def terminal_url(self) -> str:
         """The VM's terminal websocket (the owner's PTY); opened with the same credential."""
         return self.base_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/v1/terminal"
+
+    def screen_url(self) -> str:
+        """The VM's screen (its VNC server) as a websocket on the server's port; opened with the same credential."""
+        return self.base_url.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/v1/desktop/screen"
 
     async def aclose(self) -> None:
         await self._client.aclose()

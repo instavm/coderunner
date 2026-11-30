@@ -1,7 +1,7 @@
 // CodeRunner app: tasks run in the background on the daemon; this page shows what each one does as it happens,
 // and the sandbox computer's screen, which the owner can watch or take over.
 import RFB from "./novnc/core/rfb.js";
-import {el, richText, inline, markdown, answer as answered, itemCards, setHost, thisMachine, yourMachine, hostBrowser} from "./render.js";
+import {el, richText, inline, markdown, answer as answered, itemCards, setHost, onMac, thisMachine, yourMachine, hostBrowser} from "./render.js";
 import {createSettings} from "./settings.js";
 import {fileSearch} from "./filesearch.js";
 
@@ -745,7 +745,7 @@ class TaskView {
           saveNote.textContent = "Saved"; setTimeout(() => { saveNote.textContent = "Save to Notes"; saveNote.disabled = false; }, 1600);
         } catch (err) { saveNote.disabled = false; saveNote.textContent = "Save to Notes"; notice(err.message); }
       };
-      acts.appendChild(saveNote);
+      if (onMac()) acts.appendChild(saveNote);          // Apple Notes: nowhere to save it off a Mac
       if (/\b(?:subject:|dear\s+\w|regards,|sincerely,)/i.test(String(e.reply || ""))) {
         const draftMail = el("button", "copy-btn", "Draft in Mail");
         draftMail.type = "button";
@@ -1826,6 +1826,11 @@ drawSpeakToggle();
 $("speakToggle").onclick = () => toggleSpeakTasks();
 
 refreshStarters();         // the starters from the first paint, not only after "New task"
+// Shortcut hints name the keys of the machine the app runs on: ⌘ on a Mac, Ctrl anywhere else.
+if (!/Mac/i.test(navigator.platform || "")) {
+  for (const node of document.querySelectorAll(".nav-kbd")) node.textContent = node.textContent.replace("⌘", "Ctrl+");
+  for (const node of document.querySelectorAll("[title*='⌘']")) node.title = node.title.replace("⌘", "Ctrl+");
+}
 $("newTask").onclick = () => openConversation(null);
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); openConversation(null); }
@@ -2887,7 +2892,9 @@ async function renderReachStep() {
     }
     card.append(el("div", "setup-label", "Folders"), list);
   }
-  const safeApps = (connData.connectors || []).filter((c) => ["calendar", "reminders", "notes", "mail", "contacts"].includes(c.name) && !c.enabled);
+  // The Mac's own apps: off a Mac there is nothing for them to read, and a ticked one was dropped without a word.
+  const safeApps = connData.supported === false ? [] :
+    (connData.connectors || []).filter((c) => ["calendar", "reminders", "notes", "mail", "contacts"].includes(c.name) && !c.enabled);
   if (safeApps.length) {
     const list = el("div", "set-list");
     for (const c of safeApps) {

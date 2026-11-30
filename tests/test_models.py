@@ -2489,6 +2489,13 @@ class PrismTests(TempHome):
         awake = runtimes.PrismRuntime(self.config(idle_unload_minutes=0), hw=apple(18))
         self.assertNotIn("--sleep-idle-seconds", awake.command({"model": "/m.gguf", "ctx": 8192, "alias": "b"}))
         self.assertEqual(runtimes.OllamaRuntime(self.config())._env()["OLLAMA_KEEP_ALIVE"], "600s")
+        # A folder chosen for models (another disk) is where Ollama keeps them, not ~/.ollama on the system disk.
+        elsewhere = self.config()
+        elsewhere.set("models.dir", "/media/shared/models")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OLLAMA_MODELS", None)
+            self.assertNotIn("OLLAMA_MODELS", runtimes.OllamaRuntime(self.config())._env())
+            self.assertEqual(runtimes.OllamaRuntime(elsewhere)._env()["OLLAMA_MODELS"], "/media/shared/models/ollama")
         # Locked weights cannot be reclaimed; with a second model loaded an 18 GB Mac froze. Opt-in only.
         locked = runtimes.PrismRuntime(self.config(lock_weights=True), hw=apple(18))
         self.assertIn("--load-mode mlock", " ".join(locked.command({"model": "/m.gguf", "ctx": 8192,

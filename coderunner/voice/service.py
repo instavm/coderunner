@@ -82,7 +82,7 @@ class Voice:
 
     @property
     def qwen(self) -> QwenASR:
-        return QwenASR(self._get("asr_model"), self.timeout)
+        return QwenASR(self._get("asr_model"), self.timeout, self.config)
 
     def ffmpeg(self) -> str | None:
         return find_binary("ffmpeg", self._get("ffmpeg"))

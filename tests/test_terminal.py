@@ -231,15 +231,49 @@ class OwnerTypingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(emitted, [{"type": "note", "text": WAITING}])
 
 
+class SandboxScreenTests(unittest.TestCase):
+    """/v1/desktop/screen: the VM's VNC server as websocket messages, behind the server's credential."""
+
+    def test_bytes_pass_both_ways_between_the_websocket_and_the_vnc_server(self):
+        import socket
+        import desktop
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def vnc():
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(b"RFB 003.008\n")
+                conn.sendall(b"echo:" + conn.recv(64))
+        threading.Thread(target=vnc, daemon=True).start()
+        app = Starlette(routes=[WebSocketRoute("/v1/desktop/screen", desktop.screen_socket)])
+        with mock.patch.object(desktop, "VNC_PORT", listener.getsockname()[1]), TestClient(app) as client:
+            with client.websocket_connect("/v1/desktop/screen") as ws:
+                self.assertEqual(ws.receive_bytes(), b"RFB 003.008\n")
+                ws.send_bytes(b"RFB 003.008\n")
+                self.assertEqual(ws.receive_bytes(), b"echo:RFB 003.008\n")
+
+    def test_no_screen_running_closes_the_websocket(self):
+        import desktop
+        app = Starlette(routes=[WebSocketRoute("/v1/desktop/screen", desktop.screen_socket)])
+        with mock.patch.object(desktop, "VNC_PORT", 9), TestClient(app) as client:
+            with self.assertRaises(WebSocketDisconnect):
+                with client.websocket_connect("/v1/desktop/screen") as ws:
+                    ws.receive_bytes()
+
+
 class GatewayRelayTests(unittest.TestCase):
     """/api/computer/terminal: the owner's credential, relayed to the VM's /v1/terminal with the sandbox's."""
 
     def setUp(self):
         from websockets.sync.server import serve
-        self.seen = {"headers": [], "frames": []}
+        self.seen = {"headers": [], "frames": [], "paths": []}
 
         def handler(connection):
             self.seen["headers"].append(connection.request.headers.get("Authorization"))
+            self.seen["paths"].append(connection.request.path)
             connection.send(b"welcome\r\n")
             for message in connection:
                 self.seen["frames"].append(message)
@@ -281,6 +315,28 @@ class GatewayRelayTests(unittest.TestCase):
             self.assertEqual(self.seen["frames"], ['{"type":"resize","cols":80,"rows":24}', b"ls\r"])
             events = [line for line in svc.audit.path.read_text().splitlines() if "terminal_opened" in line]
             self.assertEqual(len(events), 1)
+
+    def test_a_vm_on_a_loopback_port_sends_its_screen_through_its_server_not_this_machines_5900(self):
+        # Docker publishes only 127.0.0.1:8222; this machine's 5900 was the owner's own desktop (x11vnc).
+        from fakes import Svc
+        from test_gateway import ADMIN, SANDBOX, FakeDaemon
+        from coderunner.agent import build_registry
+        from coderunner.sandbox.client import SandboxClient
+        from coderunner.server.gateway import admin_app
+        svc = Svc()
+        svc.registry = build_registry(svc)
+        svc.sandbox = SandboxClient(f"http://127.0.0.1:{self.port}", SANDBOX)
+        svc.sandbox.desktop = mock.AsyncMock(return_value={"available": True, "running": True, "port": 5900})
+        dialled = mock.AsyncMock(side_effect=AssertionError("dialled this machine's VNC port"))
+        app = admin_app(svc, FakeDaemon(svc))
+        with mock.patch("asyncio.open_connection", dialled), TestClient(app, base_url="http://127.0.0.1:8224") as client:
+            with client.websocket_connect("/api/computer/screen", headers={"Authorization": "Bearer " + ADMIN}) as ws:
+                self.assertEqual(ws.receive_bytes(), b"welcome\r\n")
+                ws.send_bytes(b"RFB 003.008\n")
+                self.assertEqual(ws.receive_bytes(), b"got:RFB 003.008\n")
+        dialled.assert_not_called()
+        self.assertEqual(self.seen["headers"], ["Bearer " + SANDBOX])
+        self.assertEqual(self.seen["paths"], ["/v1/desktop/screen"])
 
     def test_no_vm_closes_quietly_and_asks_the_keeper(self):
         from fakes import Svc

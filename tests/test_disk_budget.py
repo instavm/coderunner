@@ -363,7 +363,7 @@ class BuildLeftoverTests(unittest.TestCase):
         deleted = [c.split()[-1] for c in calls if c.startswith("image delete")]
         self.assertEqual(deleted, [f"node@{digests[0]}", f"python@{digests[1]}"])
         self.assertEqual(install.count("remove_build_leftovers\n"), 2)       # after both Apple builds
-        self.assertEqual(install.count("docker image prune -f"), 2)           # dangling only, after Docker builds
+        self.assertEqual(install.count("docker image prune -f"), 1)           # dangling only, after the Docker build
         self.assertNotIn("image prune --all", install)
         self.assertNotIn("image prune -a", install)
 
