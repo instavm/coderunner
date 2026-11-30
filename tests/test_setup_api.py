@@ -39,6 +39,25 @@ class SetupJobTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def test_off_a_mac_the_speech_model_voice_setup_downloads_is_in_the_plan_and_its_total(self):
+        # A Linux PC's setup said "9.3 GB to download", then fetched Qwen3-ASR too and filled the disk.
+        import tempfile
+
+        from coderunner.voice import apple as apple_module
+        from coderunner.voice.parakeet import ParakeetSpeech
+        from coderunner.voice.qwen import MODELS
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.svc.config.set("models.dir", folder.name)
+        self.svc.config.set("voice.asr_model", "qwen3-asr-1.7b")
+        items: list[dict] = []
+        with mock.patch.object(ParakeetSpeech, "possible", staticmethod(lambda: False)), \
+                mock.patch.object(apple_module.AppleSpeech, "possible", lambda self: False):
+            role = SetupJob(self.svc.config)._voice(items)
+        gb = MODELS["qwen3-asr-1.7b"]["gb"]
+        self.assertEqual((role["model"], role["download_gb"]), ("Qwen3-ASR 1.7B", gb))
+        self.assertEqual(items, [{"what": "voice model: qwen3-asr-1.7b", "gb": gb}])
+
     def test_the_briefing_is_what_the_app_shows_before_anything_is_fetched(self):
         plan = {**PLAN, "hardware": {**PLAN["hardware"], "budget_gb": 11.72, "bandwidth_gbs": 150, "unified": True},
                 "model": {**PLAN["model"], "tok_s": 14.5, "read_tok_s": 225.0}, "decision": None}

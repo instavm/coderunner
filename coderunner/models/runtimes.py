@@ -430,6 +430,9 @@ class OllamaRuntime(Runtime):
 
     def _env(self) -> dict:
         env = {**os.environ, "OLLAMA_HOST": self.host}
+        if self.config is not None and self.config.get("models.dir"):
+            # The folder the owner chose for models (another disk): Ollama otherwise fills ~/.ollama/models.
+            env.setdefault("OLLAMA_MODELS", str(models_dir(self.config) / "ollama"))
         idle = idle_seconds(self.config)
         if idle:
             env.setdefault("OLLAMA_KEEP_ALIVE", f"{idle}s")       # models unload after this long unused

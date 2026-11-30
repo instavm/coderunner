@@ -15,7 +15,7 @@ import unittest
 import wave
 from unittest import mock
 
-from coderunner.core import native, process
+from coderunner.core import native, paths, process
 from coderunner.core.config import Config
 from coderunner.voice import Segment, Voice, VoiceUnavailable, find_binary, run
 from coderunner.voice import apple as apple_module
@@ -178,9 +178,9 @@ class VoiceTestCase(unittest.IsolatedAsyncioTestCase):
     def qwen(self, voice, body=FAKE_LLAMA):
         """llama.cpp and the Qwen3-ASR files, as `coderunner voice setup` leaves them."""
         cli = self.llama(body)
-        QwenASR.models_dir().mkdir(parents=True, exist_ok=True)
+        voice.qwen.models_dir().mkdir(parents=True, exist_ok=True)
         for name, _ in qwen_module.MODELS[voice.qwen.model]["files"]:
-            (QwenASR.models_dir() / name).write_bytes(b"gguf")
+            (voice.qwen.models_dir() / name).write_bytes(b"gguf")
         return cli
 
 
@@ -305,6 +305,25 @@ class EngineDetectionTests(VoiceTestCase):
 
 
 @needs_ffmpeg
+class QwenFolderTests(VoiceTestCase):
+    def test_the_speech_model_goes_to_the_folder_chosen_for_models(self):
+        # Setup on a Linux PC downloaded it to the home folder's disk after the owner chose another, and filled it.
+        chosen = self.dir / "shared-disk"
+        voice = Voice(Config({"voice": {"asr_model": "qwen3-asr-0.6b"}, "models": {"dir": str(chosen)}}))
+        self.assertEqual(voice.qwen.models_dir(), chosen / "speech")
+        self.assertEqual(voice.qwen.download_gb(), qwen_module.MODELS["qwen3-asr-0.6b"]["gb"])
+        self.assertEqual(QwenASR("qwen3-asr-0.6b").models_dir(), paths.assistant_dir() / "models" / "speech")
+
+    def test_a_model_already_in_the_home_folder_is_used_where_it_is(self):
+        home = paths.assistant_dir() / "models" / "speech"
+        home.mkdir(parents=True)
+        for name, _ in qwen_module.MODELS["qwen3-asr-0.6b"]["files"]:
+            (home / name).write_bytes(b"gguf")
+        voice = Voice(Config({"voice": {"asr_model": "qwen3-asr-0.6b"}, "models": {"dir": str(self.dir / "elsewhere")}}))
+        self.assertEqual(voice.qwen.models_dir(), home)
+        self.assertEqual(voice.qwen.download_gb(), 0)
+
+
 class TranscribeTests(VoiceTestCase):
     async def test_whisper_cli_gets_16k_mono_wav_and_temp_files_are_removed(self):
         self.tool("whisper-cli", FAKE_WHISPER)

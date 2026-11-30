@@ -403,9 +403,16 @@ class SetupJob(Job):
             if voice.apple.possible():
                 return {"key": "voice", "short": "Voice", "job": "Hears you when you talk to it", "model": "Apple's on-device speech",
                         "on": "built into macOS", "download_gb": 0}
+            # Neither: voice setup downloads Qwen3-ASR (Linux, an Intel Mac), into the models folder like the rest.
+            qwen = voice.qwen
+            need = qwen.download_gb()
+            if need:
+                items.append({"what": f"voice model: {qwen.model}", "gb": need})
+            return {"key": "voice", "short": "Voice", "job": "Hears you when you talk to it",
+                    "model": "Qwen3-ASR " + qwen.model.rsplit("-", 1)[-1].upper(), "on": "llama.cpp, on the processor",
+                    "download_gb": need}
         except Exception:               # the briefing goes on without a voice row
             return None
-        return None
 
     def set_location(self, path: str, model: str | None = None) -> dict:
         """Keep model files in another folder (an empty path: back to the default), then plan again, since the

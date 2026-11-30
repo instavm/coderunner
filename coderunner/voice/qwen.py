@@ -3,8 +3,9 @@
 Qwen3-ASR (Apache 2.0) covers 30 languages and 22 Chinese dialects and detects the language itself.
 Of the speech models llama.cpp runs (Qwen3-ASR, Voxtral Mini, Qwen Omni, Gemma 4 E2B/E4B) it scores
 best on the Open ASR Leaderboard: 5.75% average English WER for 1.7B and 6.60% for 0.6B (Voxtral Mini
-3B 7.84%). The pinned llama.cpp build and the model are downloaded, checksummed, into the CodeRunner
-folder. Recordings longer than CHUNK seconds are cut at quiet moments; each piece is one segment.
+3B 7.84%). The pinned llama.cpp build is downloaded into the CodeRunner folder and the model, checksummed,
+into the models folder (models.dir when the owner chose another disk). Recordings longer than CHUNK
+seconds are cut at quiet moments; each piece is one segment.
 """
 
 from __future__ import annotations
@@ -19,14 +20,15 @@ import wave
 
 from ..core import paths
 from ..core.process import run
-from ..models.runtimes import LLAMA_BUILDS, LLAMA_RELEASE, install_llama_release
+from ..models.runtimes import LLAMA_BUILDS, LLAMA_RELEASE, install_llama_release, models_dir
 from .common import STT_HINT, Progress, Segment, VoiceUnavailable
-# Open ASR Leaderboard (09-10-2026), average English WER: 1.7B 5.75, 0.6B 6.60. Files: (name, sha256).
+# Open ASR Leaderboard (09-10-2026), average English WER: 1.7B 5.75, 0.6B 6.60. Files: (name, sha256); gb is
+# both files together, for setup's download total.
 MODELS = {
-    "qwen3-asr-1.7b": {"repo": "ggml-org/Qwen3-ASR-1.7B-GGUF", "files": (
+    "qwen3-asr-1.7b": {"repo": "ggml-org/Qwen3-ASR-1.7B-GGUF", "gb": 2.52, "files": (
         ("Qwen3-ASR-1.7B-Q8_0.gguf", "58e22d0532d4eacaf034cfac17a6fed159f37c41390c710186783be439d1fc57"),
         ("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", "46c1d533af3f354ceb37ce855dbceff7da7fa7cf1e6a523df3b13440bd164c0d"))},
-    "qwen3-asr-0.6b": {"repo": "ggml-org/Qwen3-ASR-0.6B-GGUF", "files": (
+    "qwen3-asr-0.6b": {"repo": "ggml-org/Qwen3-ASR-0.6B-GGUF", "gb": 1.02, "files": (
         ("Qwen3-ASR-0.6B-Q8_0.gguf", "bca259818b50ca7c4c05e9bdb35a5dc04fa039653a6d6f3f0f331f96f6aa1971"),
         ("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "41a342b5e4c514e968cb756de6cd1b7be39eff43c44c57a2ef5fc6522e36603d"))},
 }
@@ -65,9 +67,10 @@ def cut_points(samples, rate: int, chunk: float = CHUNK, slack: float = SLACK) -
 class QwenASR:
     name = "qwen3-asr"
 
-    def __init__(self, model: str | None = None, timeout: float = 300):
+    def __init__(self, model: str | None = None, timeout: float = 300, config=None):
         self.configured = model
         self.timeout = timeout
+        self.config = config
 
     @property
     def model(self) -> str:
@@ -76,9 +79,19 @@ class QwenASR:
         return "qwen3-asr-0.6b" if 0 < memory_gb() <= SMALL_MACHINE_GB else "qwen3-asr-1.7b"
 
     # Files ----------------------------------------------------------------
-    @staticmethod
-    def models_dir() -> pathlib.Path:
-        return paths.assistant_dir() / "models" / "speech"
+    def models_dir(self) -> pathlib.Path:
+        """The models folder's speech folder, on the disk the owner chose for models. A model downloaded to the
+        CodeRunner folder before they chose another is used where it is."""
+        home = paths.assistant_dir() / "models" / "speech"
+        chosen = models_dir(self.config) / "speech"
+        names = [name for name, _ in MODELS[self.model]["files"]]
+        if chosen != home and all((home / name).is_file() for name in names):
+            return home
+        return chosen
+
+    def download_gb(self) -> float:
+        """GB still to fetch for the model (0 when it is here)."""
+        return 0.0 if self.files() else MODELS[self.model]["gb"]
 
     @staticmethod
     def llama_dir() -> pathlib.Path:
