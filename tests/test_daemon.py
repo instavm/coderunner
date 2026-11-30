@@ -523,6 +523,29 @@ class SearchModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("coderunner mcp --tools search", reply)
 
 
+class AppBrowserSwitchTests(unittest.TestCase):
+    def test_a_blocked_site_can_go_on_in_the_apps_browser_on_any_system(self):
+        # On Linux the switch was never set up, so the only way past a site that blocks the sandbox's Chrome was a
+        # Chrome window outside the app.
+        from coderunner.browser.app import AppBridge
+        from coderunner.browser.switch import BrowserSwitch
+        from coderunner.core import paths
+        from coderunner.core.config import Config
+        from coderunner.server.daemon import Daemon
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODERUNNER_HOME": home}):
+            paths.ensure_dirs()
+            base = {"owner": {"desktop_notifications": False},
+                    "models": {"runtime": "openai", "base_url": "http://127.0.0.1:9/v1", "chat": "fake-model"},
+                    "sandbox": {"driver": "docker", "url": "http://127.0.0.1:9"},
+                    "gateway": {"sandbox_bind": "127.0.0.1", "sandbox_port": free_port(), "admin_port": free_port()}}
+            daemon = Daemon(Config({**base, "browser": {"mode": "computer"}}))     # CI runs it on Linux and macOS
+            self.assertIsInstance(daemon.svc.browser, BrowserSwitch)
+            self.assertIsInstance(daemon.svc.app_browser, AppBridge)
+            off = Daemon(Config({**base, "browser": {"mode": "computer", "mac_switch": False}}))
+            self.assertNotIsInstance(off.svc.browser, BrowserSwitch)
+            self.assertIsNone(off.svc.app_browser)
+
+
 class LowMemoryStartTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_start_short_of_memory_uses_the_small_model_for_this_run_and_says_so(self):
         from coderunner.core import paths

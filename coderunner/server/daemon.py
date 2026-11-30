@@ -56,7 +56,7 @@ class Services:
     terminal: Any = field(default_factory=OwnerTerminal)     # the owner typing in the VM's terminal
     browser: Any = None
     chrome: Any = None              # browser.extension.ChromeBridge: the owner's browser via the extension
-    app_browser: Any = None         # browser.app.AppBridge: the CodeRunner app's own browser, on the Mac
+    app_browser: Any = None         # browser.app.AppBridge: the CodeRunner app's own browser, on this computer
     memory: Any = None
     scheduler: Any = None
     voice: Any = None
@@ -465,9 +465,9 @@ class Daemon:
             # 9B model is given 12,000 characters and addresses cut to 60.
             from ..browser import page
             svc.browser.page_chars, page.LINK_CHARS = claude.page_chars, claude.link_chars
-        if self.config.get("browser.mode") == "computer" and sys.platform == "darwin" \
-                and self.config.get("browser.mac_switch", True) is not False:
-            # A site that turns the sandbox's Chrome away may go on in the browser on the Mac, with the owner's OK.
+        if self.config.get("browser.mode") == "computer" and self.config.get("browser.mac_switch", True) is not False:
+            # A site that turns the sandbox's Chrome away may go on in the app's own browser on this computer, with
+            # the owner's OK. On Linux too: without it the only way past such a site was a Chrome window of its own.
             from ..browser.app import AppBridge, MacLauncher
             from ..browser.switch import BrowserSwitch
             svc.app_browser = AppBridge(audit=audit)

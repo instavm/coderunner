@@ -33,8 +33,8 @@ MAC, VM = "mac", "vm"
 # Asked of the owner, who reads "your Mac" on a Mac and "this computer" anywhere else.
 QUESTION = ("{site} blocks the sandbox browser. Continue in CodeRunner's built-in browser on "
             + ("your Mac?" if sys.platform == "darwin" else "this computer?"))
-MOVED = ("{site} blocked the sandbox browser, so with the owner's OK this page is open in the browser on their Mac. "
-         "Carry on here as usual.")
+MOVED = ("{site} blocked the sandbox browser, so with the owner's OK this page is open in the browser on their "
+         + ("Mac" if sys.platform == "darwin" else "computer") + ". Carry on here as usual.")
 STILL_WALLED = ("This page is {wall}. It is the owner's step, never yours: call browser_handoff so they clear it, "
                 "then carry on.")
 DECLINED = ("This page is {wall}. The owner did not clear it; get what you need from another site, or say in the "
