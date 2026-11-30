@@ -196,6 +196,11 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
     ok = est["fit"] != "no" and decision != "block" and catalog.artifact(entry, runtime) is not None
     if runtime and catalog.artifact(entry, runtime) is None:
         reasons.insert(0, f"no {runtime} build")
+    from .discover import broken
+    known = broken({"family": entry.get("family", ""), "repo": (entry.get("license") or {}).get("base_repo", "")}, hw)
+    if known and runtime in LLAMA_RUNTIMES + (None,):
+        ok = False                      # a known llama.cpp issue on this machine (discover.KNOWN_BROKEN)
+        reasons.insert(0, known)
     if (catalog.artifact(entry, runtime) or {}).get("cuda_only") and runtime in LLAMA_RUNTIMES \
             and not est.get("cpu") and hardware.llama_build(hw) == "vulkan":
         ok = False
@@ -298,13 +303,27 @@ def tier_default_first(hw: Hardware, ranked: list[dict]) -> list[dict]:
     discovered models, so it calls this too, or the 8 GB default lost to a better-fitting Bonsai 2 4B."""
     if any(c.get("tasks") for c in ranked):
         return ranked
-    if hw.gpu == "nvidia" and hardware.discrete(hw) and hardware.llama_gpu(hw):
-        # A discrete NVIDIA card's class names its default too (hardware.NVIDIA_TIERS): moved first only wholly on
-        # the card, on llama.cpp's GPU build, with room for an agent's context; a tight fit is accepted for it.
-        wanted = hardware.vram_tier(hw.vram_gb).get("default_chat") or ()
-        choices = [c for c in ranked if c["id"] in wanted and c.get("ok", True) and c.get("runtime") == "llama.cpp"
-                   and not c.get("offload") and not c.get("cpu") and c["ctx"] >= MIN_AGENT_CTX]
-        pick = min(choices, key=lambda c: (c["fit"] != "good", -c["ctx"], wanted.index(c["id"])), default=None)
+    tier = hardware.vram_tier(hw.vram_gb) if hw.gpu == "nvidia" else {}
+    if hw.gpu == "nvidia" and hardware.llama_gpu(hw) and (hardware.discrete(hw) or tier.get("unified")):
+        # An NVIDIA card's class names its default too (hardware.NVIDIA_TIERS; from 80 GB DGX Spark and Jetson by
+        # their whole memory): moved first only on llama.cpp's GPU build, with room for an agent's context. Wholly on
+        # the card, a tight fit accepted; with experts in system RAM (default_offload, cards only) a good fit, or a
+        # tight one for the builds the class allows it (offload_tight), and before the default kept on the card.
+        def usable(c: dict, offload: bool) -> bool:
+            return c.get("ok", True) and c.get("runtime") == "llama.cpp" and bool(c.get("offload")) == offload \
+                and not c.get("cpu") and c["ctx"] >= MIN_AGENT_CTX
+        apart = tier.get("default_offload") or () if hardware.discrete(hw) else ()
+        spread = [c for c in ranked if c["id"] in apart and usable(c, True)
+                  and (c["fit"] == "good" or c["id"] in (tier.get("offload_tight") or ()))]
+        pick = min(spread, key=lambda c: (c["fit"] != "good", apart.index(c["id"]), -c["ctx"]), default=None)
+        if pick is None:
+            wanted = tier.get("default_chat") or ()
+            choices = [c for c in ranked if c["id"] in wanted and usable(c, False)]
+            # The larger build first where the class says so (160 GB and up), whether it fits well or tightly.
+            order = (lambda c: (c["ctx"] < 32768 or not c.get("vision"), wanted.index(c["id"]), -c["ctx"])) \
+                if tier.get("larger_first") else \
+                (lambda c: (c["fit"] != "good", -c["ctx"], wanted.index(c["id"])))
+            pick = min(choices, key=order, default=None)
         return ranked if pick is None else [pick] + [c for c in ranked if c is not pick]
     if not (hw.gpu == "apple" and hw.ram_gb > 0):
         return ranked

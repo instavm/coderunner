@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-11-30",
+  "updated": "2026-12-01",
   "notes": "rank: 1 is best. Sizes are decimal GB of the artifact (weights; mmproj = vision projector). arch numbers describe KV-cache layers: full-attention layers grow with context, swa_* layers are capped at swa_window tokens; Qwen3.5-family linear-attention layers keep a small fixed state and are not listed. Chat models are ordered by ability from published benchmark scores (evidence.py); rank only breaks ties and orders other roles. evidence points at the repo whose scores apply (build: true when they were measured on this exact build).",
   "models": [
     {
@@ -68,8 +68,59 @@
         "gguf": {
           "repo": "unsloth/Inkling-2-Small-GGUF",
           "quant": "UD-Q4_K_XL",
-          "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00001-of-00008.gguf",
+          "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf",
+          "sha256": "19b2c9d2221a06ad0d6d57b98965a9d85a454de8990062116e638f86075bac47",
+          "bytes": 11953184,
           "size_gb": 354.15,
+          "shards": [
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf",
+              "sha256": "19b2c9d2221a06ad0d6d57b98965a9d85a454de8990062116e638f86075bac47",
+              "bytes": 11953184
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00002-of-00009.gguf",
+              "sha256": "edff97ce46a4172ef2d9e7de3663f13c2de76fdd9605b60957e0249ce1cbb657",
+              "bytes": 46317226880
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00003-of-00009.gguf",
+              "sha256": "d2faaebbeeaa8a52c2e235658e177ddf77ba8e5ec986966682ca31eefd3202de",
+              "bytes": 48942529824
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00004-of-00009.gguf",
+              "sha256": "c9553ebe3e793696c97991ba0ae404cdb8846b74c23850636068a6bc3c847168",
+              "bytes": 48942529888
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00005-of-00009.gguf",
+              "sha256": "7bba270a8dd8e9924ba0078ee41ed413e8e77f80a6f2835c2a5c334641cda043",
+              "bytes": 48942529888
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00006-of-00009.gguf",
+              "sha256": "684c434c572e24a5fdd7028334e52212862a55a6bd39ac3c9c8e94dafe4a855e",
+              "bytes": 48942529888
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00007-of-00009.gguf",
+              "sha256": "355ec2146a2d07a93a16e4da6aee7c436b18191f3c8d0d86ac9ae97d0ff1ac44",
+              "bytes": 48719643840
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00008-of-00009.gguf",
+              "sha256": "6c2e61a16c30e880fa7d041dd3e1aaea80b2ad5af1fdf17f50e9c26aac9060a1",
+              "bytes": 48654931680
+            },
+            {
+              "file": "UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00009-of-00009.gguf",
+              "sha256": "82f7d5d495c1c941df4d9bd47e808e40c9bcb82a58fc4b6139b6306a151a2640",
+              "bytes": 14676126528
+            }
+          ],
+          "mmproj": "mmproj-BF16.gguf",
+          "mmproj_sha256": "1860fc73003c39c6eb22a73ec82ff5ade1403eb1a4815198f5604375dce9f40d",
           "mmproj_gb": 0.66,
           "bits": 4.9
         },
@@ -81,6 +132,89 @@
       },
       "notes": "Frontier native 4-bit MoE for 512 GB Macs; leads BrowseComp and DeepSearchQA; needs llama.cpp b12776+.",
       "verified": "2026-11-26"
+    },
+    {
+      "id": "inkling-2-small-q3",
+      "family": "inkling2",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 0.51,
+      "params_b": 594.1,
+      "active_params_b": 17.0,
+      "arch": {
+        "full_attn_layers": 8,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "swa_layers": 40,
+        "swa_kv_heads": 8,
+        "swa_head_dim": 128,
+        "swa_window": 1024
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "apache-2.0",
+        "base_repo": "thinkingmachines/Inkling-2-Small",
+        "link": "https://huggingface.co/thinkingmachines/Inkling-2-Small",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "unsloth/Inkling-2-Small-GGUF",
+          "quant": "UD-Q3_K_XL",
+          "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00001-of-00007.gguf",
+          "sha256": "97dbd6be5a41873f213f701a6488247aaa8629c471e574a7a247c62c83520092",
+          "bytes": 11953184,
+          "size_gb": 285.13,
+          "shards": [
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00001-of-00007.gguf",
+              "sha256": "97dbd6be5a41873f213f701a6488247aaa8629c471e574a7a247c62c83520092",
+              "bytes": 11953184
+            },
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00002-of-00007.gguf",
+              "sha256": "b45f0b22bf9824e2952bcfef3f11ed24f1f47786e93a2f6f67f015163f9cac59",
+              "bytes": 48355123264
+            },
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00003-of-00007.gguf",
+              "sha256": "9c91e33c964194c62beb7f89f66c31d2fd6a38430ca835f82d8a4e3693cb5be8",
+              "bytes": 49739720128
+            },
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00004-of-00007.gguf",
+              "sha256": "486aaa3c9e3e5334ac02a6ce723b2eff20f6e2a3e2996a47302c379ccbaa7722",
+              "bytes": 49740826080
+            },
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00005-of-00007.gguf",
+              "sha256": "0c12adae6439f9eb531d5df934945bf9874e8903e02d318d70a6439b4c11f87d",
+              "bytes": 49739720160
+            },
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00006-of-00007.gguf",
+              "sha256": "123b32b3c63b6137b49f7ccde7d8f62bd28ca4ae65e75e4f2d2fda7f3fb68a74",
+              "bytes": 48705245120
+            },
+            {
+              "file": "UD-Q3_K_XL/Inkling-2-Small-UD-Q3_K_XL-00007-of-00007.gguf",
+              "sha256": "b79117d04727f376064ad7e94f271f91bb086b38270774e9a32e6309f68ebba5",
+              "bytes": 38835999232
+            }
+          ],
+          "mmproj": "mmproj-BF16.gguf",
+          "mmproj_sha256": "1860fc73003c39c6eb22a73ec82ff5ade1403eb1a4815198f5604375dce9f40d",
+          "mmproj_gb": 0.66,
+          "bits": 3.8,
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Inkling 2 Small at about 3.8 bits (UD-Q3_K_XL, 285 GB) for NVIDIA cards of 80 GB and up with its experts in system RAM: BrowseComp 90.2, MCP Atlas 85.4, DeepSWE 72.1.",
+      "verified": "2026-12-01"
     },
     {
       "id": "mimo-v2.6-flash-rl",
@@ -192,14 +326,256 @@
         "gguf": {
           "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
           "quant": "UD-IQ4_XS",
-          "file": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
+          "file": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
+          "sha256": "93ff23a08e5cd7501f24fa16f5b415d5807d0175e04edd3ed6a7a41b601a4eef",
+          "bytes": 10946618,
           "size_gb": 93.67,
+          "shards": [
+            {
+              "file": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
+              "sha256": "93ff23a08e5cd7501f24fa16f5b415d5807d0175e04edd3ed6a7a41b601a4eef",
+              "bytes": 10946618
+            },
+            {
+              "file": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00004.gguf",
+              "sha256": "13d5dc8b93d039e4cfade5a9af7037f10c97f7ec4e53f75bd2e9ae34aae54aeb",
+              "bytes": 49604491008
+            },
+            {
+              "file": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00004.gguf",
+              "sha256": "f6b9b5934908a2043732269dd740155d0f921d0763a1dcdd3452246311651f87",
+              "bytes": 15256783680
+            },
+            {
+              "file": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf",
+              "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36",
+              "bytes": 28800138432
+            }
+          ],
+          "mmproj_repo": "ggml-org/Qwen3.8-Flash-Next-GGUF",
+          "mmproj": "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+          "mmproj_sha256": "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad",
           "mmproj_gb": 0.62,
           "bits": 4.3
         }
       },
       "notes": "Fast 6B-active MoE for 128-192 GB Macs; requires accepting Qwen Community License.",
       "verified": "2026-11-26"
+    },
+    {
+      "id": "qwen3.8-flash-next-iq3",
+      "family": "qwen4exp",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 0.81,
+      "params_b": 180.0,
+      "active_params_b": 6.0,
+      "arch": {
+        "full_attn_layers": 12,
+        "kv_heads": 2,
+        "head_dim": 256
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "qwen-community-1.0",
+        "base_repo": "Qwen/Qwen3.8-Flash-Next",
+        "link": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "quant": "UD-IQ3_XXS",
+          "file": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+          "sha256": "9d5644b371ffac921427c8021cc7242dab8e3ba37d7b48d1e79fe3770fbf9915",
+          "bytes": 10946618,
+          "size_gb": 83.63,
+          "shards": [
+            {
+              "file": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+              "sha256": "9d5644b371ffac921427c8021cc7242dab8e3ba37d7b48d1e79fe3770fbf9915",
+              "bytes": 10946618
+            },
+            {
+              "file": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00004.gguf",
+              "sha256": "aacaff3bdb9032c2c3be428167930809735f65d3cfb204eba07d85e421e7ddf4",
+              "bytes": 49946027488
+            },
+            {
+              "file": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00004.gguf",
+              "sha256": "ef8f14e790ab471b363f146d5e8664eefbaf03e5776f317a1fb96a2bc7707b07",
+              "bytes": 4869325888
+            },
+            {
+              "file": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00004-of-00004.gguf",
+              "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36",
+              "bytes": 28800138432
+            }
+          ],
+          "mmproj_repo": "ggml-org/Qwen3.8-Flash-Next-GGUF",
+          "mmproj": "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+          "mmproj_sha256": "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad",
+          "mmproj_gb": 0.62,
+          "bits": 3.7,
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Qwen3.8 Flash Next at about 3.7 bits (UD-IQ3_XXS, 83.6 GB) for 96 GB of NVIDIA graphics memory, wholly on the card.",
+      "verified": "2026-12-01"
+    },
+    {
+      "id": "qwen3.8-flash-next-q5",
+      "family": "qwen4exp",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 0.79,
+      "params_b": 180.0,
+      "active_params_b": 6.0,
+      "arch": {
+        "full_attn_layers": 12,
+        "kv_heads": 2,
+        "head_dim": 256
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "qwen-community-1.0",
+        "base_repo": "Qwen/Qwen3.8-Flash-Next",
+        "link": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "quant": "UD-Q5_K_XL",
+          "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf",
+          "sha256": "610922cdb1afe1094e95d7a3e86b12ee33317ebbf7320ac9344e21b6ae4bb69f",
+          "bytes": 10946618,
+          "size_gb": 158.29,
+          "shards": [
+            {
+              "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf",
+              "sha256": "610922cdb1afe1094e95d7a3e86b12ee33317ebbf7320ac9344e21b6ae4bb69f",
+              "bytes": 10946618
+            },
+            {
+              "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00002-of-00006.gguf",
+              "sha256": "494ca4ed3dbf97bc28da88af3890b8877b9032f909812d00c0526a9ca5e91d2e",
+              "bytes": 682434912
+            },
+            {
+              "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00003-of-00006.gguf",
+              "sha256": "34efd79a80a1ce540a517a5d56171924b66ce1c38b04c904f17ad6d8ef17cf20",
+              "bytes": 54400261312
+            },
+            {
+              "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00004-of-00006.gguf",
+              "sha256": "9ee6bbe462e6830864382d629101490625b1c95afa15492b7ad550c7bed2dd13",
+              "bytes": 49990245824
+            },
+            {
+              "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00005-of-00006.gguf",
+              "sha256": "0b2437f661f584030cb5aeb8fb1bb70f6422518a6746bfcc0304167c7b6b8beb",
+              "bytes": 49882416192
+            },
+            {
+              "file": "UD-Q5_K_XL/Qwen3.8-Flash-Next-UD-Q5_K_XL-00006-of-00006.gguf",
+              "sha256": "55dd96c5ad0863b06b6393151b9ad0ac727b8d58a62e02a296ca5d5ddbfee4a3",
+              "bytes": 3320101792
+            }
+          ],
+          "mmproj_repo": "ggml-org/Qwen3.8-Flash-Next-GGUF",
+          "mmproj": "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+          "mmproj_sha256": "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad",
+          "mmproj_gb": 0.62,
+          "bits": 7.0,
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Qwen3.8 Flash Next at 5 bits and up (UD-Q5_K_XL, 158.3 GB) for 160 GB of NVIDIA graphics memory or more.",
+      "verified": "2026-12-01"
+    },
+    {
+      "id": "qwen3.8-flash-next-q6",
+      "family": "qwen4exp",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 0.78,
+      "params_b": 180.0,
+      "active_params_b": 6.0,
+      "arch": {
+        "full_attn_layers": 12,
+        "kv_heads": 2,
+        "head_dim": 256
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "qwen-community-1.0",
+        "base_repo": "Qwen/Qwen3.8-Flash-Next",
+        "link": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "quant": "UD-Q6_K_XL",
+          "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf",
+          "sha256": "8bdc6bad55b6699f46f60708829932ff4018d7ac9bd309c388534fa31753bdb7",
+          "bytes": 10946624,
+          "size_gb": 169.17,
+          "shards": [
+            {
+              "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf",
+              "sha256": "8bdc6bad55b6699f46f60708829932ff4018d7ac9bd309c388534fa31753bdb7",
+              "bytes": 10946624
+            },
+            {
+              "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00002-of-00006.gguf",
+              "sha256": "494ca4ed3dbf97bc28da88af3890b8877b9032f909812d00c0526a9ca5e91d2e",
+              "bytes": 682434912
+            },
+            {
+              "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00003-of-00006.gguf",
+              "sha256": "34efd79a80a1ce540a517a5d56171924b66ce1c38b04c904f17ad6d8ef17cf20",
+              "bytes": 54400261312
+            },
+            {
+              "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00004-of-00006.gguf",
+              "sha256": "0ea4b599880a5a52fcd9c188ba1443f646c69c96571904ddbd6a79246a01a997",
+              "bytes": 49814108512
+            },
+            {
+              "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00005-of-00006.gguf",
+              "sha256": "9948e81ae8368144b135a7403d8c0f2cf9a6c2f9f692313865855b2832e696c9",
+              "bytes": 49419317344
+            },
+            {
+              "file": "UD-Q6_K_XL/Qwen3.8-Flash-Next-UD-Q6_K_XL-00006-of-00006.gguf",
+              "sha256": "e4ae255234f42b18012f6d6eec5bf615b57479b7e0a0233c47436a321ffeec3f",
+              "bytes": 14838313984
+            }
+          ],
+          "mmproj_repo": "ggml-org/Qwen3.8-Flash-Next-GGUF",
+          "mmproj": "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+          "mmproj_sha256": "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad",
+          "mmproj_gb": 0.62,
+          "bits": 7.5,
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Qwen3.8 Flash Next at 6 bits and up (UD-Q6_K_XL, 169.2 GB) for 192 GB of NVIDIA graphics memory or more.",
+      "verified": "2026-12-01"
     },
     {
       "id": "ornith-1.5-122b",
@@ -332,6 +708,52 @@
       },
       "notes": "Fast looped MoE (5.4B active) for 32-64 GB Macs; leads BrowseComp and SWE-bench at ~5s/step; needs llama.cpp b12776+.",
       "verified": "2026-11-26"
+    },
+    {
+      "id": "inkling-2-mini-q8",
+      "family": "inkling2_loop",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 1.75,
+      "params_b": 26.4,
+      "active_params_b": 5.4,
+      "arch": {
+        "full_attn_layers": 8,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "swa_layers": 40,
+        "swa_kv_heads": 8,
+        "swa_head_dim": 128,
+        "swa_window": 1024
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "apache-2.0",
+        "base_repo": "thinkingmachines/Inkling-2-Mini",
+        "link": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "unsloth/Inkling-2-Mini-GGUF",
+          "quant": "UD-Q8_K_XL",
+          "file": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+          "sha256": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68",
+          "bytes": 22867452896,
+          "size_gb": 22.87,
+          "mmproj": "mmproj-BF16.gguf",
+          "mmproj_sha256": "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7",
+          "mmproj_gb": 0.64,
+          "bits": 8.5,
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Inkling 2 Mini at 8 bits (UD-Q8_K_XL, 22.9 GB) for 80 GB NVIDIA cards: the full model's scores (BrowseComp 79.0, SWE-bench Verified 79.2, MCP Atlas 82.7), wholly on the card.",
+      "verified": "2026-12-01"
     },
     {
       "id": "inkling-2-mini-2bit",

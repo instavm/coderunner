@@ -2112,6 +2112,64 @@ class CudaTests(TempHome):
         self.assertEqual(roles["planner"]["on"], "llama.cpp with Vulkan, on the GPU")
         self.assertEqual(roles["search"]["on"], "llama.cpp with Vulkan, on the GPU")
 
+    def test_large_machines_run_the_latest_large_models(self):
+        def cards(count, gb, name, cap, ram_gb):
+            line = f"{name}, {int(gb * 1024)}, {int((gb - 0.5) * 1024)}, {cap}\n"
+            return linux(ram_gb, {"nvidia-smi": line * count})
+        h100, pro = ("NVIDIA H100 80GB HBM3", "9.0"), ("NVIDIA RTX PRO 6000 Blackwell", "12.0")
+        expected = [  # machine, default, experts in RAM
+            (cards(1, 80, *h100, 256), "inkling-2-mini-q8", False),          # Ornith 1.5 122B (79.7 GB) does not fit
+            (cards(1, 96, *pro, 256), "qwen3.8-flash-next-iq3", False),
+            (spark(ram_gb=119.7), "qwen3.8-flash-next", False),                # DGX Spark: about 115 GB usable
+            # Jetson Thor: not Qwen3.8 Flash Next, which llama.cpp issue 27763 breaks there (discover.KNOWN_BROKEN).
+            (spark(name="NVIDIA Thor", cap="11.0", ram_gb=122), "ornith-1.5-122b", False),
+            (cards(2, 80, *h100, 256), "qwen3.8-flash-next-q5", False),       # 6 bits does not fit 160 GB
+            (cards(2, 96, *pro, 256), "qwen3.8-flash-next-q6", False),
+            # With the RAM for its experts, Inkling 2 Small: 4 bits with room to spare, else 3 bits.
+            (cards(1, 80, *h100, 512), "inkling-2-small", True),
+            (cards(1, 80, *h100, 360), "inkling-2-small-q3", True),
+            (cards(2, 96, *pro, 512), "inkling-2-small", True),
+        ]
+        for hw, model, offload in expected:
+            with self.subTest(chip=hw.chip, ram=hw.ram_gb, vram=round(hw.vram_gb)):
+                planned, downloads = self.linux_plan(hw)
+                picked = planned["model"]
+                self.assertEqual((picked["id"], bool(picked.get("offload")), picked["runtime"]), (model, offload, "llama.cpp"))
+                self.assertTrue(picked["vision"] and picked["ctx"] >= 32768, picked)
+                self.assertFalse(any("ollama" in item["what"].lower() for item in downloads), downloads)
+        # Inkling 2 Small leads the agentic benchmarks its maker and MiniMax publish (BrowseComp 90.2 against MiMo
+        # V2.6 Flash's 78.1), though the published-score fit ranks MiMo higher: the class's default goes first.
+        self.assertGreater(evidence.ability(catalog.get("mimo-v2.6-flash-rl"), 4.25),
+                           evidence.ability(catalog.get("inkling-2-small"), 4.9))
+        # The large builds are for NVIDIA machines: Apple silicon plans are unchanged.
+        for model in ("inkling-2-mini-q8", "qwen3.8-flash-next-iq3", "qwen3.8-flash-next-q5", "qwen3.8-flash-next-q6",
+                      "inkling-2-small-q3"):
+            self.assertFalse(fit.candidate(catalog.get(model), apple(512, "Apple M3 Ultra"), self.config(), "chat",
+                                           "llama.cpp")["ok"])
+
+    def test_a_split_build_is_pinned_shard_by_shard(self):
+        entry, fetched = catalog.get("qwen3.8-flash-next-iq3"), []
+        art = entry["artifacts"]["gguf"]
+
+        class Hub:
+            def download(self, repo, file, dest, revision="main", sha256=None, size=None, progress=None):
+                fetched.append((file, sha256, size))
+                pathlib.Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(dest).write_bytes(b"gguf")
+                return pathlib.Path(dest)
+        rt = runtimes.LlamaCppRuntime(self.config(), hub=Hub())
+        with mock.patch.object(rt, "ensure_build"):
+            rt.pull(entry)
+        self.assertEqual(fetched[:-1], [(s["file"], s["sha256"], s["bytes"]) for s in art["shards"]])
+        self.assertEqual(fetched[-1], (art["mmproj"], art["mmproj_sha256"], None))
+        self.assertEqual(round(sum(s["bytes"] for s in art["shards"]) / 1e9, 2), art["size_gb"])
+        self.assertTrue(rt._state()["models"][entry["id"]]["model"].endswith("-00001-of-00004.gguf"))
+        for model in catalog.models():          # every split build pinned in the catalog adds up to its size
+            gguf = model["artifacts"].get("gguf") or {}
+            if gguf.get("shards"):
+                self.assertEqual(gguf["file"], gguf["shards"][0]["file"])
+                self.assertAlmostEqual(sum(s["bytes"] for s in gguf["shards"]) / 1e9, gguf["size_gb"], places=2)
+
     def test_each_card_class_runs_its_own_default_wholly_on_the_card(self):
         expected = {6: "bonsai-2-9b", 8: "bonsai-2-9b", 12: "inkling-2-mini-2bit", 16: "inkling-2-mini-2bit",
                     24: "qwen3.8-27b", 32: "qwen3.8-27b-q6", 48: "qwen3.8-27b-q8"}
@@ -2132,7 +2190,7 @@ class CudaTests(TempHome):
         first = fit.recommend(tight, self.config(), runtime="llama.cpp")[0]      # on its merits: experts in RAM
         self.assertEqual((first["id"], first["offload"]), ("inkling-2-mini-2bit", True))
         self.assertEqual(fit.tier_default_first(tight, [first]), [first])
-        self.assertNotIn("default_chat", hardware.vram_tier(80))
+        self.assertEqual(hardware.vram_tier(80)["default_chat"], ("inkling-2-mini-q8",))
         # Measured sample tasks still decide over a default.
         ranked = fit.recommend(nvidia(12), self.config(), runtime="llama.cpp")
         other = {**ranked[1], "tasks": {"passed": 6, "total": 6}}

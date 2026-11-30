@@ -200,6 +200,20 @@ APPLE_TIERS: tuple[dict, ...] = (
 #  32 GB: Qwen3.8 27B at 6 bits (21.98 GB, a good fit at 32K). Its Q8_0 would be 30.2 of 30.5 GB: no room beside
 #    the desktop on the card.
 #  48 GB: Qwen3.8 27B at 8 bits (Q8_0, 28.6 GB).
+# From 80 GB ("large", the owner's approval of 1 Dec 2026 for the latest state of the art, nothing released to 30 Nov
+# 2026 beating these): also on DGX Spark and Jetson Thor, whose memory is shared (unified: their whole memory is the
+# class), and on cards of 80 GB and more with the system RAM for a mixture-of-experts model's experts, Inkling 2
+# Small with its experts in RAM first (default_offload: its 4-bit build only with room to spare, the 3-bit one
+# also tight; BrowseComp 90.2, MCP Atlas 85.4, DeepSWE 72.1 on its card against MiMo V2.6 Flash's 78.1 and 67.9,
+# which the published-score fit puts ahead, 0.81 to 0.73).
+#  80 GB: Inkling 2 Mini at 8 bits (22.9 GB): BrowseComp 79.0, SWE-bench Verified 79.2, MCP Atlas 82.7. Ornith 1.5
+#    122B at 4 bits (79.7 GB) does not fit.
+#  96 GB: Qwen3.8 Flash Next at 3 bits (UD-IQ3_XXS, 83.6 GB).
+#  128 GB (DGX Spark and Jetson Thor too, about 115 GB usable): Qwen3.8 Flash Next at 4 bits (UD-IQ4_XS, 93.7 GB).
+#  160 GB and up: Qwen3.8 Flash Next at 6 bits (169.2 GB), else 5 bits (158.3 GB), the larger that fits at 32K with
+#    vision.
+LARGE = {"unified": True, "default_offload": ("inkling-2-small", "inkling-2-small-q3"),
+         "offload_tight": ("inkling-2-small-q3",)}
 NVIDIA_TIERS: tuple[dict, ...] = (
     {"min_gb": 0, "label": ""},
     {"min_gb": 5, "label": "6 GB", "default_chat": ("bonsai-2-9b",)},
@@ -209,7 +223,11 @@ NVIDIA_TIERS: tuple[dict, ...] = (
     {"min_gb": 20, "label": "24 GB", "default_chat": ("qwen3.8-27b",)},
     {"min_gb": 30, "label": "32 GB", "default_chat": ("qwen3.8-27b-q6",)},
     {"min_gb": 40, "label": "48 GB", "default_chat": ("qwen3.8-27b-q8",)},
-    {"min_gb": 64, "label": "80 GB"},
+    {"min_gb": 64, "label": "80 GB", "default_chat": ("inkling-2-mini-q8",), **LARGE},
+    {"min_gb": 90, "label": "96 GB", "default_chat": ("qwen3.8-flash-next-iq3",), **LARGE},
+    {"min_gb": 110, "label": "128 GB", "default_chat": ("qwen3.8-flash-next",), **LARGE},
+    {"min_gb": 150, "label": "160 GB", "default_chat": ("qwen3.8-flash-next-q6", "qwen3.8-flash-next-q5"),
+     "larger_first": True, **LARGE},
 )
 SMALL_GPU_GB = 4.5          # a card of 4 GB or less holds no useful model next to its desktop
 # llama.cpp's CUDA 12.8 build is compiled for compute capability 5.0 (Maxwell) and up: PTX for 5.0, 6.1, 7.0, 7.5,

@@ -843,11 +843,13 @@ class LlamaCppRuntime(Runtime):
             self._save(state)
             return
         if art.get("repo") and art.get("file") and art.get("sha256"):
-            # Pinned direct HF file + SHA-256 (e.g., Ternary Bonsai 2.5 Q2_0): skips manifest lookup.
+            # Pinned direct HF files + SHA-256 (e.g., Ternary Bonsai 2.5 Q2_0; every shard of a split build):
+            # skips manifest lookup. llama.cpp finds the other shards beside the first.
             folder = self.root / art["repo"].replace("/", "--")
-            record = {"repo": art["repo"], "commit": "main", "mmproj": None, "model": str(hub.download(
-                art["repo"], art["file"], folder / art["file"], sha256=art["sha256"],
-                size=art.get("bytes"), progress=progress))}
+            shards = art.get("shards") or [{"file": art["file"], "sha256": art["sha256"], "bytes": art.get("bytes")}]
+            fetched = [str(hub.download(art["repo"], shard["file"], folder / shard["file"], sha256=shard["sha256"],
+                                        size=shard.get("bytes"), progress=progress)) for shard in shards]
+            record = {"repo": art["repo"], "commit": "main", "mmproj": None, "model": fetched[0]}
             if art.get("mmproj") and catalog.needs_mmproj(entry, self.name):
                 record["mmproj"] = str(hub.download(art.get("mmproj_repo") or art["repo"], art["mmproj"],
                                                     folder / art["mmproj"], sha256=art.get("mmproj_sha256"),
