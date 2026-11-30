@@ -1533,7 +1533,8 @@ class OllamaVersionTests(TempHome):
         runtimes._unpack(work / "o.tar.zst", work / "out")
         self.assertIn("0.40.3", (work / "out" / "bin" / "ollama").read_text())
         (work / "bad.tar.zst").write_bytes(b"not an archive")
-        with self.assertRaisesRegex(RuntimeError, "install zstd"):
+        # Said by whichever reader is there: the zstandard package (installed on Linux), else the system's tar.
+        with self.assertRaisesRegex(RuntimeError, "install zstd|could not be unpacked"):
             runtimes._unpack(work / "bad.tar.zst", work / "out")
 
 

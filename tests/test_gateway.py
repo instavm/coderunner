@@ -224,7 +224,7 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         outside = pathlib.Path(tempfile.mkdtemp()).resolve()
         (shared / "Lease.pdf").write_bytes(b"%PDF")
         (shared / "run.command").write_text("echo hi")
-        os.chmod(shared / "run.command", 0o755)
+        os.chmod(shared / "run.command", 0o700)
         (shared / "tool.py").write_text("print(1)")
         (outside / "secret.pdf").write_bytes(b"%PDF")
         self.svc.files = types.SimpleNamespace(folders=types.SimpleNamespace(

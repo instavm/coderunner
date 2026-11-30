@@ -5,6 +5,7 @@ import shutil
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -290,6 +291,7 @@ console.log(JSON.stringify([
             with self.assertRaisesRegex(RuntimeError, "from a checkout"):
                 appshell.launch()
 
+    @unittest.skipUnless(sys.platform == "darwin", "the app bundle is made on a Mac only")
     def test_on_a_mac_the_app_is_named_coderunner_with_its_icon_not_electron(self):
         import plistlib
         binary = self.fake_electron(self.home / "dist")

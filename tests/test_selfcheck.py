@@ -45,5 +45,5 @@ class SelfCheckTests(unittest.TestCase):
     def test_readable_credentials_are_reported(self):
         token = paths.assistant_dir() / "admin-token"
         token.write_text("secret")
-        os.chmod(token, 0o644)
+        os.chmod(token, 0o640)
         self.assertEqual(self.failures({}), {"credentials readable only by you"})

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -979,9 +980,10 @@ class Agent:
         if not self.svc.config.get("agent.transcript", False):
             return
         folder = paths.assistant_dir() / "logs" / "transcripts"
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         name = re.sub(r"[^\w.-]", "_", ctx.conversation)[:100] or "run"
-        with open(folder / f"{name}.jsonl", "w") as out:
+        # Readable by the owner alone: a transcript holds whatever the pages and files of the run said.
+        with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
             for message in messages:
                 if isinstance(message.get("content"), list):
                     message = {**message, "content": "[message with images]"}

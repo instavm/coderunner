@@ -507,7 +507,13 @@ class PersistenceTests(unittest.TestCase):
 
         carried, said = root / "carry.tar", []
         self.assertTrue(computer.carry_out(Driver(old), carried, said.append), said)
-        self.assertTrue(computer.carry_in(Driver(new), carried, said.append), said)
+        back = computer.carry_in(Driver(new), carried, said.append)
+        if not back:                    # the copy is kept on a failure: tar's own words, for whoever reads the run
+            with open(carried, "rb") as given:
+                again = subprocess.run(Driver(new).exec_argv(["sh", "-c", computer.CARRY_IN], False), stdin=given,
+                                       capture_output=True, text=True)
+            said.append(again.stderr[-800:])
+        self.assertTrue(back, said)
         self.assertEqual((data / "chrome-profile/Default/Cookies").read_text(), "signed in")
         self.assertFalse((data / "chrome-profile/Default/Cache").exists())          # caches are left behind
         self.assertEqual((data / "downloads/report.pdf").read_text(), "pdf")

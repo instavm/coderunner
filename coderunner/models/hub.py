@@ -433,7 +433,7 @@ class Hub:
                         raise HubError(f"Download of {repo}/{file} interrupted ({exc}); run again to resume") from exc
                     time.sleep(min(30, 2 * resumes))
 
-        fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             with ThreadPoolExecutor(parallel) as pool:
                 futures = [pool.submit(fetch, r) for r in ranges]
