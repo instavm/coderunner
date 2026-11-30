@@ -65,6 +65,34 @@ class PlaceTests(unittest.TestCase):
         self.assertIn("--no-open", usage)
 
 
+class IntelMacTests(unittest.TestCase):
+    """An Intel Mac cannot run the sandbox (Apple's container tool needs Apple silicon): the install stops before
+    anything is downloaded or changed, and search mode still installs."""
+
+    def decide(self, ostype: str, machine: str, translated: str = "0") -> bool:
+        shims = pathlib.Path(tempfile.mkdtemp())
+        (shims / "uname").write_text(f"#!/bin/sh\necho {machine}\n")
+        (shims / "sysctl").write_text(f"#!/bin/sh\necho {translated}\n")
+        for shim in shims.iterdir():
+            shim.chmod(0o755)
+        done = bash(f"OSTYPE={ostype}\n{function('mac_without_apple_silicon')}\nmac_without_apple_silicon",
+                    env={"PATH": f"{shims}:/usr/bin:/bin"})
+        return done.returncode == 0
+
+    def test_only_an_intel_mac_is_turned_away(self):
+        self.assertTrue(self.decide("darwin25", "x86_64"))
+        self.assertFalse(self.decide("darwin25", "arm64"))
+        self.assertFalse(self.decide("darwin25", "x86_64", translated="1"))      # a Rosetta shell on Apple silicon
+        self.assertFalse(self.decide("linux-gnu", "x86_64"))
+
+    def test_it_stops_before_the_sandbox_and_search_mode_is_not_stopped(self):
+        tail = INSTALL[INSTALL.index('if [ "$SEARCH" = "1" ]; then\n    ASSISTANT=1'):]
+        self.assertLess(tail.index("elif mac_without_apple_silicon"), tail.index("install_sandbox_macos"))
+        self.assertLess(tail.index('echo "Search mode: no sandbox VM is installed."'),
+                        tail.index("elif mac_without_apple_silicon"))
+        self.assertIn("exit 1", tail[tail.index("elif mac_without_apple_silicon"):tail.index("install_sandbox_macos")])
+
+
 class HostRuntimeTests(unittest.TestCase):
     """setup_host_runtime with a fake venv: the coderunner it calls logs its arguments."""
 

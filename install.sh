@@ -1159,9 +1159,20 @@ setup_host_runtime() {
     return 0
 }
 
+# The sandbox runs in Apple's container tool, which needs a Mac with Apple silicon: on an Intel Mac the install
+# stops here, before anything is downloaded or changed. Search mode needs no sandbox and still installs.
+mac_without_apple_silicon() {
+    [[ "$OSTYPE" == darwin* ]] && [ "$(uname -m)" != "arm64" ] \
+        && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != "1" ]       # not a Rosetta shell on Apple silicon
+}
+
 if [ "$SEARCH" = "1" ]; then
     ASSISTANT=1
     echo "Search mode: no sandbox VM is installed."
+elif mac_without_apple_silicon; then
+    echo "❌ CodeRunner needs a Mac with Apple silicon (M1 or later). This Mac has an Intel processor."
+    echo "   Nothing was installed or changed. File search alone works here: ./install.sh --search"
+    exit 1
 else
     case "$OSTYPE" in
         darwin*) install_sandbox_macos ;;
