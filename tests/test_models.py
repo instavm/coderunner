@@ -547,6 +547,24 @@ class HubTests(TempHome):
         os.utime(stale, (1, 1))                                       # far older than the cache's day
         self.assertEqual(hub.model_info("org/M"), {"sha": "from yesterday"})
 
+    def test_a_short_rate_limit_is_waited_out_once_and_discovery_never_waits(self):
+        # A first setup failed with "try again in 1 min, or set HF_TOKEN"; Try again a minute later worked.
+        answers = []
+
+        def answer(request):
+            answers.append(request.url.path)
+            if len(answers) == 1:
+                return httpx.Response(429, headers={"ratelimit": '"api";r=0;t=57'}, json={"error": "rate limit"})
+            return httpx.Response(200, json={"id": "org/M", "sha": "now"})
+        hub = Hub(httpx.Client(transport=hf_transport({"/api/models/org/M": answer})), cache_dir=False)
+        with mock.patch.object(hub_module.time, "sleep") as slept:
+            self.assertEqual(hub.model_info("org/M")["sha"], "now")
+        slept.assert_called_once_with(58)
+        answers.clear()
+        with mock.patch.object(hub_module.time, "sleep") as slept, self.assertRaises(hub_module.RateLimited):
+            hub._get_json("https://huggingface.co/api/models/org/M", "k", wait=False)
+        slept.assert_not_called()
+
     def test_a_model_named_by_its_address_is_fetched_checked_and_served_with_its_arguments(self):
         # Bonsai 2 27B for llama.cpp itself: one file from Ollama's registry by address and checksum, the vision
         # projector from the maker's repository. Setup from the app stopped at once on this entry (KeyError:

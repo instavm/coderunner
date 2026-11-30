@@ -249,6 +249,56 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(discover.cached(said.append, refresh=True, hub=Refused({})), [])
         self.assertIn("model discovery unavailable: Hugging Face is limiting requests", said[-1])
 
+    def test_a_run_stops_at_its_share_of_the_request_window_and_keeps_what_it_found(self):
+        # A first launch used Hugging Face's whole window (500 requests in five minutes), and setup's own first
+        # request was then refused.
+        class Counted(FakeHub):
+            def _get_json(self, url, key, headers=None):
+                discover.Hub.calls += 1
+                return super()._get_json(url, key, headers)
+
+        said = []
+        with mock.patch.object(discover.time, "time", return_value=1791700000), \
+                mock.patch.object(discover, "token", return_value=""), \
+                mock.patch.object(discover, "DISCOVERY_REQUESTS", 6):
+            before = discover.Hub.calls
+            with self.assertRaises(discover.OutOfAllowance):
+                discover.Discovery(Counted(hub().data)).run(("lab",))
+            self.assertEqual(discover.Hub.calls - before, 6)
+            original = discover.Discovery.run
+            with mock.patch.object(discover.Discovery, "run", lambda runner: original(runner, ("lab",))):
+                found = discover.cached(said.append, refresh=True, hub=Counted(hub().data))
+        self.assertTrue(found)                          # what it described before the allowance ran out
+        self.assertIn("stopped after 6 requests to Hugging Face", said[-1])
+        with mock.patch.object(discover, "token", return_value="hf_account"), \
+                mock.patch.object(discover, "DISCOVERY_REQUESTS", 6), \
+                mock.patch.object(discover.time, "time", return_value=1791700000):
+            self.assertTrue(discover.Discovery(Counted(hub().data)).run(("lab",)))     # an account: no cap
+
+    def test_plans_asked_for_at_once_share_one_run(self):
+        import threading
+        import time as real_time
+        runs = []
+        original = discover.Discovery.run
+
+        def run(runner):
+            runs.append(runner)
+            real_time.sleep(0.2)                # still searching when the other plans ask
+            return original(runner, ("lab",))
+
+        with mock.patch.object(discover.time, "time", return_value=1791700000), \
+                mock.patch.object(discover.Discovery, "run", run):
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(discover.cached(hub=hub())))
+                       for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(result == results[0] for result in results))
+
     def test_models_ollama_cannot_serve_and_known_breakages(self):
         big, studio = self.models["lab/Big-300B-A30B"], apple(512, "Apple M3 Ultra", sandbox=1)
         self.assertIsNone(discover.best_build(big, studio, self.config, "ollama"))      # no parser for its tools

@@ -50,6 +50,7 @@ RESUMES = 20           # times a dropped download carries on from where it stopp
 BUSY_STATUS = (429, 502, 503, 504)
 BUSY_TRIES = 8
 RETRY_AFTER_MAX = 60
+LIMIT_WAIT_S = 90           # an API refusal (429) this short is waited out once before RateLimited
 # Large files come in PARALLEL ranges at once. Measured on a home line (Oct 2026): one connection to Hugging
 # Face's CDN held 1.5 MB/s through a whole 2.9 GB file while fresh ones got 0.9-6.6 MB/s, and four together
 # 7.3 MB/s, what the line carries. Each range is written into its place in the .part file, so a download
@@ -117,25 +118,34 @@ class Hub:
         tok = token()
         return {"Authorization": f"Bearer {tok}"} if tok else {}
 
-    def _get_json(self, url: str, key: str, headers: dict | None = None) -> dict:
+    def _get_json(self, url: str, key: str, headers: dict | None = None, wait: bool = True) -> dict:
+        """wait: a refusal for a short while (LIMIT_WAIT_S) is waited out once, as setup's requests want; model
+        discovery, which makes hundreds, never waits."""
         cache = self.cache_dir / (re.sub(r"[^A-Za-z0-9._-]+", "_", key) + ".json") if self.cache_dir else None
         if cache and cache.exists() and time.time() - cache.stat().st_mtime < self.ttl:
             try:
                 return json.loads(cache.read_text())
             except (OSError, json.JSONDecodeError):
                 pass
-        with Hub._calls_lock:
-            Hub.calls += 1
-        try:
-            response = self.client.get(url, headers={**self._auth(), **(headers or {})})
-        except httpx.HTTPError as exc:
-            raise HubError(f"Hugging Face is unreachable: {exc}") from exc
-        if response.status_code == 429:
+        for attempt in (1, 2):
+            with Hub._calls_lock:
+                Hub.calls += 1
+            try:
+                response = self.client.get(url, headers={**self._auth(), **(headers or {})})
+            except httpx.HTTPError as exc:
+                raise HubError(f"Hugging Face is unreachable: {exc}") from exc
+            if response.status_code != 429:
+                break
             if cache and cache.exists():            # yesterday's answer serves better than none
                 with contextlib.suppress(OSError, json.JSONDecodeError):
                     return json.loads(cache.read_text())
             found = re.search(r"\bt=(\d+)", response.headers.get("ratelimit", ""))
-            raise RateLimited(int(found.group(1)) if found else int(response.headers.get("retry-after") or 300))
+            seconds = int(found.group(1)) if found else int(response.headers.get("retry-after") or 300)
+            if not wait or attempt == 2 or seconds > LIMIT_WAIT_S:
+                raise RateLimited(seconds)
+            # A first setup was refused after model discovery used the window ("try again in 1 min, or set
+            # HF_TOKEN"); pressing Try again a minute later worked. Setup now does that itself.
+            time.sleep(seconds + 1)
         if response.status_code in (401, 403):
             raise HubError(f"{url} needs access: accept the model terms on Hugging Face and set HF_TOKEN")
         if response.status_code >= 400:

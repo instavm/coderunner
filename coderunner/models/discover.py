@@ -30,7 +30,40 @@ from datetime import date
 from typing import Any, Callable
 
 from ..core import paths
-from .hub import Hub, HubError, RateLimited, endpoint
+from .hub import Hub, HubError, RateLimited, endpoint, token
+
+# Requests one discovery run may make without an account, of Hugging Face's 500 per five minutes: setup needs some
+# of the rest right after (the first model's licence and files). Past it the run ends with what it found and goes
+# on from its cached answers next time.
+DISCOVERY_REQUESTS = 300
+
+
+class OutOfAllowance(RateLimited):
+    def __init__(self):
+        HubError.__init__(self, f"stopped after {DISCOVERY_REQUESTS} requests to Hugging Face, to leave setup room; "
+                                "the rest is looked at next time")
+        self.seconds = 0
+
+
+class _Allowance:
+    """The hub as discovery uses it: requests counted (Hub.calls counts only those that reach the network), and
+    none past the allowance."""
+
+    def __init__(self, hub: Hub, requests: int):
+        self._hub, self._until = hub, Hub.calls + requests
+
+    def _get_json(self, url: str, key: str, headers: dict | None = None) -> Any:
+        if Hub.calls >= self._until:
+            raise OutOfAllowance()
+        if isinstance(self._hub, Hub):
+            return self._hub._get_json(url, key, headers, wait=False)
+        return self._hub._get_json(url, key, headers)
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(type(self._hub), name, None)
+        if callable(method) and hasattr(method, "__get__"):
+            return method.__get__(self)       # model_info, resolve_license: their requests come back here and count
+        return getattr(self._hub, name)
 
 PUBLISHERS = ("Qwen", "google", "deepseek-ai", "zai-org", "mistralai", "microsoft", "nvidia", "ibm-granite",
               "openai", "prism-ml", "XiaomiMiMo", "moonshotai", "MiniMaxAI", "tencent", "LGAI-EXAONE", "allenai",
@@ -320,6 +353,8 @@ class Discovery:
             except HubError as exc:
                 return exc
 
+        if not token() and not isinstance(self.hub, _Allowance):    # an account's token has a larger window
+            self.hub = _Allowance(self.hub, DISCOVERY_REQUESTS)
         models: list[dict] = []
         self.partial: list[dict] = models
         with ThreadPoolExecutor(WORKERS) as pool:
@@ -413,6 +448,9 @@ def usable(model: dict) -> bool:
     return not (NOT_CHAT.search(name) or SPECIALIST.search(name)) and model.get("params_b", 0) >= MIN_PARAMS_B
 
 
+_RUN = threading.Lock()
+
+
 def _write_atomic(path: pathlib.Path, data: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -423,11 +461,29 @@ def _write_atomic(path: pathlib.Path, data: list[dict]) -> None:
 def cached(progress: Callable[[str], None] | None = None, refresh: bool = False, hub: Hub | None = None,
            guess_mlx: bool = False) -> list[dict]:
     path = paths.assistant_dir() / "models" / "discovered.json"
+    found = _fresh(path, refresh)
+    if found is not None:
+        return found
+    # One run at a time: the app asks for the plan several times while the first run is still searching, and each
+    # started a run of its own (about 1,000 requests in 80 s on a first launch). A caller that waited finds the
+    # list the run before it wrote.
+    with _RUN:
+        found = _fresh(path, refresh)
+        if found is not None:
+            return found
+        return _run(path, progress, hub, guess_mlx)
+
+
+def _fresh(path: pathlib.Path, refresh: bool) -> list[dict] | None:
     if not refresh and path.exists() and time.time() - path.stat().st_mtime < CACHE_TTL:
         try:
             return [m for m in json.loads(path.read_text()) if usable(m)]
         except (OSError, json.JSONDecodeError):
             pass
+    return None
+
+
+def _run(path: pathlib.Path, progress, hub: Hub | None, guess_mlx: bool) -> list[dict]:
     runner = Discovery(hub, progress=progress, guess_mlx=guess_mlx)
     try:
         models = runner.run()
