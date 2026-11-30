@@ -202,15 +202,15 @@ NO_LOCAL = {
     "no_gpu": "This computer has no graphics card that can run a local model.",
     "small": "The graphics card is too small for a local model: it needs more than 4 GB.",
     "old_card": "The graphics card is too old for a local model: it needs CUDA compute capability 5.0 or later.",
-    "old_driver": "The NVIDIA driver is too old for a local model: it needs driver 570 or later.",
 }
 
 
 def no_local(hw) -> str:
-    """Why this machine gets no local model ("no_gpu", "small", "old_card", "old_driver"), or "" when it does: a
-    Linux PC without an NVIDIA card (AMD and processor-only included), with one of 4 GB or less, one older than
-    llama.cpp's CUDA build supports, or a driver too old for that build. Apple silicon, DGX Spark and Jetson,
-    which share their memory with the GPU, are not affected; Linux arm64 cards are taken as they are."""
+    """Why this machine gets no local model ("no_gpu", "small", "old_card"), or "" when it does: a Linux PC without
+    an NVIDIA card (AMD and processor-only included), with one of 4 GB or less, or one older than llama.cpp's CUDA
+    build and Ollama support. A driver too old for llama.cpp's CUDA build is no reason: Ollama runs on it, and
+    llama.cpp's models are timed on the processor there (llama_gpu). Apple silicon, DGX Spark and Jetson, which
+    share their memory with the GPU, are not affected; Linux arm64 cards are taken as they are."""
     if hw.os != "linux" or hw.unified:
         return ""
     if hw.gpu != "nvidia":
@@ -219,8 +219,6 @@ def no_local(hw) -> str:
         return "small"
     if 0 < hw.compute_cap < MIN_COMPUTE_CAP:
         return "old_card"
-    if hw.arch in ("x86_64", "amd64") and hw.cuda < CUDA_FOR_LLAMA:
-        return "old_driver"
     return ""
 
 

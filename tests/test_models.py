@@ -1824,8 +1824,7 @@ class NoGpuTests(TempHome):
                                                            "VRAM Total Used Memory (B)": str(GiB)}})})
         machines = {"no_gpu": linux(32), "small": nvidia(4, name="NVIDIA GeForce GTX 1650", ram_gb=32),
                     "old_card": linux(32, {"nvidia-smi": "NVIDIA GeForce GTX 780, 3072, 2560, 3.5\n"
-                                           .replace("3072, 2560", "6144, 5632")}),
-                    "old_driver": nvidia(12, ram_gb=32, driver=OLD_DRIVER)}
+                                           .replace("3072, 2560", "6144, 5632")})}
         self.assertEqual(hardware.no_local(amd), "no_gpu")                     # AMD is not run here
         for code, hw in machines.items():
             with self.subTest(code):
@@ -1839,17 +1838,16 @@ class NoGpuTests(TempHome):
                 self.assertEqual((done["ok"], done["declined"], rt.pulled), (False, code, []))
                 self.assertIn("`coderunner claude on`", done["error"])
                 self.assertIn("own model server in the app (`coderunner app`)", done["error"])
-        self.assertIn("driver 570", hardware.NO_LOCAL["old_driver"])
         # The owner's own server is theirs to size; Macs, DGX Spark and a usable card are not affected.
         self.assertEqual(manager.plan(self.config(), hw=linux(32), runtime="openai")["declined"], "")
         spark = linux(128, {"nvidia-smi": "NVIDIA GB10, [N/A], [N/A], 12.1\n"})
-        for hw in (apple(18), spark, nvidia(12)):
+        for hw in (apple(18), spark, nvidia(12), nvidia(12, driver=OLD_DRIVER)):
             self.assertEqual(hardware.no_local(hw), "")
         # A model set up before stays in the menu as the one in use; nothing new is offered.
         cfg = self.config(chat="coderunner-qwen3.5-9b", runtime="ollama")
         with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()):
-            self.assertEqual([c["id"] for c in manager.choices(cfg, machines["old_driver"])], ["qwen3.5-9b"])
-            self.assertEqual(manager.choices(self.config(), machines["old_driver"]), [])
+            self.assertEqual([c["id"] for c in manager.choices(cfg, linux(32))], ["qwen3.5-9b"])
+            self.assertEqual(manager.choices(self.config(), linux(32)), [])
         # `coderunner setup` stops with the reason and what works instead.
         from coderunner import cli
         args = mock.Mock(name=None, network=None, no_models=False, keep_model=False, search=False, model=None,
@@ -1979,6 +1977,40 @@ class CudaTests(TempHome):
         est = fit.estimate(catalog.get("inkling-2-mini-2bit"), hw, 32768, "llama.cpp")
         self.assertTrue(est["cpu"] and not est.get("offload"))
         self.assertEqual(manager.memory_for(est, hw, {"system": 9.0, "graphics": 11.0})[0]["graphics"], False)
+
+    def test_a_driver_too_old_for_the_cuda_build_keeps_ollama_on_the_card_and_says_what_a_newer_one_allows(self):
+        picks = {}
+        for vram in (6, 8, 12, 16, 24, 32, 48):
+            hw = nvidia(vram, ram_gb=32, driver=OLD_DRIVER)
+            with self.subTest(vram=vram):
+                self.assertEqual(hardware.no_local(hw), "")
+                with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
+                        mock.patch.object(manager, "_prism", return_value=None), \
+                        mock.patch.object(runtimes.LlamaCppRuntime, "can_install", return_value=True), \
+                        mock.patch.object(runtimes.LlamaCppRuntime, "available", return_value=True):
+                    planned = manager.plan(self.config(), hw=hw)
+                picks[vram] = planned["model"]["id"]
+                self.assertEqual(planned["model"]["runtime"], "ollama")            # on the card, through Ollama
+                self.assertFalse(any(c.get("runtime") == "llama.cpp" for c in planned["alternatives"]))
+                default = hardware.vram_tier(hw.vram_gb)["default_chat"][0]
+                said = f"Updating the NVIDIA driver to 570 or later lets this card run {manager.pretty(default)}."
+                if vram in (24, 32):        # Qwen3.8 27B, which Ollama already runs on this driver
+                    self.assertFalse(any(n.startswith("Updating the NVIDIA driver") for n in planned["notes"]))
+                else:
+                    self.assertIn(said, planned["notes"])
+        self.assertEqual(picks[12], "qwen3.5-9b")
+        # llama.cpp's models are timed on the processor there; a current driver says nothing.
+        est = fit.estimate(catalog.get("inkling-2-mini-2bit"), nvidia(12, driver=OLD_DRIVER), 32768, "llama.cpp")
+        self.assertTrue(est["cpu"])
+        self.assertIsNone(manager._driver_note(nvidia(12)))
+        self.assertIsNone(manager._driver_note(nvidia(4, driver=OLD_DRIVER)))               # declined anyway
+        said = []
+        with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
+                mock.patch.object(manager, "_prism", return_value=None), \
+                mock.patch.object(manager, "_llama", return_value=None):
+            manager.setup(self.config(), hw=nvidia(12, driver=OLD_DRIVER), progress=said.append, embedding=False,
+                          decision=False, smoke=fake_smoke({}), measure=False)
+        self.assertIn("Updating the NVIDIA driver to 570 or later lets this card run Inkling 2 Mini 2-bit.", said)
 
     def test_each_card_class_runs_its_own_default_wholly_on_the_card(self):
         expected = {6: "bonsai-2-9b", 8: "bonsai-2-9b", 12: "inkling-2-mini-2bit", 16: "inkling-2-mini-2bit",

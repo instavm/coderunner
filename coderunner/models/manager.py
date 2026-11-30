@@ -127,6 +127,20 @@ def pretty(model_id: str) -> str:
     return " ".join(words)
 
 
+def _driver_note(hw) -> str | None:
+    """On a Linux PC whose NVIDIA driver is too old for llama.cpp's CUDA build (Ollama still runs on the card), what
+    a newer one would allow: the card class's own default, where it has one that only llama.cpp serves
+    (hardware.NVIDIA_TIERS)."""
+    if hw.gpu != "nvidia" or not hardware.discrete(hw) or hw.cuda_failed or hw.cuda >= hardware.CUDA_FOR_LLAMA \
+            or hw.arch not in ("x86_64", "amd64") or hw.os != "linux" or hardware.no_local(hw):
+        return None
+    default = hardware.vram_tier(hw.vram_gb).get("default_chat") or ()
+    # Only a default Ollama has no build of: Ollama runs the others on this driver already (24 GB: Qwen3.8 27B).
+    if not default or "ollama" in catalog.get(default[0])["artifacts"]:
+        return None
+    return f"Updating the NVIDIA driver to 570 or later lets this card run {pretty(default[0])}."
+
+
 def _cpu_note(hw, chosen: dict | None = None) -> str | None:
     """What an owner should hear before setting up a machine with no GPU CodeRunner can use: it works, slowly. Only
     where a model is still offered on the processor (a Mac without Apple silicon): a Linux machine without a usable
@@ -486,6 +500,8 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         notes.append(install_hint(hw, rt.name if rt else None))
     if _cpu_note(hw, chosen):
         notes.append(_cpu_note(hw, chosen))
+    if runtime is None and _driver_note(hw):
+        notes.append(_driver_note(hw))
     if chosen is not None:
         room = _room_gb(config)[0]
         chosen_on = prism if chosen.get("runtime") == "prism" and prism is not None else \
@@ -883,6 +899,8 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
         return _external(config, rt, model_id, progress, smoke)
     if _cpu_note(hw):
         progress("warning: " + _cpu_note(hw))
+    if runtime is None and _driver_note(hw):
+        progress(_driver_note(hw))
     if hasattr(rt, "ensure_current"):
         try:
             rt.ensure_current(progress)       # EmbeddingGemma 2 and decision models need a recent Ollama
