@@ -587,7 +587,8 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r'--volume "\$DATA_VOLUME:/data"', install)), 2)     # Apple and Docker
         self.assertNotIn("volume delete", install)
         self.assertIn("--build-arg DESKTOP=1", install)
-        self.assertEqual(install.count("build $(build_args)"), 4)
+        self.assertEqual(install.count("build $(build_args)"), 3)        # Apple's two, and docker_build_image
+        self.assertEqual(install.count("docker build "), 1)
 
 
 if __name__ == "__main__":

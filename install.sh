@@ -398,13 +398,36 @@ desired_config() {
 # space while saving the exported image ("No space left on device" after "sending tarball"); 26 GB has room.
 BUILD_SPACE_GB=26
 
-check_build_space() {
-    local free_gb
-    free_gb=$(df -g "$SCRIPT_DIR" | awk 'NR == 2 {print $4}')
-    if [ -n "$free_gb" ] && [ "$free_gb" -lt "$BUILD_SPACE_GB" ]; then
-        echo "❌ Building the sandbox image needs about $BUILD_SPACE_GB GB free; $free_gb GB is free."
+# Docker on Linux: the image (6.4 GB) and its build cache (about 7 GB) went to the system disk, which a 12 GB
+# model download then filled to 0 bytes.
+DOCKER_BUILD_SPACE_GB=16
+
+check_build_space() {       # check_build_space [folder on the disk the build writes to] [GB it needs]
+    local free_gb need="${2:-$BUILD_SPACE_GB}"
+    free_gb=$(df -Pk "${1:-$SCRIPT_DIR}" 2>/dev/null | awk 'NR == 2 {print int($4 / 1048576)}')
+    if [ -n "$free_gb" ] && [ "$free_gb" -lt "$need" ]; then
+        echo "❌ Building the sandbox image needs about $need GB free on the disk with ${1:-$SCRIPT_DIR}; $free_gb GB is free."
         exit 1
     fi
+}
+
+# Builds the sandbox image with Docker, once more after a failure: one package download that timed out stopped
+# the whole install with what read like a broken dependency.
+docker_build_image() {
+    local root attempt
+    root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)
+    check_build_space "${root:-/}" "$DOCKER_BUILD_SPACE_GB"
+    echo "Building the sandbox image $IMAGE from $SCRIPT_DIR. This takes 10 to 30 minutes."
+    for attempt in 1 2; do
+        # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
+        if docker build $(build_args) -t "$IMAGE" "$SCRIPT_DIR"; then
+            docker image prune -f >/dev/null 2>&1 || true      # dangling layers from earlier builds; tagged images stay
+            return 0
+        fi
+        [ "$attempt" = 2 ] || echo "The build stopped, usually because a download timed out. Trying once more..."
+    done
+    echo "❌ The sandbox image could not be built. This is usually the network: run ./install.sh again."
+    exit 1
 }
 
 remove_builder() {
@@ -887,10 +910,9 @@ install_sandbox_linux() {
 
     if [ "$BUILD_IMAGE" = "1" ]; then
         IMAGE="${IMAGE:-coderunner-local:latest}"
-        echo "Building the sandbox image $IMAGE from $SCRIPT_DIR (this takes a while)..."
-        # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
-        docker build $(build_args) -t "$IMAGE" "$SCRIPT_DIR" || { echo "❌ Image build failed."; exit 1; }
-        docker image prune -f >/dev/null 2>&1 || true      # dangling layers from earlier builds; tagged images stay
+        docker_build_image
+    elif [ -n "$IMAGE" ] && docker image inspect "$IMAGE" &> /dev/null; then
+        echo "Using the image $IMAGE already on this computer."     # --image coderunner-local:latest, say
     else
         IMAGE="${IMAGE:-instavm/coderunner:$SANDBOX_TAG}"
         if ! docker pull "$IMAGE"; then
@@ -898,11 +920,9 @@ install_sandbox_linux() {
                 echo "❌ Failed to pull $IMAGE."
                 exit 1
             fi
-            echo "The $SANDBOX_TAG sandbox image is not published yet; building it from this checkout instead."
+            echo "The $SANDBOX_TAG sandbox image could not be downloaded (above), so it is built from this checkout."
             IMAGE="coderunner-local:latest"
-            # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
-            docker build $(build_args) -t "$IMAGE" "$SCRIPT_DIR" || { echo "❌ Image build failed."; exit 1; }
-            docker image prune -f >/dev/null 2>&1 || true
+            docker_build_image
         fi
     fi
     DOCKER_VOLUMES=()

@@ -62,7 +62,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY ./requirements.txt /app/requirements.txt
 
 # Install Python dependencies
-RUN pip install --require-hashes -r requirements.txt
+# A slow index fetch otherwise fails the build as "No matching distribution" for a package that exists.
+RUN pip install --retries 10 --timeout 60 --require-hashes -r requirements.txt
 
 
 # Install the bash kernel spec for Jupyter (not working with uv)
