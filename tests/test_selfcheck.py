@@ -3,6 +3,7 @@ import pathlib
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from coderunner.core import paths
 from coderunner.core.config import Config
@@ -45,5 +46,14 @@ class SelfCheckTests(unittest.TestCase):
     def test_readable_credentials_are_reported(self):
         token = paths.assistant_dir() / "admin-token"
         token.write_text("secret")
-        os.chmod(token, 0o640)
-        self.assertEqual(self.failures({}), {"credentials readable only by you"})
+        os.chmod(token, 0o600)
+        self.assertEqual(self.failures({}), set())
+        real = os.stat
+
+        def others_can_read(path, *args, **kwargs):     # said by stat, so no readable token is ever on the disk
+            found = real(path, *args, **kwargs)
+            if pathlib.Path(path) == token:
+                return os.stat_result((found.st_mode | 0o044, *found[1:]))
+            return found
+        with mock.patch.object(selfcheck.os, "stat", others_can_read):
+            self.assertEqual(self.failures({}), {"credentials readable only by you"})

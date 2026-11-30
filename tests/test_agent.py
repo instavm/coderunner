@@ -650,7 +650,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 return {"ok": True, "url": url, "title": "search", "content": "Verify you are human"}
 
             async def items(self, start=0, count=40, tab=None, tainted=False, numbered=True):
-                if (urlsplit(self.opened[-1]).hostname or "").endswith("bing.com"):
+                if urlsplit(self.opened[-1]).hostname in ("bing.com", "www.bing.com"):
                     return {"ok": True, "url": self.opened[-1], "total": 0, "items": []}
                 return {"ok": True, "url": self.opened[-1], "total": 1,
                         "items": [{"text": "Visa rules", "href": "https://gov.example/visa", "ref": 7}]}
