@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import os
 import pathlib
 import shutil
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -18,7 +20,7 @@ from coderunner.agent.loop import RunContext
 from coderunner.agent.tools import build_registry
 from coderunner.core.audit import AuditLog
 from coderunner.core.store import Store
-from coderunner.files import Embedder, FileIndex
+from coderunner.files import Embedder, FileIndex, power
 from coderunner.files.sources import APPLE_EPOCH, Sources, apple_seconds, attributed_text, is_source_path
 from fakes import Svc
 from test_files import fake_embed_server
@@ -254,6 +256,42 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         while (await index.index_once())["more"]:
             pass
         self.assertIn("AC repair is done", index.sources.text("message://7/2026-11-02"))
+        await embedder.aclose()
+
+
+    async def run_briefly(self, index, until) -> None:
+        """The background indexer, until `until()` holds or two seconds pass."""
+        with mock.patch.object(power, "state", mock.AsyncMock(return_value=(False, 100, False))):
+            running = asyncio.create_task(index.run_forever())
+            for _ in range(200):
+                if until():
+                    break
+                await asyncio.sleep(0.01)
+            running.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await running
+
+    async def test_messages_alone_are_indexed_in_the_background(self):
+        # No folder shared, Messages on: the background indexer waited for a folder and indexed nothing.
+        self.config.set("files.roots", [])
+        self.config.set("files.sources", ["messages"])
+        self.config.set("files.min_free_gb", 0)
+        index, embedder, _ = self.index()
+        await self.run_briefly(index, lambda: self.store.one("SELECT 1 AS x FROM files WHERE path LIKE 'message://%'"))
+        self.assertIn("AC repair is done", index.sources.text("message://7/2026-11-02"))
+        await embedder.aclose()
+
+    async def test_files_fetched_from_icloud_are_given_back_after_the_last_folder_is_forgotten(self):
+        self.config.set("files.roots", [])
+        self.config.set("files.sources", [])
+        self.config.set("files.min_free_gb", 0)
+        index, embedder, _ = self.index()
+        fetched = str(self.docs / "notes.md")
+        index._downloaded.append((fetched, time.monotonic() - 1000, 0))
+        brctl = mock.AsyncMock(return_value=True)
+        with mock.patch.object(index, "_brctl", brctl):
+            await self.run_briefly(index, lambda: not index._downloaded)
+        brctl.assert_awaited_with("evict", fetched)
         await embedder.aclose()
 
 

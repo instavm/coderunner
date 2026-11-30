@@ -669,11 +669,17 @@ class FileIndex:
                 if not self.paused and self.should_yield is not None and self.should_yield():
                     self.paused = YIELD_REASON
                 more = False
-                if roots and not self.paused:
+                # A shared folder or an enabled app source is work: with Messages on and no folder shared,
+                # nothing was ever indexed.
+                if (roots or self.sources.enabled()) and not self.paused:
                     try:
                         more = (await self.index_once())["more"]
                     except Exception as exc:  # keep indexing alive across a model restart
                         self.audit.write("files.index_error", error=str(exc)[:300])
+                elif self._downloaded and not self.paused:
+                    # Files fetched from iCloud are given back after the last folder was forgotten too.
+                    async with self._lock:
+                        await self._release_downloads()
                 if more and not (self.should_yield is not None and self.should_yield()):
                     continue
                 self.wake.clear()
