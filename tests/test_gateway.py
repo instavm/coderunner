@@ -275,6 +275,23 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
                                  ("search", "flower ", "image", 8, True), ("search", "flower", None, 8, False),
                                  ("search", "flower", None, 8, False)])
 
+    async def test_switching_a_source_off_goes_through_the_index(self):
+        # The index drops the source's queued work and checks it again before each write; dropping the entries
+        # here alone let a batch being embedded write them back.
+        removed = []
+
+        class Index:
+            sources = types.SimpleNamespace(status=lambda: {"chosen": []})
+
+            def remove_source(self, source):
+                removed.append(source)
+                return 1
+        self.svc.files = Index()
+        async with self.client() as client:
+            answer = await client.post("/api/files", json={"source_remove": "messages"},
+                                       headers={"Authorization": "Bearer " + ADMIN})
+        self.assertEqual((answer.json(), removed), ({"chosen": []}, ["messages"]))
+
     async def test_a_found_folder_is_only_shown_in_finder_even_one_that_is_an_app(self):
         import subprocess
         import tempfile

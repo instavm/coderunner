@@ -271,6 +271,12 @@ class Searcher:
         self._name_words: tuple[list[tuple[str, int]], set[str], float] | None = None
         self._embedding: set[asyncio.Task] = set()      # question embeddings a search stopped waiting for
 
+    def forget(self) -> None:
+        """Drop what is kept from past reads of the index, after a folder or a source was taken away: the
+        folder counts let a forgotten folder above a still shared one be found for ten more minutes."""
+        self._counts = None
+        self._name_words = None
+
     async def search(self, query: str, kind: str | None = None, limit: int = 8, typing: bool = False) -> list[dict]:
         """Files for a question, best first. `typing`: the question is being typed, so its last word also matches
         longer words it begins (unless the text ends in a space), and the question's meaning is waited for at most

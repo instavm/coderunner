@@ -638,12 +638,7 @@ def admin_app(svc, daemon) -> Starlette:
                 index.wake.set()
                 return JSONResponse(index.sources.status())
             if body.get("source_remove"):
-                source = str(body["source_remove"])
-                index.sources.remove(source)
-                from ..files.sources import SCHEMES
-                if source in SCHEMES:
-                    index._drop([r["path"] for r in svc.store.query("SELECT path FROM files WHERE path LIKE ?",
-                                                                     (SCHEMES[source] + "://%",))])
+                index.remove_source(str(body["source_remove"]))
                 return JSONResponse(index.sources.status())
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

@@ -35,7 +35,7 @@ from .embed import Embedder
 from .extract import NAME_ONLY, Extractor, Media, Piece, Skipped, Transcriber
 from .kinds import MEDIA, is_code
 from .search import Searcher
-from .sources import Sources
+from .sources import Sources, is_source_path
 from .vectors import FORMAT, VectorIndex, code_bytes, pack, unit_mean
 
 GROUP = 32                  # files per embedding round
@@ -110,7 +110,44 @@ class FileIndex:
 
     def remove_root(self, folder: str) -> int:
         self.folders.remove(folder)
+        self._unqueue()
         return self._forget_outside()
+
+    def remove_source(self, source: str) -> int:
+        """Stop indexing an app source and forget its entries."""
+        from .sources import SCHEMES
+        self.sources.remove(source)
+        self._unqueue()
+        if source not in SCHEMES:
+            return 0
+        gone = [r["path"] for r in self.store.query("SELECT path FROM files WHERE path LIKE ?", (SCHEMES[source] + "://%",))]
+        self._drop(gone)
+        return len(gone)
+
+    def _sharing(self):
+        """Whether a path may be in the index now: a file in a shared folder, or an entry of an enabled source.
+        Asked again right before anything is written, since a folder or a source can be taken away while a
+        batch of it is read or embedded; a forget runs on the event loop and the check and the write have no
+        await between them, so the two cannot interleave."""
+        roots, enabled = self.roots(), set(self.sources.enabled())
+
+        def shared(path: str) -> bool:
+            source = is_source_path(path)
+            if source is not None:
+                return source in enabled
+            parents = pathlib.Path(path).parents
+            return any(root in parents for root in roots)
+        return shared
+
+    def _unqueue(self) -> None:
+        """Drop the queued and waiting work of what is no longer shared, and what search keeps of it: left
+        queued, it was indexed again on the next pass (and kept for good when nothing else was shared)."""
+        shared = self._sharing()
+        kept = [found for found in self._queue if shared(str(found.path))]
+        self._queue.clear()
+        self._queue.extend(kept)
+        self._waiting = {path: found for path, found in self._waiting.items() if shared(path)}
+        self.searcher.forget()
 
     @property
     def cloud_only(self) -> int:
@@ -270,7 +307,8 @@ class FileIndex:
             return changed, files, identities, gone, moves
 
         changed, files, identities, gone, moves = await asyncio.to_thread(walk)
-        self._queue.extend(sorted(changed, key=priority))
+        shared = self._sharing()            # a folder forgotten during the walk
+        self._queue.extend(sorted((found for found in changed if shared(str(found.path))), key=priority))
         self._files = files
         if identities:
             with self.store.transaction():
@@ -292,6 +330,8 @@ class FileIndex:
         """A file at a new path takes over its pieces. Only its name is embedded again, and only when it
         changed (a file moved to another folder keeps the vector of its name)."""
         new = str(found.path)
+        if not self._sharing()(new):
+            return False
         try:
             with self.store.transaction():
                 if self.store.one("SELECT 1 AS x FROM files WHERE path = ?", (new,)):
@@ -354,8 +394,10 @@ class FileIndex:
         extractor = await self._extractor()
         reads = asyncio.Semaphore(PARALLEL_READS)
 
-        async def read(found: Found) -> tuple[Found, list[Piece], str, bytes | None]:
+        async def read(found: Found) -> tuple[Found, list[Piece], str, bytes | None] | None:
             async with reads:
+                if not self._sharing()(str(found.path)):
+                    return None             # forgotten while queued: not read, nor downloaded from iCloud
                 if found.folder:
                     return found, [extractor.folder_name(found.path, found.holds)], "", None
                 if found.remote:
@@ -388,11 +430,13 @@ class FileIndex:
                         with contextlib.suppress(BaseException):
                             await upcoming
                     # Put remaining unprocessed items back at the front of the queue for the next pass.
+                    shared = self._sharing()
                     for grp in reversed(groups[number:]):
                         for item in reversed(grp):
-                            self._queue.appendleft(item)
+                            if shared(str(item.path)):
+                                self._queue.appendleft(item)
                     break
-                files = await upcoming
+                files = [file for file in await upcoming if file is not None]
                 # Read the next group while this one is embedded.
                 upcoming = asyncio.gather(*map(read, groups[number + 1])) if number + 1 < len(groups) else None
                 inputs = [piece.embed for _, pieces, _, _ in files for piece in pieces if piece.embed is not None]
@@ -414,16 +458,21 @@ class FileIndex:
     def _write(self, files: list[tuple[Found, list[Piece], str, bytes | None]], vectors: list[list[float]]) -> None:
         stream = iter(vectors)
         added = []
+        shared = self._sharing()
         with self.store.transaction():
             self._drop([str(found.path) for found, _, _, _ in files], transaction=False)
             for found, pieces, error, digest in files:
                 kind = found.kind
+                vectors_of = [next(stream, None) if piece.embed is not None else None for piece in pieces]
+                if not shared(str(found.path)):
+                    # Its folder was forgotten, or its source switched off, while it was read or embedded:
+                    # written now, it came back to search after the owner took it away.
+                    continue
                 self.store.execute(
                     "INSERT INTO files(path, kind, size, mtime, indexed, chunks, error, digest, device, inode, "
                     "profile, holds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (str(found.path), kind, found.size, found.mtime, time.time(), len(pieces), error, digest,
                      found.device, found.inode, found.profile, " ".join(found.holds)))
-                vectors_of = [next(stream, None) if piece.embed is not None else None for piece in pieces]
                 for i, piece in enumerate(pieces):
                     if piece.average_of:
                         # A derived piece (the whole video): the mean of the file's pieces it names, normalized.
@@ -503,8 +552,10 @@ class FileIndex:
                     self.store.execute("UPDATE file_chunks SET embedding = ? WHERE id = ?", (NEVER, row["id"]))
             for (row, _), vector in zip(wanted, vectors):
                 code = code_bytes(vector)
-                self.store.execute("UPDATE file_chunks SET embedding = ?, code = ? WHERE id = ?",
-                                   (pack(vector), code, row["id"]))
+                # A name whose file was forgotten while it was embedded is gone: no code is kept for it.
+                if not self.store.execute("UPDATE file_chunks SET embedding = ?, code = ? WHERE id = ? AND "
+                                          "embedding IS NULL", (pack(vector), code, row["id"])).rowcount:
+                    continue
                 added.append((row["id"], code, "name", row["kind"]))
                 self.vectors.learn("name", vector)
         if self.vectors.loaded:

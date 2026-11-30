@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import os
 import pathlib
@@ -173,6 +174,32 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(again, [])
         finally:
             await embedder.aclose()
+
+    async def test_a_source_switched_off_while_its_entries_are_embedded_stays_off(self):
+        # Messages switched off while a day of a conversation waited for the model: the entry was written after
+        # its source's entries were dropped, and stayed in search.
+        index, embedder, _ = self.index()
+        await index.vectors.ready()
+        real, entered, release = embedder.embed, asyncio.Event(), asyncio.Event()
+
+        async def embed(inputs):
+            if any("AC repair" in str(text) for text in inputs) and not release.is_set():
+                entered.set()
+                await release.wait()
+            return await real(inputs)
+        embedder.embed = embed
+        passing = asyncio.create_task(index.index_once())
+        await entered.wait()
+        index.remove_source("messages")
+        release.set()
+        await passing
+        self.assertEqual(self.store.query("SELECT path FROM files WHERE path LIKE 'message://%'"), [])
+        self.assertEqual(self.store.query("SELECT path FROM file_chunks WHERE path LIKE 'message://%'"), [])
+        ids = {r["id"] for r in self.store.query("SELECT id FROM file_chunks")}
+        self.assertLessEqual(set(index.vectors.ids) - index.vectors.dead, ids)
+        self.assertEqual(await index.keywords("AC repair"), [])
+        self.assertTrue(self.store.one("SELECT 1 AS x FROM files WHERE path = 'mail://inbox/2'"))   # the others stay
+        await embedder.aclose()
 
     async def test_changes_and_removals_follow_the_apps(self):
         index, embedder, seen = self.index()

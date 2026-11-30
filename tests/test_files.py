@@ -189,7 +189,7 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.one("SELECT COUNT(*) AS n FROM file_chunks WHERE modality = 'name' "
                                         "AND code IS NULL")["n"], 1)      # 3 local files, the taxes folder + 1 name
         with cloud:
-            while (await index.index_once(budget=4))["more"]:
+            while (await index.index_once(budget=8))["more"]:
                 pass
         self.assertEqual(self.store.one("SELECT COUNT(*) AS n FROM file_chunks WHERE modality = 'name' AND code IS NULL")["n"], 0)
         self.assertTrue(any(isinstance(item, str) and "scan 3 (PDF document)" in item for item in seen))
@@ -229,6 +229,100 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         # Unsharing a folder forgets what was indexed from it (two files and the taxes folder).
         self.assertEqual(index.remove_root(str(self.docs)), 3)
         self.assertEqual(await index.search("dentist"), [])
+
+    def held_embedder(self):
+        """The fake embedder, stopped at its first request until `release` is set (`entered` says it got there)."""
+        embedder, _, _ = self.embedder()
+        real, entered, release = embedder.embed, asyncio.Event(), asyncio.Event()
+
+        async def embed(inputs):
+            if not release.is_set():
+                entered.set()
+                await release.wait()
+            return await real(inputs)
+        embedder.embed = embed
+        return embedder, entered, release
+
+    def assert_nothing_of(self, index, folder: pathlib.Path):
+        prefix = str(folder.resolve()) + os.sep
+        like = (prefix + "%",)
+        self.assertEqual(self.store.query("SELECT path FROM files WHERE path LIKE ?", like), [])
+        self.assertEqual(self.store.query("SELECT path FROM file_chunks WHERE path LIKE ?", like), [])
+        ids = {r["id"] for r in self.store.query("SELECT id FROM file_chunks")}
+        self.assertEqual(self.store.query("SELECT id FROM file_names_src WHERE id NOT IN (SELECT id FROM file_chunks)"), [])
+        for table, word in (("file_chunks_fts", "dentist"), ("file_chunks_fts", "invoice"), ("file_names", "notes"),
+                            ("file_names", "invoice"), ("file_names", "taxes")):
+            hits = {r["rowid"] for r in self.store.query(f"SELECT rowid FROM {table} WHERE {table} MATCH ?", (word,))}
+            self.assertLessEqual(hits, ids, (table, word))
+        # Every code kept in memory for search is one of a piece still in the index.
+        self.assertLessEqual(set(index.vectors.ids) - index.vectors.dead, ids)
+        self.assertFalse([f for f in index._queue if str(f.path).startswith(prefix)])
+        self.assertFalse([p for p in index._waiting if p.startswith(prefix)])
+
+    async def test_a_folder_forgotten_while_its_files_are_embedded_stays_forgotten(self):
+        # The last shared folder, forgotten while a batch of its files waited for the model: the batch was written
+        # back after the forget, and with no folder left the walk that would have dropped it again never ran.
+        (self.docs / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)     # waits for the charger
+        for n in range(4):
+            (self.docs / f"later-{n}.txt").write_text(f"invoice {n} in the batch")
+        for n in range(2):
+            (self.docs / f"tool_{n}.py").write_text(f"# invoice tool {n}, still queued\n")
+        embedder, entered, release = self.held_embedder()
+        index = self.index(embedder)
+        await index.vectors.ready()                     # codes kept in memory, as in the daemon
+        with mock.patch.object(power, "state", mock.AsyncMock(return_value=(True, 80, False))):
+            passing = asyncio.create_task(index.index_once(budget=8))
+            await entered.wait()
+            self.assertTrue(index._queue and index._waiting)
+            index.remove_root(str(self.docs))
+            release.set()
+            await passing
+        self.assert_nothing_of(index, self.docs)
+        self.assertEqual(await index.search("dentist"), [])
+        self.assertEqual(await index.keywords("invoice"), [])
+        await embedder.aclose()
+
+    async def test_names_embedded_while_their_folder_is_forgotten_leave_no_codes_behind(self):
+        other = self.tmp / "Other"
+        other.mkdir()
+        (other / "trip.md").write_text("Holiday in Goa")
+        first, _, _ = self.embedder()
+        index = self.index(first)
+        index.add_root(str(other))
+        await index.index_once()
+        await first.aclose()
+        # Names still to embed (files only iCloud holds, renamed files), embedded once the rest is done.
+        self.store.execute("UPDATE file_chunks SET embedding = NULL, code = NULL WHERE modality = 'name'")
+        embedder, entered, release = self.held_embedder()
+        index = self.index(embedder)
+        await index.vectors.ready()
+        passing = asyncio.create_task(index.index_once())
+        await entered.wait()
+        index.remove_root(str(self.docs))
+        release.set()
+        await passing
+        self.assert_nothing_of(index, self.docs)
+        self.assertEqual([r["path"] for r in await index.search("goa")], [str((other / "trip.md").resolve())])
+        await embedder.aclose()
+
+    async def test_a_forgotten_folder_is_not_found_from_counts_kept_for_search(self):
+        # Two folders shared, one inside the other: the outer one forgotten, its subfolder "taxes" is gone from
+        # the index, but the folder counts search keeps for ten minutes still named it.
+        inner = self.docs / "taxes" / "2026"
+        inner.mkdir()
+        for n in range(3):
+            (inner / f"invoice-{n}.txt").write_text(f"invoice number {n} for the dentist")
+        embedder, _, _ = self.embedder()
+        index = self.index(embedder)
+        index.add_root(str(inner))
+        await index.index_once()
+        taxes = str((self.docs / "taxes").resolve())
+        self.assertIn(taxes, [r["path"] for r in await index.search("dentist invoice", limit=20)])
+        index.remove_root(str(self.docs))
+        found = [r["path"] for r in await index.search("dentist invoice", limit=20)]
+        self.assertTrue(found)
+        self.assertNotIn(taxes, found)
+        await embedder.aclose()
 
     async def test_copies_of_a_file_count_once(self):
         original = self.docs / "taxes" / "invoice-2026.txt"
