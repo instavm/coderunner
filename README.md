@@ -9,7 +9,7 @@
 
 CodeRunner runs on your own computer. It picks a local model that suits your machine, does tasks on its own Linux computer in a VM that you can watch and take over, and searches the files you share with it.
 
-The sandbox is still there for your own agents: Claude Code, Codex and others can run code in it over MCP, as before. The earlier CodeRunner, the sandbox on its own, is kept on the [`v1` branch](https://github.com/instavm/coderunner/tree/v1).
+The sandbox is still there for your own agents: Claude Code, Codex and others can run code in it over MCP, as before.
 
 Models run on your machine. What leaves it is what the assistant looks up on the web for a task. A remote model or a chat channel gets data only after you turn it on.
 
@@ -43,6 +43,8 @@ claude mcp add coderunner-search -- coderunner mcp --tools search
 ```
 
 This works on Apple silicon with macOS 15 or later, where embeddings run on the Neural Engine, and on Linux, where setup fetches its own copy of Ollama for the embedding model. For Codex: `codex mcp add coderunner-search -- coderunner mcp --tools search`. From the terminal: `coderunner find "apartment lease notice period"`.
+
+The earlier CodeRunner, the sandbox on its own, is kept on the [`v1` branch](https://github.com/instavm/coderunner/tree/v1).
 
 ## What it does
 
