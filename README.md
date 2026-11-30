@@ -95,7 +95,9 @@ coderunner sandbox logs -f     # follow the VM's logs
 ./install.sh --network none    # no network
 ```
 
-Extra mounts are read-only unless they end in `:rw`. To change resources, mounts or the network later, run `coderunner sandbox reset` with the same flags. `./install.sh` with other settings than the VM has asks before replacing it (or takes `--replace-sandbox`), and first copies its uploads, browser profile, Downloads and `/workspace` to `~/.coderunner/sandbox-files-<time>.tar`; packages installed in the VM are not kept.
+Extra mounts are read-only unless they end in `:rw`. To change resources, mounts or the network later, run `coderunner sandbox reset` with the same flags.
+
+Running `./install.sh` with settings that differ from the VM's asks before replacing it (`--replace-sandbox` agrees in advance). It first copies the VM's uploads, browser profile, Downloads and `/workspace` to `~/.coderunner/sandbox-files-<time>.tar`. Packages installed inside the VM are not kept.
 
 ### Connecting MCP clients to the sandbox
 
