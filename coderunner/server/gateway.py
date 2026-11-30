@@ -602,17 +602,30 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse({"opened": opens, "shown": not opens})
 
     async def files(request: Request):
+        """GET without `q`: the index's status. GET with `q`: the files that answer it, best first (`kind` keeps
+        files of one kind, `limit` says how many, 8 by default). Two answers for a search box, asked for together
+        while the question is typed:
+          `instant=1`  at once, from the word index alone, no model: the typed words, the last one also as the
+                       start of longer words unless the text ends in a space;
+          `typing=1`   the full search, the last word read the same way, and the question's meaning waited for
+                       at most a moment (search.MEANING_WAIT), then words and names answer without it.
+        POST: share or forget a folder or a source, or index now."""
         index = svc.files
         if index is None:
             return JSONResponse({"error": "file index unavailable"}, status_code=503)
         if request.method == "GET":
-            query = request.query_params.get("q")
+            params = request.query_params
+            query = params.get("q")
             if query:
                 try:
-                    limit = int(request.query_params.get("limit") or 8)
+                    limit = int(params.get("limit") or 8)
                 except ValueError:
                     limit = 8
-                return JSONResponse(await index.search(query, request.query_params.get("kind") or None, limit))
+                kind = params.get("kind") or None
+                if (params.get("instant") or "").lower() in ("1", "true"):
+                    return JSONResponse(await index.keywords(query, kind, limit))
+                typing = (params.get("typing") or "").lower() in ("1", "true")
+                return JSONResponse(await index.search(query, kind, limit, typing=typing))
             return JSONResponse(index.status())
         body = await request.json()
         try:

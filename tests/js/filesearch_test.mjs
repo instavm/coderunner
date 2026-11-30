@@ -27,10 +27,13 @@ function daemon(status) {
     asked.push(request);
     if (path === "/api/files") status instanceof Error ? reject(status) : resolve(status);
   });
-  return {asked, get, searches: () => asked.filter((r) => r.path.includes("?q="))};
+  const searches = () => asked.filter((r) => r.path.includes("?q="));
+  return {asked, get, searches, instants: () => searches().filter((r) => r.path.endsWith("&instant=1")),
+          fulls: () => searches().filter((r) => r.path.endsWith("&typing=1"))};
 }
 const SHARED = {roots: ["/Users/ana/Documents"], sources: {chosen: [], enabled: [], indexed: {}}};
 const match = (name, extra = {}) => ({path: `/Users/ana/Documents/${name}`, kind: "doc", ...extra});
+const names = (finder) => finder.state.items.map((f) => f.name);
 
 // Typing: one search 250 ms after the last key, none below two characters, "Searching" until the first answer.
 {
@@ -43,21 +46,26 @@ const match = (name, extra = {}) => ({path: `/Users/ana/Documents/${name}`, kind
   await pause(10);
   assert.equal(d.asked.length, 0);                                      // still typing
   await pause(50);
-  assert.equal(d.searches().length, 1);
-  assert.equal(d.searches()[0].path, "/api/files?q=lease&limit=10");
+  // The instant answer and the full one are asked for together.
+  assert.deepEqual(d.searches().map((r) => r.path), ["/api/files?q=lease&limit=10&instant=1",
+                                                      "/api/files?q=lease&limit=10&typing=1"]);
   assert.equal(finder.state.phase, "waiting");
-  d.searches()[0].resolve([match("Lease.pdf", {page: 2}), {path: "mail://inbox/41", kind: "mail"},
-                           ...[1, 2, 3, 4, 5].map((n) => match(`Lease ${n}.pdf`))]);
+  d.fulls()[0].resolve([match("Lease.pdf", {page: 2}), {path: "mail://inbox/41", kind: "mail"},
+                        ...[1, 2, 3, 4, 5].map((n) => match(`Lease ${n}.pdf`))]);
   await pause(0);
   assert.equal(finder.state.phase, "found");
-  assert.deepEqual(finder.state.items.map((f) => f.name), ["Lease.pdf", "Lease 1.pdf", "Lease 2.pdf", "Lease 3.pdf", "Lease 4.pdf"]);
+  assert.deepEqual(names(finder), ["Lease.pdf", "Lease 1.pdf", "Lease 2.pdf", "Lease 3.pdf", "Lease 4.pdf"]);
   assert.equal(finder.state.items[0].sub, "~/Documents · page 2");
+  // The instant answer arriving after the full one is dropped.
+  d.instants()[0].resolve([match("Quick.pdf")]);
+  await pause(0);
+  assert.equal(names(finder)[0], "Lease.pdf");
 
   // A redraw gives the same text again: nothing is asked and nothing changes.
   const changes = seen.length;
-  finder.update("lease"); finder.update(" lease ");
+  finder.update("lease"); finder.update(" lease");
   await pause(60);
-  assert.equal(d.searches().length, 1);
+  assert.equal(d.fulls().length, 1);
   assert.equal(seen.length, changes);
 
   // A newer query keeps the rows on screen until its answer; an older answer arriving late is dropped.
@@ -65,13 +73,14 @@ const match = (name, extra = {}) => ({path: `/Users/ana/Documents/${name}`, kind
   await pause(50);
   finder.update("lease 2026");
   await pause(50);
-  assert.equal(d.searches().length, 3);
-  assert.ok(d.searches()[1].signal?.aborted);                          // the older request was given up
+  assert.equal(d.fulls().length, 3);
+  assert.ok(d.fulls()[1].signal?.aborted && d.instants()[1].signal?.aborted);   // the older requests were given up
   assert.equal(finder.state.phase, "found");
   assert.equal(finder.state.items.length, 5);
-  d.searches()[2].resolve([]);
+  d.fulls()[2].resolve([]);
   await pause(0);
-  d.searches()[1].resolve([match("Old.pdf")]);
+  d.fulls()[1].resolve([match("Old.pdf")]);
+  d.instants()[1].resolve([match("Old.pdf")]);
   await pause(0);
   assert.equal(finder.state.phase, "found");
   assert.deepEqual(finder.state.items, []);                             // "No files match", not the old answer
@@ -82,11 +91,120 @@ const match = (name, extra = {}) => ({path: `/Users/ana/Documents/${name}`, kind
   assert.equal(finder.state.phase, "waiting");
   finder.update("");
   assert.equal(finder.state.phase, "off");
-  d.searches()[3].resolve([match("Visa.pdf")]);
+  d.fulls()[3].resolve([match("Visa.pdf")]);
+  d.instants()[3].resolve([match("Visa.pdf")]);
   await pause(0);
   assert.equal(finder.state.phase, "off");
   // The status was asked once for all of these.
   assert.equal(d.asked.filter((r) => r.path === "/api/files").length, 1);
+}
+
+// The instant answer shows first and the full one replaces it; rows on screen are never blanked meanwhile.
+{
+  const d = daemon(SHARED), seen = [];
+  const finder = fileSearch({get: d.get, changed: (s) => seen.push([s.phase, s.items.map((f) => f.name)]), wait: 5});
+  finder.update("flower pho");
+  await pause(20);
+  assert.equal(finder.state.phase, "waiting");
+  d.instants()[0].resolve([match("flowers.txt"), match("photo of a flower.jpg")]);
+  await pause(0);
+  assert.equal(finder.state.phase, "found");
+  assert.deepEqual(names(finder), ["flowers.txt", "photo of a flower.jpg"]);
+  d.fulls()[0].resolve([match("Tulips.HEIC"), match("flowers.txt")]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["Tulips.HEIC", "flowers.txt"]);
+
+  // The next query: an instant answer with no rows leaves the rows on screen; the full one then decides.
+  finder.update("flower photos");
+  await pause(20);
+  d.instants()[1].resolve([]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["Tulips.HEIC", "flowers.txt"]);
+  // A newer query is asked while this one is in flight: its late answers never replace what the newer one shows.
+  finder.update("flower photos 2024");
+  await pause(20);
+  d.instants()[2].resolve([match("2024 flowers.HEIC")]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["2024 flowers.HEIC"]);
+  d.fulls()[1].resolve([match("Older answer.pdf")]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["2024 flowers.HEIC"]);
+  d.fulls()[2].resolve([match("2024 flowers.HEIC"), match("Garden 2024.HEIC")]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["2024 flowers.HEIC", "Garden 2024.HEIC"]);
+  // The group never went back to "Searching" or empty once it had rows.
+  const first = seen.findIndex(([phase]) => phase === "found");
+  assert.ok(seen.slice(first).every(([phase, rows]) => phase === "found" && rows.length));
+
+  // An instant answer with no rows and nothing on screen: still "Searching" until the full answer.
+  finder.update("zebra");
+  await pause(20);
+  d.fulls()[3].resolve([]);
+  await pause(0);
+  finder.update("zebr");
+  await pause(20);
+  assert.equal(finder.state.phase, "waiting");
+  d.instants()[4].resolve([]);
+  await pause(0);
+  assert.equal(finder.state.phase, "waiting");
+  d.fulls()[4].resolve([match("zebra.jpg")]);
+  await pause(0);
+  assert.deepEqual([finder.state.phase, names(finder)], ["found", ["zebra.jpg"]]);
+}
+
+// A space after the last word is asked for again (the word is finished); more spaces count as one.
+{
+  const d = daemon(SHARED);
+  const finder = fileSearch({get: d.get, changed: () => {}, wait: 5});
+  finder.update("lease");
+  await pause(20);
+  finder.update("lease ");
+  await pause(20);
+  finder.update("lease   ");
+  await pause(20);
+  assert.deepEqual(d.fulls().map((r) => r.path), ["/api/files?q=lease&limit=10&typing=1",
+                                                   "/api/files?q=lease%20&limit=10&typing=1"]);
+  finder.update(" l ");
+  await pause(20);
+  assert.equal(finder.state.phase, "off");                              // still under two characters
+}
+
+// One answer failing: the other stands. Both failing: no group, and the status is asked again next time.
+{
+  const d = daemon(SHARED);
+  const finder = fileSearch({get: d.get, changed: () => {}, wait: 5});
+  finder.update("lease");
+  await pause(20);
+  d.instants()[0].resolve([match("Lease.pdf")]);
+  await pause(0);
+  d.fulls()[0].reject(new Error("500"));
+  await pause(0);
+  assert.deepEqual([finder.state.phase, names(finder)], ["found", ["Lease.pdf"]]);
+  finder.update("visa");
+  await pause(20);
+  d.fulls()[1].reject(new Error("500"));
+  await pause(0);
+  assert.deepEqual([finder.state.phase, names(finder)], ["found", ["Lease.pdf"]]);   // the instant one may still come
+  d.instants()[1].resolve([]);
+  await pause(0);
+  assert.deepEqual([finder.state.phase, finder.state.items], ["found", []]);
+  finder.update("passport");
+  await pause(20);
+  d.instants()[2].reject(new Error("500"));
+  await pause(0);
+  assert.equal(finder.state.phase, "waiting");
+  d.fulls()[2].resolve([match("Passport.pdf")]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["Passport.pdf"]);
+  finder.update("boarding");
+  await pause(20);
+  d.instants()[3].reject(new Error("500"));
+  d.fulls()[3].reject(new Error("503"));
+  await pause(0);
+  assert.equal(finder.state.phase, "off");
+  finder.update("boarding pass");
+  await pause(20);
+  assert.equal(d.asked.filter((r) => r.path === "/api/files").length, 2);
 }
 
 // Nothing shared: one row that leads to the settings, and no search; asked again on the next query.
@@ -109,7 +227,7 @@ const match = (name, extra = {}) => ({path: `/Users/ana/Documents/${name}`, kind
   finder.update("recipe");
   await pause(30);
   assert.equal(finder.state.phase, "waiting");
-  assert.equal(d.searches().length, 1);
+  assert.equal(d.fulls().length, 1);
 }
 
 // No index (503) or a failed search: no group at all.
@@ -123,7 +241,7 @@ const match = (name, extra = {}) => ({path: `/Users/ana/Documents/${name}`, kind
   const other = fileSearch({get: e.get, changed: () => {}, wait: 5});
   other.update("lease");
   await pause(30);
-  e.searches()[0].reject(new Error("500"));
+  for (const request of e.searches()) request.reject(new Error("500"));
   await pause(0);
   assert.equal(other.state.phase, "off");
 }

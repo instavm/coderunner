@@ -45,14 +45,23 @@ function anythingShared(status) {
 // What the Files group shows, kept between the task list's redraws:
 //   phase "off"       no group (nothing typed, too short, no index, or the search failed)
 //   phase "unshared"  nothing is shared yet: one row that leads to the Files settings
-//   phase "waiting"   the first answer for what is typed is on its way
+//   phase "waiting"   the first answer for what is typed is on its way, and no rows are on screen
 //   phase "found"     the rows (maybe none); kept on screen while a newer query is asked, so typing does not flicker
+// Each query asks for two answers at once: the instant one (the word index alone, no model) is shown when it
+// arrives, and the full one (meaning, words and names) replaces it. An instant answer with no rows leaves what is on
+// screen as it is: the full one may still find something.
 // `get(path, signal)` returns the daemon's JSON or throws; `changed(state)` is told after every change.
 export function fileSearch({get, changed, wait = 250, now = Date.now}) {
   const state = {query: "", phase: "off", items: []};
   let timer = null, asked = 0, pending = null, known = "", knownAt = 0, home = "";
 
   const set = (next) => { Object.assign(state, next); changed(state); };
+
+  const rowsOf = (found) => {
+    if (!Array.isArray(found)) throw new Error("not a list");
+    return found.filter((item) => String(item.path || "").startsWith("/")).slice(0, FILE_ROWS)
+      .map((item) => describeMatch(item, home));
+  };
 
   async function run(query, ask) {
     const current = () => ask === asked;
@@ -66,30 +75,48 @@ export function fileSearch({get, changed, wait = 250, now = Date.now}) {
         knownAt = now();
         home = homeOf(status?.roots);
       }
-      if (known === "unshared") { set({phase: "unshared", items: []}); return; }
-      if (state.phase !== "found" || !state.items.length) set({phase: "waiting", items: []});
-      const found = await get(`/api/files?q=${encodeURIComponent(query)}&limit=${ASK_FOR}`, signal);
-      if (!current()) return;
-      if (!Array.isArray(found)) throw new Error("not a list");
-      const files = found.filter((item) => String(item.path || "").startsWith("/")).slice(0, FILE_ROWS);
-      set({phase: "found", items: files.map((item) => describeMatch(item, home))});
     } catch {
-      if (!current()) return;          // an older query's answer, or one given up when the box changed
+      if (!current()) return;          // given up when the box changed
       known = "";                       // asked again next time: the index may be back
       set({phase: "off", items: []});
+      return;
     }
+    if (known === "unshared") { set({phase: "unshared", items: []}); return; }
+    if (state.phase !== "found" || !state.items.length) set({phase: "waiting", items: []});
+    const base = `/api/files?q=${encodeURIComponent(query)}&limit=${ASK_FOR}`;
+    let final = false, quick = null, failures = 0;
+    const settle = (items) => { final = true; set({phase: "found", items}); };
+    // An older query's answers, and answers given up when the box changed, are dropped. The search has failed only
+    // when both answers have; when the full one fails, the instant one stands.
+    const failed = () => {
+      if (!current() || final) return;
+      failures += 1;
+      if (quick) settle(quick);
+      else if (failures === 2) { known = ""; set({phase: "off", items: []}); }
+    };
+    const instant = get(`${base}&instant=1`, signal).then((found) => {
+      if (!current() || final) return;
+      quick = rowsOf(found);
+      if (failures) settle(quick);
+      else if (quick.length) set({phase: "found", items: quick});
+    }).catch(failed);
+    const full = get(`${base}&typing=1`, signal).then((found) => {
+      if (current()) settle(rowsOf(found));
+    }).catch(failed);
+    await Promise.all([instant, full]);
   }
 
-  // The box's text, on every keystroke and every redraw; the same text again changes nothing.
+  // The box's text, on every keystroke and every redraw; the same text again changes nothing. Spaces after the last
+  // word count as one: a space says the word is finished, so the daemon no longer reads it as the start of longer ones.
   function update(text) {
-    const query = String(text || "").trim();
+    const query = String(text || "").trimStart().replace(/\s+$/, " ");
     if (query === state.query) return;
     state.query = query;
     clearTimeout(timer);
     pending?.abort();
     pending = null;
     const ask = ++asked;
-    if (query.length < MIN_CHARS) {
+    if (query.trim().length < MIN_CHARS) {
       if (state.phase !== "off") set({phase: "off", items: []});
       return;
     }

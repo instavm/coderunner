@@ -619,6 +619,161 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(chosen), 60)
 
 
+class TypingTests(unittest.IsolatedAsyncioTestCase):
+    """The search box's searches: the word being typed, the instant answer, and an embedder that fails or is late."""
+
+    def setUp(self):
+        self.store = Store(":memory:")
+        self.dims = 8
+        self.text("/d/flowers.txt", "Pressed flowers from the garden, dried in a book.")
+        self.name("/d/photo of a flower.jpg", "image")
+        self.name("/d/zebra at the waterhole.HEIC", "image")
+        self.name("/d/Running shoes receipt.pdf", "doc")
+        self.text("/d/invoice.txt", "Invoice 4 of 12 for the gutter repair.")
+        self.text("/d/ab.txt", "ab testing plan")
+        # Found by meaning alone: no word of the questions below is in it.
+        self.text("/d/meadow.txt", "Wildflower meadow in June", vector=[1.0] + [0.0] * (self.dims - 1))
+
+    def add(self, path, kind, part, text, modality, vector=None):
+        self.store.execute("INSERT OR IGNORE INTO files(path, kind, size, mtime, indexed, chunks, error) "
+                           "VALUES (?, ?, ?, 1, 1, 1, '')", (path, kind, len(path)))
+        vector = vector or [0.0] * (self.dims - 1) + [1.0]
+        return self.store.execute("INSERT INTO file_chunks(path, part, text, embedding, code, modality, loc) "
+                                  "VALUES (?, ?, ?, ?, ?, ?, ?)", (path, part, text, pack(vector), code_bytes(vector),
+                                                                   modality, None)).lastrowid
+
+    def text(self, path, body, vector=None):
+        self.add(path, "text", "from line 1", body, "text", vector)
+
+    def name(self, path, kind):
+        piece = self.add(path, kind, "name", f"{pathlib.Path(path).name} d {kind}", "name")
+        self.store.execute("INSERT INTO file_names_src(id, text) VALUES (?, ?)",
+                           (piece, f"{pathlib.Path(path).stem} {kind}"))
+
+    def searcher(self, embedder=None):
+        return search.Searcher(self.store, VectorIndex(self.store), embedder)
+
+    @staticmethod
+    def found(results):
+        return [pathlib.Path(r["path"]).name for r in results]
+
+    def test_the_word_being_typed_is_the_last_one_with_three_letters_and_no_space_after_it(self):
+        self.assertEqual(search.growing("flower pho", True), "pho")
+        self.assertEqual(search.growing("Flower PHO", True), "pho")
+        self.assertIsNone(search.growing("flower pho", False))           # not typing: every word is whole
+        self.assertIsNone(search.growing("flower pho ", True))           # a space says the word is finished
+        self.assertIsNone(search.growing("flower pho\n", True))
+        self.assertIsNone(search.growing("flower ph", True))             # two letters match too much
+        self.assertEqual(search.growing("invoice 412", True), "412")
+        self.assertIsNone(search.growing("", True))
+        # The expression without a word being typed is the one searches always used.
+        self.assertEqual(search.expression(["flower", "pho"]), '"flower" AND "pho"')
+        self.assertEqual(search.expression(["a", "b"], None, " OR "), '"a" OR "b"')
+        self.assertEqual(search.expression(["flower", "pho"], "pho"), '"flower" AND "pho"*')
+        self.assertEqual(search.expression(["runni"], "runni", stem="run"), '("runni"* OR "run")')
+
+    async def test_the_last_word_is_a_prefix_only_while_typing(self):
+        searcher = self.searcher()
+        self.assertEqual(await searcher.search("flower pho"), [])                       # as the agent asks: whole words
+        self.assertEqual(self.found(await searcher.search("flower pho", typing=True)), ["photo of a flower.jpg"])
+        self.assertEqual(await searcher.search("flower pho ", typing=True), [])          # finished: "pho" is a word
+        self.assertEqual(await searcher.search("flower ph", typing=True), [])            # under three letters
+        self.assertEqual(self.found(await searcher.search("dried flo", typing=True)), ["flowers.txt"])
+        # A whole word typed is still found, and an earlier word is never a prefix.
+        self.assertEqual(self.found(await searcher.search("zebra", typing=True)), ["zebra at the waterhole.HEIC"])
+        self.assertEqual(await searcher.search("zeb waterhole", typing=True), [])
+        # Without the flag a search is what it was.
+        self.assertEqual(self.found(await searcher.search("garden")), ["flowers.txt"])
+
+    async def test_a_prefix_reaches_names_the_stemmed_index_keeps_shorter(self):
+        searcher = self.searcher()
+        # The names index is stemmed: "running" is kept as "run", which the prefix "runni" does not begin.
+        self.assertEqual(self.store.query("SELECT rowid FROM file_names WHERE file_names MATCH ?", ('"runni"*',)), [])
+        self.assertEqual(searcher._stem_begun("runni"), "run")
+        self.assertIsNone(searcher._stem_begun("run"))                   # nothing shorter to reach
+        self.assertIsNone(searcher._stem_begun("scan_0042"))             # split into words of its own, not stemmed
+        named = [pathlib.Path(p).name for p, _ in searcher._names(["runni"], None, "runni")]
+        self.assertEqual(named, ["Running shoes receipt.pdf"])
+        self.assertEqual([pathlib.Path(p).name for p, _ in searcher._names(["zeb"], None, "zeb")],
+                         ["zebra at the waterhole.HEIC"])
+        self.assertEqual(searcher._names(["runni"], None), [])           # not typing: a whole word
+        self.assertEqual(self.found(await searcher.search("receipt runni", typing=True)),
+                         ["Running shoes receipt.pdf"])
+
+    async def test_the_instant_answer_reads_the_word_index_alone(self):
+        class Unused:
+            async def query(self, text):
+                raise AssertionError("the instant answer asks no model")
+        searcher = self.searcher(Unused())
+        # Words of one or two letters without a digit are left out ("x"), unless they are all there is.
+        self.assertEqual(self.found(searcher.keywords("x zeb")), ["zebra at the waterhole.HEIC"])
+        self.assertEqual(self.found(searcher.keywords("ab")), ["ab.txt"])
+        self.assertEqual(self.found(searcher.keywords("invoice 4")), ["invoice.txt"])     # a digit counts
+        self.assertEqual(searcher.keywords("invoice 5"), [])
+        self.assertEqual(self.found(searcher.keywords("flower pho")), ["photo of a flower.jpg"])
+        self.assertEqual(searcher.keywords("flower pho "), [])                           # finished: "pho" is a word
+        self.assertEqual(self.found(searcher.keywords("flower ph")), ["photo of a flower.jpg"])    # "ph" left out
+        self.assertEqual(searcher.keywords("  "), [])
+        # The same shape as a search's results, so the page draws either.
+        [quick] = searcher.keywords("gutter rep")
+        [full] = await searcher.search("gutter rep", typing=True)
+        self.assertEqual(quick, full)
+        self.assertIn("gutter repair", quick["snippet"])
+        self.assertEqual(self.found(searcher.keywords("flower", kind="image")), ["photo of a flower.jpg"])
+
+    def test_the_instant_answer_scores_only_the_first_matches(self):
+        for n in range(40):
+            self.text(f"/d/note {n}.txt", f"garden note {n}")
+        searcher = self.searcher()
+        self.assertEqual(len(searcher.keywords("garden", limit=30)), 30)
+        queries, query = [], self.store.query
+
+        def record(sql, params=()):
+            queries.append(sql)
+            return query(sql, params)
+        self.store.query = record
+        with mock.patch.object(search, "INSTANT_MATCHES", 5), mock.patch.object(search, "INSTANT_SLICE", 2):
+            self.assertEqual(len(searcher.keywords("garden", limit=30)), 5)
+            queries.clear()
+            self.assertEqual(len(searcher.keywords("garden", limit=2)), 2)
+        ranked = [q for q in queries if "MATCH" in q]
+        self.assertEqual(len(ranked), 1)
+        self.assertNotIn("ORDER BY", ranked[0])                          # no ranking of every match first
+        self.assertEqual(len([q for q in queries if q.startswith("SELECT id, path FROM file_chunks")]), 1)  # one slice
+
+    async def test_a_failed_embedding_leaves_words_and_names_to_answer(self):
+        class Gone:
+            async def query(self, text):
+                raise httpx.ConnectError("the embedding server is gone")
+        searcher = self.searcher(Gone())
+        self.assertEqual(self.found(await searcher.search("dried flowers")), ["flowers.txt"])
+        self.assertEqual(self.found(await searcher.search("dried flo", typing=True)), ["flowers.txt"])
+        self.assertEqual(searcher._embedding, set())
+
+    async def test_a_late_embedding_is_not_waited_for_while_typing_and_not_cancelled(self):
+        events = []
+
+        class Cold:
+            async def query(self, text):
+                events.append("asked")
+                await asyncio.sleep(0.3)
+                events.append("embedded")
+                return [1.0] + [0.0] * 7
+        searcher = self.searcher(Cold())
+        with mock.patch.object(search, "MEANING_WAIT", 0.05):
+            began = time.monotonic()
+            found = self.found(await searcher.search("dried flowers", typing=True))
+            self.assertLess(time.monotonic() - began, 0.25)
+            self.assertEqual(found, ["flowers.txt"])                      # words alone: the meadow is not there
+            self.assertEqual(len(searcher._embedding), 1)                 # still embedding, held by the searcher
+            await asyncio.sleep(0.4)
+            self.assertEqual(events, ["asked", "embedded"])               # finished, not cancelled
+            self.assertEqual(searcher._embedding, set())
+            # Without the flag (the agent, `coderunner find`) the search waits for the meaning, as before.
+            found = self.found(await searcher.search("dried flowers"))
+        self.assertIn("meadow.txt", found)
+
+
 @unittest.skipUnless(SWIFT, "the macOS helper needs the Swift compiler")
 class HelperTests(unittest.IsolatedAsyncioTestCase):
     """The native helper, built once into a temporary CodeRunner folder."""

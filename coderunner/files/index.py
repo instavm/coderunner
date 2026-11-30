@@ -650,8 +650,12 @@ class FileIndex:
 
     # ---- search and status ---------------------------------------------------------
 
-    async def search(self, query: str, kind: str | None = None, limit: int = 8) -> list[dict]:
-        return await self.searcher.search(query, kind, limit)
+    async def search(self, query: str, kind: str | None = None, limit: int = 8, typing: bool = False) -> list[dict]:
+        return await self.searcher.search(query, kind, limit, typing=typing)
+
+    async def keywords(self, query: str, kind: str | None = None, limit: int = 8) -> list[dict]:
+        """The instant answer while a question is typed: the word index alone, no model."""
+        return await asyncio.to_thread(self.searcher.keywords, query, kind, limit)
 
     def listing(self, kind: str | None = None, limit: int = 20) -> list[dict]:
         """The most recently changed indexed files, for a search without a query."""
