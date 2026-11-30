@@ -271,10 +271,12 @@ class SetupJob(Job):
         for item in items:
             item["label"] = _download_label(item["what"])
         model, hw = planned.get("model"), planned["hardware"]
-        # What is free at this moment, beside what fits the machine: said before anything is started.
-        now = manager.hardware.available_gb(hw.get("ram_gb") or 0) if model and model.get("runtime") in manager.LOCAL else None
+        # What is free at this moment, beside what fits the machine: said before anything is started. On a discrete
+        # GPU that is the card's memory (and system memory for experts kept there), not the system's alone.
+        free_mem = manager.free_now(hw) if model and model.get("runtime") in manager.LOCAL else None
+        part = free_mem and (manager.short_now(model, hw, free_mem) or manager.memory_for(model, hw, free_mem)[0])
+        now, need = (part["free_gb"], part["need_gb"]) if part else (None, 0.0)
         swap = manager.hardware.swap_used_gb() if sys.platform == "darwin" else None
-        need = float((model or {}).get("need_gb") or 0)
         total = self._total(items)
         presets = merge_presets(planned.get("presets") or [])
         summary = {
@@ -300,7 +302,8 @@ class SetupJob(Job):
             "low_memory": planned.get("low_memory") and {key: planned["low_memory"][key] for key in
                                                          ("id", "name", "ctx", "need_gb", "runtime")},
             "memory": None if now is None or not need else {
-                "need_gb": round(need, 1), "free_gb": round(now, 1), "short": need + manager.MEMORY_MARGIN_GB > now},
+                "need_gb": round(need, 1), "free_gb": round(now, 1), "short": need + manager.MEMORY_MARGIN_GB > now,
+                "graphics": part["graphics"]},
             "swap_used_gb": swap,
             "alternatives": [{"id": c["id"], "name": manager.pretty(c["id"]), "runtime": c.get("runtime"),
                               "step_s": c.get("step_s")} for c in planned.get("alternatives", [])[:4]],

@@ -707,18 +707,47 @@ def _external(config, rt: Runtime, model_id: str | None, progress, smoke) -> dic
     return {"ok": True, "runtime": rt.name, "base_url": rt.base_url, "model": model, "smoke": result}
 
 
-def _memory_short(cand: dict, hw, rt: Runtime) -> tuple[float, float] | None:
-    """(GB this model needs, GB free right now) when it would not fit in what is free at this moment; None when
-    it fits with a margin, when a server elsewhere runs it, or when free memory cannot be read. Loading Bonsai 2
-    27B (9.7 GB) on an 18 GB Mac took swap from 2.2 to 5.9 GB in 25 seconds with 6 GB free, and by 1.6 GB in
-    seconds with 8.8 GB free; the plan had said it fits the machine."""
+def free_now(hw) -> dict:
+    """What is free at this moment: system memory a new process can take, and graphics memory on a discrete GPU
+    (None where it cannot be read or there is none). `hw` is a Hardware or its to_dict()."""
+    ram = hw.get("ram_gb") if isinstance(hw, dict) else getattr(hw, "ram_gb", 0)
+    return {"system": hardware.available_gb(ram or 0), "graphics": hardware.gpu_free_gb(hw)}
+
+
+def memory_for(cand: dict, hw, free: dict | None = None) -> list[dict]:
+    """What a model takes of each kind of memory beside what is free of it now: [{graphics, need_gb, free_gb}].
+    On a discrete GPU the model goes into the card's own memory, summed over the cards as its budget is, and
+    experts kept in system RAM (offload, fit.estimate) take system memory as well; on Apple silicon, DGX Spark,
+    Jetson and without a GPU it all comes from system memory. A 12 GB card in a PC with 8 GB of RAM free was
+    told the model needed more memory than was free. free_gb is None where it cannot be read."""
+    free = free_now(hw) if free is None else free
+    need = float(cand.get("need_gb") or 0)
+    if not hardware.discrete(hw):
+        return [{"graphics": False, "need_gb": need, "free_gb": free.get("system")}]
+    parts = [{"graphics": True, "need_gb": need, "free_gb": free.get("graphics")}]
+    if cand.get("offload"):
+        parts.append({"graphics": False, "need_gb": float(cand.get("ram_gb") or 0), "free_gb": free.get("system")})
+    return parts
+
+
+def short_now(cand: dict, hw, free: dict | None = None) -> dict | None:
+    """The first kind of memory (memory_for) with too little free for this model and MEMORY_MARGIN_GB beside it;
+    None when it fits, or where what is free cannot be read."""
+    return next((part for part in memory_for(cand, hw, free) if part["free_gb"] is not None and part["need_gb"]
+                 and part["need_gb"] + MEMORY_MARGIN_GB > part["free_gb"]), None)
+
+
+def memory_words(part: dict) -> str:
+    return "graphics memory" if part.get("graphics") else "memory"
+
+
+def _memory_short(cand: dict, hw, rt: Runtime, free: dict | None = None) -> dict | None:
+    """short_now for a model CodeRunner loads itself: None when a server elsewhere runs it. Loading Bonsai 2 27B
+    (9.7 GB) on an 18 GB Mac took swap from 2.2 to 5.9 GB in 25 seconds with 6 GB free, and by 1.6 GB in seconds
+    with 8.8 GB free; the plan had said it fits the machine."""
     if not _is_managed_local(rt):
         return None
-    free = hardware.available_gb(getattr(hw, "ram_gb", 0) or 0)
-    need = float(cand.get("need_gb") or 0)
-    if free is None or not need or need + MEMORY_MARGIN_GB <= free:
-        return None
-    return need, free
+    return short_now(cand, hw, free)
 
 
 def _text_only(entry: dict, cand: dict) -> dict:
@@ -896,24 +925,24 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                 raise RuntimeError(f"{rt.name} serves {entry['id']} as a {built} build, not the GGUF build "
                                    "its memory was planned for")
             _free_gpu(config, rt)
-            short = _memory_short(cand, hw, rt)
+            now = free_now(hw) if _is_managed_local(rt) else None
+            short = _memory_short(cand, hw, rt, now)
             load_entry, load_cand = entry, cand
             if short and pair:
                 # Set up for the machine, used when there is room: this run loads the smaller model, and every
                 # start looks again (chat_for_start).
                 load_entry, load_cand, loading_low = low_entry, pair, True
-                progress(f"{entry['id']} needs {short[0]:.1f} GB of memory and {short[1]:.1f} GB is free right now; "
-                         f"using {pair['id']} until there is room")
+                progress(f"{entry['id']} needs {short['need_gb']:.1f} GB of {memory_words(short)} and "
+                         f"{short['free_gb']:.1f} GB is free right now; using {pair['id']} until there is room")
             elif short and model_id and insist:
-                progress(f"warning: {entry['id']} needs {short[0]:.1f} GB of memory and {short[1]:.1f} GB is free "
-                         "right now; loading it anyway because it was requested")
+                progress(f"warning: {entry['id']} needs {short['need_gb']:.1f} GB of {memory_words(short)} and "
+                         f"{short['free_gb']:.1f} GB is free right now; loading it anyway because it was requested")
             elif short:
                 # The model suits the machine but not this moment (other apps are open). Settling for a smaller
                 # one for good because of what happens to be open is the wrong trade: say so, and let the owner
                 # close something or choose the smaller model.
-                need, free = short
-                fits = next((c for c in queue[index + 1:]
-                             if float(c.get("need_gb") or 0) + MEMORY_MARGIN_GB <= free), None)
+                need, free, words = short["need_gb"], short["free_gb"], memory_words(short)
+                fits = next((c for c in queue[index + 1:] if short_now(c, hw, now) is None), None)
                 smaller, more = fits and fits["id"], {}
                 if fits:                            # the choice the owner is offered, with what it would download
                     its = prism if fits.get("runtime") == "prism" and prism is not None else \
@@ -921,12 +950,12 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                     other = _entry(smaller, extra)
                     more["next"] = {"model": smaller,
                                     "download_gb": 0.0 if its.installed(other) else round(_download_gb(other, fits, its), 1)}
-                progress(f"{entry['id']} needs {need:.1f} GB of memory and {free:.1f} GB is free right now; "
+                progress(f"{entry['id']} needs {need:.1f} GB of {words} and {free:.1f} GB is free right now; "
                          "its download is kept")
                 return {"ok": False, "attempts": attempts,
                         "memory_short": {"model": entry["id"], "need_gb": round(need, 1), "free_gb": round(free, 1),
-                                         "smaller": smaller}, **more,
-                        "error": f"Not enough memory free: {pretty(entry['id'])} needs {need:.1f} GB and {free:.1f} GB "
+                                         "graphics": short["graphics"], "smaller": smaller}, **more,
+                        "error": f"Not enough {words} free: {pretty(entry['id'])} needs {need:.1f} GB and {free:.1f} GB "
                                  "is free. Close some apps and try again"
                                  + (f", or use {pretty(smaller)} (--model {smaller})." if smaller else ".")}
             if isinstance(rt, LlamaCppRuntime) and not isinstance(rt, PrismRuntime):
@@ -1567,8 +1596,10 @@ def chat_for_start(config, hw: hardware.Hardware | None = None, free_gb: float |
         if (state.get("active") or {}).get("id") == low["id"]:
             run = _run_of(low, config)
         return {**run, "need_gb": need, "free_gb": None}
-    free = hardware.available_gb(hw.ram_gb) if free_gb is None else free_gb
-    if free is not None and need + MEMORY_MARGIN_GB > free and rt.installed(small):
+    # What is free of the memory the model goes into (memory_for); free_gb stands for it in tests.
+    now = free_now(hw) if free_gb is None else {"system": free_gb, "graphics": free_gb}
+    free = memory_for(est, hw, now)[0]["free_gb"]
+    if short_now(est, hw, now) is not None and rt.installed(small):
         run = _run_of(low, config)
         small_est = fit.estimate(small, hw, run["context"], "llama.cpp")
         rt.prepare(small, run["context"], offload=bool(small_est.get("offload")), **_llama_flags(small_est, hw))

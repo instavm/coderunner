@@ -217,7 +217,10 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     tile(hw.chip || "This computer", tier ? `${tier.label} unified RAM` : "Chip");
     const freeTxt = mem.free_gb != null ? `${fmtGb(mem.free_gb)} free now` : `${fmtGb(hw.budget_gb)} for models`;
     const swapNote = mem.swap_used_gb >= 1.0 ? ` · ${fmtGb(mem.swap_used_gb)} swap` : "";
-    tile(freeTxt, `Memory (${mem.pressure || "ok"}${swapNote})`, `${fmtGb(hw.budget_gb)} model budget of ${hw.ram_gb} GB`);
+    const discrete = ["nvidia", "amd"].includes(hw.gpu) && !hw.unified;      // the budget is the card's memory
+    tile(freeTxt, `Memory (${mem.pressure || "ok"}${swapNote})`,
+         discrete ? `${fmtGb(hw.budget_gb)} model budget of ${fmtGb(hw.vram_gb)} graphics memory`
+                  : `${fmtGb(hw.budget_gb)} model budget of ${hw.ram_gb} GB`);
     if (probe && probe.ok) {
       tile(`${Math.round(probe.bandwidth_gbs || hw.bandwidth_gbs)} GB/s`,
            probe.gpu_fp16_tflops ? `GPU · ${probe.gpu_fp16_tflops} TFLOPS` : "GPU bandwidth",

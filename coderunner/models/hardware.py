@@ -350,6 +350,27 @@ def available_gb(ram_gb: float = 0, *, run: Callable[[list[str]], str | None] | 
     return None
 
 
+def discrete(hw) -> bool:
+    """Whether models run in a graphics card's own memory (NVIDIA or AMD), not in memory shared with the system
+    (Apple silicon, DGX Spark, Jetson) and not on the processor. `hw` is a Hardware or its to_dict()."""
+    get = hw.get if isinstance(hw, dict) else lambda key, default=None: getattr(hw, key, default)
+    return get("gpu", "none") in ("nvidia", "amd") and not get("unified", False)
+
+
+def gpu_free_gb(hw, *, run: Callable[[list[str]], str | None] | None = None) -> float | None:
+    """GiB of graphics memory free right now on a discrete GPU, summed over the cards a model is split across as its
+    budget is (detect), or None: on shared memory, without a GPU, or where it cannot be read."""
+    if not discrete(hw):
+        return None
+    run = run or _run
+    gpu = hw.get("gpu") if isinstance(hw, dict) else hw.gpu
+    if gpu == "nvidia":
+        free = [card["free"] for card in _nvidia(run)]
+        return sum(free) if free and None not in free else None
+    found = _amd(run)
+    return found[2] if found else None
+
+
 def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | None] | None = None,
            read: Callable[[str], str] | None = None, system: str | None = None,
            machine: str | None = None, config=None) -> Hardware:

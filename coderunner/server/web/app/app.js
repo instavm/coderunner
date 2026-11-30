@@ -2638,6 +2638,9 @@ async function showPlan() {
   catch (err) { bar.remove(); card.append(el("p", "setup-error", err.message), setupButton("Try again", showPlan)); }
 }
 
+// A graphics card with its own memory, which models go into (the plan's budget is that memory, not the system's).
+const discreteGpu = (hw) => ["nvidia", "amd"].includes(hw?.gpu) && !hw?.unified;
+
 // The one screen before anything is fetched: this computer in four figures, a model for each job, the space it
 // takes and where, and one button. How it was all chosen is a click away, not on the screen.
 function renderPlan(plan, problem) {
@@ -2652,13 +2655,14 @@ function renderPlan(plan, problem) {
     tiles.appendChild(box);
   };
   tile(hw.chip, "Chip");
-  tile(`${hw.ram_gb} GB`, "Memory", hw.budget_gb ? `${hw.budget_gb} GB of it can go to models` : "");
+  tile(`${hw.ram_gb} GB`, "Memory", hw.budget_gb && !discreteGpu(hw) ? `${hw.budget_gb} GB of it can go to models` : "");
   const ane = plan.ane || {};
   // Short enough for its tile; the Neural Engine's size is in the tile's hover text.
   tile(hw.gpu === "apple" ? "GPU + ANE" :
        hw.gpu === "none" ? "None" : `${hw.gpu === "nvidia" ? "NVIDIA" : "AMD"} ${hw.vram_gb} GB`, "Graphics",
        hw.gpu === "apple" ? `Apple GPU and ${ane.cores ? `${ane.cores}-core ` : ""}Neural Engine, sharing unified memory`
-         : hw.gpu === "none" ? "Models will run on the processor, slowly" : "");
+         : hw.gpu === "none" ? "Models will run on the processor, slowly"
+         : hw.budget_gb ? `${hw.budget_gb} GB of it can go to models` : "");
   if (speed) tile(`~${Math.round(speed.step_s)} s`, speed.measured ? "Per step, measured" : "Per step, estimated",
                   "How long each step of a task takes here");
   card.appendChild(tiles);
@@ -2765,7 +2769,8 @@ function renderPlan(plan, problem) {
 
   if (plan.memory?.short) {
     // With a low-memory model beside it setup does not stop: it starts on that one, and says so here.
-    card.appendChild(el("p", "setup-note", `${plan.model.name} needs ${gb(plan.memory.need_gb)} of memory and ` +
+    card.appendChild(el("p", "setup-note", `${plan.model.name} needs ${gb(plan.memory.need_gb)} of ` +
+                                           `${plan.memory.graphics ? "graphics memory" : "memory"} and ` +
                                            `${gb(plan.memory.free_gb)} is free right now. ` +
                                            (plan.low_memory ? `${plan.low_memory.name} is used until there is room.`
                                                             : "Close a few apps before you start.")));
@@ -2790,7 +2795,8 @@ function renderPlan(plan, problem) {
         `Estimated from this chip's memory speed (${Math.round(speed.bandwidth_gbs)} GB/s): it ${rates}. ` +
         "Setup measures it for real, and picks a smaller model if this one is too slow.");
   }
-  if (hw.budget_gb) say("Memory", `${hw.budget_gb} of ${hw.ram_gb} GB can go to models; the rest stays with the system and your apps.`);
+  if (hw.budget_gb) say("Memory", discreteGpu(hw) ? `${hw.budget_gb} of the ${hw.vram_gb} GB of graphics memory can go to models.` :
+                         `${hw.budget_gb} of ${hw.ram_gb} GB can go to models; the rest stays with the system and your apps.`);
   const others = (plan.alternatives || []).map((a) => `${a.name} (${Math.round(a.step_s)} s a step)`).join(", ");
   if (others) say("Also fit", others);
   if (plan.downloads.length) say("Downloads", plan.downloads.map((d) => `${d.label || d.what} ${gb(d.gb)}`).join(" · "));
@@ -3261,8 +3267,9 @@ function renderLicense(license) {
 // The model suits this computer but not this moment: other apps hold the memory it needs. Say how much, and
 // offer the two ways on: make room and try again, or take the smaller model that fits now.
 function renderMemory(short, next) {
-  const card = setupCard("Not enough memory free right now",
-                         `${modelName(short.model)} needs ${gb(short.need_gb)} and ${gb(short.free_gb)} is free. Close a few apps, then try again.`);
+  const card = setupCard(`Not enough ${short.graphics ? "graphics memory" : "memory"} free right now`,
+                         `${modelName(short.model)} needs ${gb(short.need_gb)}${short.graphics ? " of graphics memory" : ""} ` +
+                         `and ${gb(short.free_gb)} is free. Close a few apps, then try again.`);
   const start = (model) => async () => {
     await api("/api/setup", {method: "POST", body: JSON.stringify({action: "start", ...(model ? {model} : {})})}).catch(() => {});
     watchSetup();
@@ -3612,7 +3619,7 @@ async function refreshMacPane() {
   const head = el("div", "hw-head");
   const chip = el("div", "hw-chip", hw.chip || "This Mac");
   const ramGb = Number(hw.ram_gb || 0);
-  const badge = el("span", "hw-badge", ramGb ? `${ramGb} GB Unified` : "Local");
+  const badge = el("span", "hw-badge", ramGb ? `${ramGb} GB${hw.unified ? " Unified" : ""}` : "Local");
   head.append(chip, badge);
   card.appendChild(head);
 

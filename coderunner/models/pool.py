@@ -104,9 +104,12 @@ class ModelPool:
         """Verify live reclaimable RAM and swap before loading another model on the host."""
         mem = hardware.live_memory(self.hw.ram_gb)
         swap = float(mem.get("swap_used_gb") or 0.0)
-        free = mem.get("free_gb")
         if swap >= self.SWAP_PAUSE_GB:
             return False, {**mem, "reason": f"swap is high ({swap:.1f} GB in use)"}
-        if free is not None and need_gb + manager.MEMORY_MARGIN_GB > free:
-            return False, {**mem, "reason": f"needs {need_gb:.1f} GB and {free:.1f} GB is free"}
+        # On a discrete GPU the model goes into the card's memory, not the system's (manager.memory_for).
+        short = manager.short_now({"need_gb": need_gb}, self.hw,
+                                  {"system": mem.get("free_gb"), "graphics": hardware.gpu_free_gb(self.hw)})
+        if short:
+            return False, {**mem, "reason": f"needs {need_gb:.1f} GB of {manager.memory_words(short)} and "
+                                            f"{short['free_gb']:.1f} GB is free"}
         return True, mem

@@ -188,7 +188,7 @@ class SetupJobTests(unittest.TestCase):
         job = SetupJob(self.svc.config, plan=lambda config: PLAN, setup=setup, voice=False)
         with mock.patch("coderunner.models.coreml.supported", return_value=False):
             with mock.patch.object(hardware, "available_gb", return_value=6.1):
-                self.assertEqual(job.plan()["memory"], {"need_gb": 8.2, "free_gb": 6.1, "short": True})
+                self.assertEqual(job.plan()["memory"], {"need_gb": 8.2, "free_gb": 6.1, "short": True, "graphics": False})
             with mock.patch.object(hardware, "available_gb", return_value=12.0):
                 self.assertFalse(job.plan()["memory"]["short"])
             with mock.patch.object(hardware, "available_gb", return_value=None):
@@ -197,6 +197,21 @@ class SetupJobTests(unittest.TestCase):
         self.assertTrue(until(lambda: job.public()["state"] == "failed"))
         self.assertIs(seen["other_downloads"], False)
         self.assertEqual(job.public()["result"]["next"], {"model": "qwen3.5-9b", "download_gb": 6.6, "name": "Qwen3.5 9B"})
+
+    def test_on_a_discrete_gpu_the_first_screen_compares_the_model_with_the_cards_free_memory(self):
+        from coderunner.models import hardware
+        rtx = {**PLAN, "hardware": {"chip": "NVIDIA GeForce RTX 4070", "ram_gb": 16.0, "gpu": "nvidia", "unified": False,
+                                    "vram_gb": 12.0, "budget_gb": 10.5, "measured": ""},
+               "model": {**PLAN["model"], "runtime": "ollama", "need_gb": 8.1}}
+        job = SetupJob(self.svc.config, plan=lambda config: rtx, voice=False)
+        with mock.patch("coderunner.models.coreml.supported", return_value=False), \
+                mock.patch.object(hardware, "available_gb", return_value=8.0), \
+                mock.patch.object(hardware, "gpu_free_gb", return_value=11.5):
+            self.assertEqual(job.plan()["memory"], {"need_gb": 8.1, "free_gb": 11.5, "short": False, "graphics": True})
+        with mock.patch("coderunner.models.coreml.supported", return_value=False), \
+                mock.patch.object(hardware, "available_gb", return_value=30.0), \
+                mock.patch.object(hardware, "gpu_free_gb", return_value=6.0):
+            self.assertEqual(job.plan()["memory"], {"need_gb": 8.1, "free_gb": 6.0, "short": True, "graphics": True})
 
     def test_a_model_that_reads_text_only_is_said_so_and_a_long_folder_is_shown_by_its_end(self):
         import pathlib

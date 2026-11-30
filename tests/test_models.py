@@ -59,7 +59,8 @@ class TempHome(unittest.TestCase):
         # ...nor on what happens to be open on it: free memory is unknown unless a test says how much there is.
         from coderunner.models import coreml
         for target, name, value in ((runtimes.OllamaRuntime, "can_install", False), (manager, "_free_gb", 1e6),
-                                    (hardware, "available_gb", None), (coreml, "supported", False)):
+                                    (hardware, "available_gb", None), (hardware, "gpu_free_gb", None),
+                                    (coreml, "supported", False)):
             patch = mock.patch.object(target, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -106,6 +107,20 @@ class HardwareTests(unittest.TestCase):
         self.assertAlmostEqual(hardware.available_gb(read=lambda path: meminfo, system="Linux"), 12.0)
         self.assertIsNone(hardware.available_gb(read=lambda path: "MemTotal: 1 kB\n", system="Linux"))
         self.assertIsNone(hardware.available_gb(system="Windows"))
+
+    def test_free_graphics_memory_is_read_from_the_cards(self):
+        # What is free on a discrete card, summed over the cards a model is split across as the budget is.
+        two = {"nvidia-smi": "NVIDIA GeForce RTX 3090, 24576, 20480\nNVIDIA GeForce RTX 3090, 24576, 12288\n"}
+        self.assertEqual(hardware.gpu_free_gb(linux(64, two), run=fake_run(two)), 32.0)
+        one = {"nvidia-smi": "NVIDIA GeForce RTX 4070, 12282, 11776\n"}
+        self.assertEqual(hardware.gpu_free_gb(linux(16, one), run=fake_run(one)), 11.5)
+        self.assertTrue(hardware.discrete(linux(16, one).to_dict()))
+        # Memory shared with the system, or no GPU: nothing of its own to read.
+        spark = {"nvidia-smi": "NVIDIA GB10, [N/A], [N/A], 12.1\n"}
+        for hw in (linux(128, spark), apple(18), linux(16)):
+            self.assertFalse(hardware.discrete(hw))
+            self.assertIsNone(hardware.gpu_free_gb(hw, run=fake_run(spark)))
+        self.assertIsNone(hardware.gpu_free_gb(linux(16, one), run=fake_run({})))     # nvidia-smi did not answer
 
     def test_apple_parsing_and_budget(self):
         hw = apple(18)
@@ -1043,6 +1058,34 @@ class MemoryNowTests(TempHome):
             chosen = manager.setup(self.config(), model_id=first["id"], runtime=rt, hw=hw, progress=lambda m: None,
                                    smoke=fake_smoke({}), measure=False, embedding=False, decision=False, insist=False)
         self.assertEqual((chosen["ok"], chosen["memory_short"]["model"], rt.prepared), (False, first["id"], []))
+
+    def test_on_a_discrete_gpu_the_cards_free_memory_decides(self):
+        # A 12 GB card in a PC with 16 GB of RAM, 8 GB of it free: the model goes into the card, which has room.
+        hw = linux(16, {"nvidia-smi": "NVIDIA GeForce RTX 4070, 12282, 11776\n"})
+        first = fit.recommend(hw, self.config(), runtime="ollama")[0]
+        self.assertGreater(first["need_gb"] + manager.MEMORY_MARGIN_GB, 8.0)
+        self.assertEqual(manager.memory_for(first, hw, {"system": 8.0, "graphics": 11.5}),
+                         [{"graphics": True, "need_gb": first["need_gb"], "free_gb": 11.5}])
+        with mock.patch.object(hardware, "available_gb", return_value=8.0), \
+                mock.patch.object(hardware, "gpu_free_gb", return_value=11.5):
+            roomy = manager.setup(self.config(), runtime=FakeRuntime(), hw=hw, progress=lambda m: None,
+                                  smoke=fake_smoke({}), measure=False, embedding=False, decision=False)
+        self.assertTrue(roomy["ok"], roomy)
+        # With the card nearly full it is the card's memory that is short, and the owner is told so.
+        with mock.patch.object(hardware, "available_gb", return_value=30.0), \
+                mock.patch.object(hardware, "gpu_free_gb", return_value=first["need_gb"]):
+            short = manager.setup(self.config(), runtime=FakeRuntime(), hw=hw, progress=lambda m: None,
+                                  smoke=fake_smoke({}), measure=False, embedding=False, decision=False)
+        self.assertEqual((short["ok"], short["memory_short"]["model"], short["memory_short"]["graphics"]),
+                         (False, first["id"], True))
+        self.assertRegex(short["error"], r"^Not enough graphics memory free: ")
+        # Experts kept in system RAM need room there too; on shared memory there is one kind of memory.
+        offload = {"need_gb": 4.1, "ram_gb": 14.8, "offload": True}
+        self.assertEqual(manager.short_now(offload, hw, {"system": 8.0, "graphics": 11.5}),
+                         {"graphics": False, "need_gb": 14.8, "free_gb": 8.0})
+        self.assertIsNone(manager.short_now(offload, hw, {"system": 20.0, "graphics": 11.5}))
+        self.assertEqual(manager.memory_for({"need_gb": 9.7}, apple(18), {"system": 6.0, "graphics": None}),
+                         [{"graphics": False, "need_gb": 9.7, "free_gb": 6.0}])
 
     def test_nothing_is_started_before_setup_has_chosen_a_model(self):
         # An Ollama the owner had installed for something else was started by the daemon on a Mac that had not
