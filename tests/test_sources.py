@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import httpx
+
 from coderunner.agent.loop import RunContext
 from coderunner.agent.tools import build_registry
 from coderunner.core.audit import AuditLog
@@ -218,6 +220,40 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         # A source taken away forgets its entries.
         index.sources.remove("calendar")
         self.assertEqual(index.sources.chosen(), ["mail", "messages", "notes"])
+        await embedder.aclose()
+
+    async def test_messages_read_while_the_model_is_down_are_indexed_once_it_is_back(self):
+        # The position in Messages was saved when the messages were read, before they were stored: a pass that
+        # could not embed them left it at message 2, and every later pass read nothing.
+        index, embedder, _ = self.index()
+        real = embedder.embed
+
+        async def down(inputs):
+            raise httpx.ConnectError("the model is not running")
+        embedder.embed = down
+        await index.index_once()
+        self.assertIsNone(self.store.one("SELECT 1 AS x FROM files WHERE path LIKE 'message://%'"))
+        embedder.embed = real
+        index.sources._last.clear()                            # the next listing is due
+        while (await index.index_once())["more"]:
+            pass
+        self.assertIn("AC repair is done", index.sources.text("message://7/2026-11-02"))
+        for path in ("mail://inbox/2", "note://x-coredata://1", "event://EV-1"):
+            self.assertTrue(self.store.one("SELECT 1 AS x FROM files WHERE path = ?", (path,)), path)
+        await embedder.aclose()
+
+    async def test_messages_switched_off_and_on_again_are_indexed_from_the_start(self):
+        index, embedder, _ = self.index()
+        while (await index.index_once())["more"]:
+            pass
+        self.assertTrue(self.store.one("SELECT 1 AS x FROM files WHERE path = 'message://7/2026-11-02'"))
+        index.remove_source("messages")
+        self.assertIsNone(self.store.one("SELECT 1 AS x FROM files WHERE path LIKE 'message://%'"))
+        index.sources.add("messages")
+        index.sources._last.clear()
+        while (await index.index_once())["more"]:
+            pass
+        self.assertIn("AC repair is done", index.sources.text("message://7/2026-11-02"))
         await embedder.aclose()
 
 

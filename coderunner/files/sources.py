@@ -41,6 +41,7 @@ CALENDAR_DAYS = 365         # events this far back and ahead
 LIST_TIMEOUT = 600.0        # listing a 100,000-message inbox or a year of events takes a while, once per interval
 MESSAGES_DB = "~/Library/Messages/chat.db"
 APPLE_EPOCH = 978307200     # 2001-01-01 in Unix seconds
+POSITIONS = {"messages": "files.sources.messages.rowid"}     # how far a source has been read, kept between runs
 Runner = Callable[[str, list[str], str, float], Awaitable[Any]]
 
 
@@ -221,6 +222,7 @@ class Sources:
         self._run = runner or self._jxa
         self.messages_db = messages_db or os.path.expanduser(MESSAGES_DB)
         self._last: dict[str, float] = {}
+        self._read_to: dict[str, Any] = {}         # positions reached by the last pass, saved once it is stored
 
     async def _jxa(self, script: str, args: list[str], app: str, timeout: float) -> Any:
         return await run_jxa(script, args, app=app, timeout=timeout)
@@ -247,7 +249,22 @@ class Sources:
     def remove(self, source: str) -> list[str]:
         self.config.set("files.sources", [s for s in self.chosen() if s != source])
         self.config.save()
+        # Its entries are forgotten with it: turned on again, it is read from the start. A position kept here
+        # left every message up to it out of the index for good.
+        self._read_to.pop(source, None)
+        if source in POSITIONS:
+            self.store.set_kv(POSITIONS[source], 0)
         return self.chosen()
+
+    def stored(self) -> None:
+        """The entries of the last pass are stored: save how far each source was read. Saved when they were
+        read, a pass that could not embed them (the model restarting) moved past them, and the next pass read
+        nothing."""
+        enabled = self.enabled()
+        for source, position in self._read_to.items():
+            if source in enabled:
+                self.store.set_kv(POSITIONS[source], position)
+        self._read_to.clear()
 
     def indexed(self, source: str) -> dict[str, dict]:
         """The entries of a source already in the index, by address."""
@@ -271,6 +288,7 @@ class Sources:
         items: list[Item] = []
         gone: list[str] = []
         now = time.monotonic()
+        self._read_to.clear()
         for source in self.enabled():
             # A source never listed is listed now: counted from zero, the clock (time since boot) kept every
             # source waiting for the first quarter of an hour after a restart.
@@ -433,7 +451,7 @@ class Sources:
         return found
 
     async def _messages(self, budget: int) -> tuple[list[Item], list[str]]:
-        cursor = int(self.store.get_kv("files.sources.messages.rowid", 0) or 0)
+        cursor = int(self.store.get_kv(POSITIONS["messages"], 0) or 0)
         rows, last = await asyncio.to_thread(self._read_messages, cursor, 2000)
         days: dict[tuple[int, str], str] = {}
         for row in rows:
@@ -452,7 +470,7 @@ class Sources:
                                     f"messages with {name} on {day}", "\n".join(lines),
                                     max(m["when"] for m in messages)))
         if len(days) <= budget:
-            self.store.set_kv("files.sources.messages.rowid", last)
+            self._read_to["messages"] = last
             self._more["messages"] = len(rows) >= 2000
         else:
             # More days than fit: the rest come next pass from the same cursor (their documents are rebuilt whole).
@@ -460,5 +478,5 @@ class Sources:
             done_rowids = [r["rowid"] for r in rows if (r["chat"], datetime.datetime.fromtimestamp(r["when"])
                                                         .strftime("%Y-%m-%d")) in dict(list(days.items())[:budget])]
             if done_rowids and all(r["rowid"] <= max(done_rowids) for r in rows[:len(done_rowids)]):
-                self.store.set_kv("files.sources.messages.rowid", max(done_rowids))
+                self._read_to["messages"] = max(done_rowids)
         return items, []

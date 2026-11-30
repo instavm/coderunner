@@ -510,6 +510,7 @@ class FileIndex:
         if gone:
             self._drop(gone)
         if not items:
+            self.sources.stored()
             return 0, len(gone)
         for start in range(0, len(items), GROUP):
             group = items[start:start + GROUP]
@@ -520,6 +521,7 @@ class FileIndex:
                 self.audit.write("files.embedding_unavailable", error=str(exc)[:200])
                 return start, len(gone)
             self._write([(item, item.pieces, "", None) for item in group], vectors)
+        self.sources.stored()
         self.audit.write("files.sources_indexed", entries=len(items), removed=len(gone))
         return len(items), len(gone)
 
