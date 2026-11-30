@@ -39,7 +39,7 @@ const ANSWERS = {
   "/api/voice/talk": {ok: true},
   "/api/tailscale": {}, "/api/devices": [], "/api/channels": [],
 };
-const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml"};
+const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".png": "image/png", ".svg": "image/svg+xml"};
 const posted = [];
 const streams = [];
 let seq = 10;

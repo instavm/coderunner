@@ -342,6 +342,8 @@ The following fonts are licensed under SIL Open Font License v1.1 reproduced bel
 
 **Erica One**, Copyright (c) 2011 by LatinoType Limitada ([luciano@latinotype.com](mailto:luciano@latinotype.com)), with Reserved Font Name "Erica One"
 
+**Figtree**, Copyright 2022 The Figtree Project Authors ([https://github.com/erikdkennedy/figtree](https://github.com/erikdkennedy/figtree))
+
 **Geist Mono**, Copyright 2024 The Geist Project Authors ([https://github.com/vercel/geist-font.git](https://github.com/vercel/geist-font.git))
 
 **Gloock**, Copyright 2022 The Gloock Project Authors ([https://github.com/duartp/gloock](https://github.com/duartp/gloock))

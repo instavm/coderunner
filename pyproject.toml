@@ -46,7 +46,7 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-"coderunner.server" = ["web/*.html", "web/app/*", "web/app/novnc/*", "web/app/novnc/**/*", "web/app/xterm/*"]
+"coderunner.server" = ["web/*.html", "web/app/*", "web/app/fonts/*", "web/app/novnc/*", "web/app/novnc/**/*", "web/app/xterm/*"]
 "coderunner.models" = ["catalog.json", "evidence.json", "measured.json", "probe.swift", "foundation_helper.swift", "fixtures/*"]
 "coderunner.browser" = ["extension/*.json", "extension/*.js"]
 "coderunner.files" = ["helper.swift"]

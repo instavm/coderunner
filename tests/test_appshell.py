@@ -392,5 +392,22 @@ console.log(JSON.stringify([
         self.assertIn("if (Array.isArray(control)) {", settings_js)
 
 
+class FontTests(unittest.TestCase):
+    def test_the_headings_font_is_kept_with_the_app_and_goes_into_the_package(self):
+        # Nothing is fetched from the web for the page: the font app.css names is a file beside it, with its
+        # licence, and the package's data lists the folder (a font left out shows the system font, silently).
+        import re
+        root = pathlib.Path(__file__).resolve().parents[1]
+        web = root / "coderunner" / "server" / "web" / "app"
+        css = (web / "app.css").read_text()
+        named = re.findall(r'url\("(fonts/[^"]+)"\)', css)
+        self.assertEqual(named, ["fonts/figtree-latin.woff2"])
+        self.assertEqual((web / named[0]).read_bytes()[:4], b"wOF2")
+        self.assertIn("SIL Open Font License", (web / "fonts" / "Figtree-OFL.txt").read_text())
+        self.assertNotRegex(css + (web / "index.html").read_text(), r"https?://fonts\.|googleapis|gstatic")
+        self.assertIn('"web/app/fonts/*"', (root / "pyproject.toml").read_text())
+        self.assertIn("**Figtree**", (root / "THIRD_PARTY_NOTICES.md").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

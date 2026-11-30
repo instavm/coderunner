@@ -40,7 +40,7 @@ const ANSWERS = {
   "/api/remote": {models: [{id: "claude-haiku-5-5"}], has_key: false,
                   warning: "Tasks go to Anthropic's servers with your key: not private like a model on this Mac."},
 };
-const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml"};
+const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".png": "image/png", ".svg": "image/svg+xml"};
 
 const server = http.createServer((request, response) => {
   const url = new URL(request.url, "http://x");

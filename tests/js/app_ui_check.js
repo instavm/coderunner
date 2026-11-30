@@ -37,7 +37,7 @@ const FOUND = [{path: "/Users/owner/Documents/Home/Lease agreement 2025.pdf", ki
                {path: "/Users/owner/Documents/Notes/lease questions for the landlord and the building manager.md", kind: "text", line: 12},
                {path: "/Users/owner/Documents/Recordings/Call with landlord.m4a", kind: "audio", at: 83}];
 const opened = [];
-const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml"};
+const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".png": "image/png", ".svg": "image/svg+xml"};
 const PAGE = `<!doctype html><title>Aeropress Go</title><style>body{font:16px -apple-system,sans-serif;margin:32px;color:#222}
 h1{font-size:26px} .price{font-size:22px;color:#0a6}</style><h1>Aeropress Go</h1><p class="price">$39.95</p><p>In stock.</p>`;
 

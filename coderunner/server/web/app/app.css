@@ -1,6 +1,11 @@
+/* Headings, the wordmark and the big figures are set in Figtree, kept with the app (fonts/, Open Font License) so
+   nothing is fetched from the web; everything else is the system's own font, which is the crispest at small sizes. */
+@font-face { font-family: "Figtree"; src: url("fonts/figtree-latin.woff2") format("woff2"); font-weight: 300 900;
+  font-style: normal; font-display: block; }
 /* One brand colour, flat: --fill behind white text (buttons, progress), --accent for links and marks. No gradients,
    no glows; depth comes from hairlines and one faint shadow. */
 :root {
+  --display: "Figtree", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", system-ui, sans-serif;
   --bg: #fbfaf8; --rail: #f3f2ee; --surface: #ffffff; --surface-2: #f4f3ef; --panel-bg: #f3f2ee;
   --surface-hover: rgb(20 19 17 / 4.5%); --surface-active: rgb(20 19 17 / 7.5%);
   --line: rgb(20 19 17 / 9%); --line-strong: rgb(20 19 17 / 16%);
@@ -66,9 +71,9 @@ button { font: inherit; color: inherit; cursor: pointer; transition: background 
 .mac-shell .side-head .brand { display: none; }
 .side-head button { -webkit-app-region: no-drag; }
 .side-head-actions { display: flex; align-items: center; gap: 2px; }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 560; font-size: 13px; letter-spacing: -0.01em; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 8px; font-family: var(--display); font-weight: 600; font-size: 13.5px; letter-spacing: -0.005em; min-width: 0; }
 .setup-mark { display: inline-flex; align-items: center; gap: 10px; text-align: left; }
-.setup-name { font-size: 15px; font-weight: 620; letter-spacing: -0.012em; line-height: 1.2; }
+.setup-name { font-family: var(--display); font-size: 16px; font-weight: 650; letter-spacing: -0.008em; line-height: 1.2; }
 .setup-by { font-size: 11.5px; color: var(--faint); line-height: 1.35; }
 .logo { flex: none; width: 20px; height: 20px; border-radius: 6px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 8l4 4-4 4M13 16h4'/%3E%3C/svg%3E") center / 74% no-repeat, var(--fill); }
 .side-nav { display: flex; flex-direction: column; gap: 1px; padding: 8px 8px 4px; }
@@ -107,7 +112,7 @@ button { font: inherit; color: inherit; cursor: pointer; transition: background 
 
 /* Check: each kind of task, one line each. */
 .checkup { padding-top: 3vh !important; padding-bottom: 12px !important; }
-.checkup h1 { font-size: 26px; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 6px; }
+.checkup h1 { font-family: var(--display); font-size: 27px; font-weight: 650; letter-spacing: -0.018em; margin: 0 0 6px; }
 a.link { overflow-wrap: anywhere; }
 .tabs { display: inline-flex; gap: 2px; margin-top: 16px; padding: 3px; border-radius: 10px; background: var(--surface-2); }
 .tab { border: 0; background: none; padding: 5px 13px; border-radius: 8px; font: inherit; font-size: 13px; color: var(--muted); cursor: pointer; }
@@ -157,7 +162,7 @@ button.check-row:hover .check-what { color: var(--accent); }
 .empty-mark { width: 34px; height: 34px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line-strong);
   box-shadow: var(--shadow); display: grid; place-items: center; margin-bottom: 16px; }
 .empty-mark .ico { width: 17px; height: 17px; stroke: var(--text); stroke-width: 1.8; }
-.empty h1 { font-size: 25px; font-weight: 580; letter-spacing: -0.028em; line-height: 1.2; margin: 0 0 6px; }
+.empty h1 { font-family: var(--display); font-size: 27px; font-weight: 620; letter-spacing: -0.018em; line-height: 1.2; margin: 0 0 6px; }
 .empty > p { font-size: 13.5px; line-height: 1.5; margin: 0; max-width: 54ch; }
 .examples { display: flex; flex-direction: column; gap: 7px; margin-top: 20px; }
 .example { display: flex; flex-direction: row; align-items: center; gap: 11px; text-align: left; border: 1px solid var(--line);
@@ -814,7 +819,7 @@ button.b-item:disabled { color: var(--muted); cursor: default; }
 @media (max-width: 940px) { .float-bg { display: none; } }
 .setup { margin: auto !important; width: 100%; max-width: 612px !important; text-align: center; }
 .setup-logo { display: inline-block; width: 36px; height: 36px; border-radius: 9px; }
-.setup h1 { font-size: 27px; font-weight: 620; letter-spacing: -0.024em; line-height: 1.16; margin: 20px 0 6px; }
+.setup h1 { font-family: var(--display); font-size: 29px; font-weight: 650; letter-spacing: -0.018em; line-height: 1.16; margin: 20px 0 6px; }
 .setup-lead { color: var(--muted); margin: 0 auto; max-width: 64ch; text-wrap: balance; }
 .setup .server-form { display: flex; flex-direction: column; gap: 8px; margin-top: 22px; }
 .setup-label { font-size: 12.5px; font-weight: 600; color: var(--muted); text-align: left; margin: 20px 2px 7px; }
@@ -826,7 +831,7 @@ button.b-item:disabled { color: var(--muted); cursor: default; }
 /* This computer, in four figures. */
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 22px; }
 .tile { border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); padding: 11px 10px 9px; min-width: 0; }
-.tile-value { font-size: 17px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile-value { font-family: var(--display); font-size: 17.5px; font-weight: 620; letter-spacing: -0.005em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile-label { color: var(--muted); font-size: 12px; margin-top: 1px; }
 
 /* A model for each job: one line each. */
@@ -897,7 +902,7 @@ button.setup-other:hover { color: var(--accent); }
    shows the memory note above it. */
 @media (max-height: 760px) {
   .setup-logo { width: 32px; height: 32px; border-radius: 8px; }
-  .setup h1 { font-size: 24px; margin-top: 14px; }
+  .setup h1 { font-size: 26px; margin-top: 14px; }
   .tiles { margin-top: 12px; } .tile { padding: 8px 10px 7px; }
   .preset-grid { margin-top: 8px; } .preset-card { padding: 8px 13px; gap: 2px; }
   .setup-label { margin-top: 10px; margin-bottom: 6px; } .role { padding: 4px 0; } .disk { margin-top: 10px; }
