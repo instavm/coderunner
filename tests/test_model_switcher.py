@@ -85,6 +85,17 @@ class LocalChoiceTests(unittest.TestCase):
         self.assertNotEqual(manager.plan(cfg, mac)["model"]["id"], "lfm3-1.7b")
         self.assertTrue(all(isinstance(c["installed"], bool) for c in offered))
 
+    def test_the_recommended_model_is_marked_and_the_one_set_up_stays_in_use(self):
+        # A newer default for this kind of Mac is offered in the menu; the model already set up is not replaced.
+        cfg = self.config()
+        mac = apple(18, "Apple M3 Pro")
+        best = manager.plan(cfg, mac)["model"]["id"]
+        other = next(c["id"] for c in manager.choices(cfg, mac) if c["id"] != best and not c["warning"])
+        cfg.set("models.chat", f"coderunner-{other}")
+        offered = manager.choices(cfg, mac)
+        self.assertEqual([c["id"] for c in offered if c["recommended"]], [best])
+        self.assertEqual([c["id"] for c in offered if c["active"]], [other])
+
 
 class LocalSwitchTests(Home):
     def test_a_local_switch_turns_the_server_off_and_keeps_it_as_a_profile(self):

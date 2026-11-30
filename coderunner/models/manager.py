@@ -1392,6 +1392,9 @@ def choices(config, hw: hardware.Hardware | None = None) -> list[dict]:
     from . import remote
     # The model set up is the one marked: choosing it again would only set it up again, without its low-memory model.
     using = entry_id(config, saved=True) if remote.active(config) is None else ""
+    # The model the plan would set up on this machine now (the RAM tier's default where it fits). Marked in the
+    # menu; a model set up before a newer default arrived stays in use until the owner picks another.
+    best = next((c["id"] for c in found if c["ok"]), "")
     picked, seen = [], set()
     for small in (False, True):
         for cand in found:
@@ -1412,7 +1415,7 @@ def choices(config, hw: hardware.Hardware | None = None) -> list[dict]:
                 installed = False
             picked.append({"id": cand["id"], "name": pretty(cand["id"]), "params_b": cand["params_b"],
                            "vision": bool(cand.get("vision")), "fit": cand["fit"], "step_s": cand.get("step_s"),
-                           "need_gb": cand.get("need_gb"), "installed": installed, "active": cand["id"] == using,
+                           "need_gb": cand.get("need_gb"), "installed": installed, "active": cand["id"] == using, "recommended": cand["id"] == best,
                            "warning": SMALL_WARNING if is_small else ""})
     return picked
 

@@ -60,6 +60,8 @@ def cmd_setup(args, config: Config) -> int:
     if args.no_models:
         print("Skipped model setup. Finish it in the app (`coderunner app`), or here with `coderunner setup`.")
         return 0
+    if getattr(args, "keep_model", False) and _keeps_model(config):
+        return 0
     from .models import manager
     if args.search:
         result = manager.setup_search(config, progress=print)
@@ -87,6 +89,19 @@ def cmd_setup(args, config: Config) -> int:
             print(f"Voice setup failed ({exc}); retry later with `coderunner voice setup`.")
     print("\nNext: `coderunner up` to start the assistant, then `coderunner chat`.")
     return 0
+
+
+def _keeps_model(config: Config) -> bool:
+    """A model already set up stays when the installer runs again: a newer default for this Mac is offered in the
+    app's model menu, never put in its place by an update."""
+    from .models import manager, remote
+    if not remote.ready(config):
+        return False
+    chat = config.saved("models.chat") if hasattr(config, "saved") else config.get("models.chat")
+    name = manager.pretty(manager.entry_id(config, saved=True)) if chat else "the model you chose"
+    print(f"Keeping the model already set up ({name}). To change it, pick another in the app's model menu, "
+          "or run: coderunner models setup --model <id>")
+    return True
 
 
 def _pidfile():
@@ -1015,6 +1030,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--network", choices=["default", "none", "proxy"])
     p.add_argument("--accept-license", action="store_true")
     p.add_argument("--no-models", action="store_true")
+    p.add_argument("--keep-model", action="store_true",
+                   help="Keep the model already set up, if there is one (the installer's reruns)")
     p.add_argument("--no-voice", action="store_true", help="Skip speech-to-text setup")
     p.add_argument("--search", action="store_true",
                    help="Search mode: the embedding model and the file index only (no chat model, no sandbox)")

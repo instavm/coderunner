@@ -111,7 +111,7 @@ class HostRuntimeTests(unittest.TestCase):
         self.assertEqual(calls, ["setup --network default --model qwen3.6:27b", "service install"])
         self.assertNotIn("Download and set up", done.stdout)
         done, calls = self.run_it(SSH_CONNECTION="10.0.0.2 52000 10.0.0.1 22")
-        self.assertEqual(calls, ["setup --network default", "service install"])
+        self.assertEqual(calls, ["setup --network default --keep-model", "service install"])
 
 
 class HostRuntimeFailureTests(unittest.TestCase):
@@ -235,6 +235,23 @@ class CliTests(unittest.TestCase):
         self.assertIn("coderunner app", said.call_args.args[0])
         self.assertEqual(Config.load().get("sandbox.network"), "proxy")
         self.assertTrue(paths.admin_token_path().is_file())
+
+    def test_a_rerun_keeps_the_model_already_set_up(self):
+        # The installer's reruns pass --keep-model: an update never puts a newer default in place of the owner's.
+        args = argparse.Namespace(name=None, network=None, no_models=False, keep_model=True, search=False,
+                                  model=None, runtime=None, accept_license=False, no_voice=True)
+        config = Config.load()
+        config.set("models.chat", "coderunner-bonsai-2.5-27b")
+        with mock.patch("coderunner.models.manager.setup") as setup, mock.patch("builtins.print") as said:
+            self.assertEqual(cli.cmd_setup(args, config), 0)
+        setup.assert_not_called()
+        self.assertIn("Bonsai 2.5 27B", said.call_args.args[0])
+        # With nothing set up yet, the rerun sets one up as a first install does.
+        config.set("models.chat", "")
+        with mock.patch("coderunner.models.manager.setup", return_value={"ok": False}) as setup, \
+                mock.patch("builtins.print"):
+            cli.cmd_setup(args, config)
+        setup.assert_called_once()
 
 
 if __name__ == "__main__":

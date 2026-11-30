@@ -3685,7 +3685,8 @@ async function openQuickModelMenu() {
   if (profiles.length) pop.appendChild(el("div", "quick-sep"));
   // Every model this Mac can run (manager.choices): set up on pick, smaller ones with their warning.
   for (const c of data.choices || []) {
-    const side = (c.installed ? `~${Math.round(c.step_s || 0)}s` : "Download") + (c.warning ? " · small" : "");
+    const side = (c.recommended ? "Recommended · " : "") + (c.installed ? `~${Math.round(c.step_s || 0)}s` : "Download") +
+                 (c.warning ? " · small" : "");
     opt(c.name, side, c.active, c.warning || "").onclick = () => { pop.hidden = true; if (!c.active) switchLocal(c); };
   }
   pop.appendChild(el("div", "quick-sep"));

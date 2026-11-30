@@ -1075,7 +1075,8 @@ setup_host_runtime() {
         setup_args=(setup --no-models --network "$NETWORK_MODE")
     else
         setup_args=(setup --network "$NETWORK_MODE")
-        [ -n "$MODEL" ] && setup_args+=(--model "$MODEL")
+        # A rerun keeps the model already set up; a newer default for this Mac is offered in the model menu.
+        if [ -n "$MODEL" ]; then setup_args+=(--model "$MODEL"); else setup_args+=(--keep-model); fi
     fi
     # A setup that did not finish still gets the login service, the next steps and the app (whose first run can
     # finish it), and fails the install at the end.
