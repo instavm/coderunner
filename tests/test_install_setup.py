@@ -96,11 +96,16 @@ class IntelMacTests(unittest.TestCase):
 class HostRuntimeTests(unittest.TestCase):
     """setup_host_runtime with a fake venv: the coderunner it calls logs its arguments."""
 
-    def run_it(self, *args: str, fail_app: bool = False, **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    def run_it(self, *args: str, fail_app: bool = False, ollama: str = "",
+               **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
         home = pathlib.Path(tempfile.mkdtemp())
         crhome = home / ".coderunner"
         venv = crhome / "venv" / "bin"
         venv.mkdir(parents=True)
+        if ollama:                      # an Ollama the owner has installed, of this version
+            (home / ".local" / "bin").mkdir(parents=True)
+            (home / ".local" / "bin" / "ollama").write_text(f"#!/bin/sh\necho 'ollama version is {ollama}'\n")
+            (home / ".local" / "bin" / "ollama").chmod(0o755)
         log = home / "calls"
         for name in ("python", "pip"):
             (venv / name).write_text("#!/bin/sh\nexit 0\n")
@@ -110,7 +115,7 @@ class HostRuntimeTests(unittest.TestCase):
         for name in ("python", "pip", "coderunner"):
             (venv / name).chmod(0o755)
         names = ("setup_place", "check_ollama_version", "find_python", "setup_host_runtime")
-        script = (f'{OPTIONS}\nSCRIPT_DIR={ROOT}\nSEARCH=0\nCODERUNNER_HOME={crhome}\nOSTYPE=darwin25\n'
+        script = (f'{OPTIONS}\nSCRIPT_DIR={ROOT}\nSEARCH=0\nCODERUNNER_HOME={crhome}\nOSTYPE=darwin25\nMIN_OLLAMA=0.36.0\n'
                   + "\n".join(function(n) for n in names) + "\nsetup_host_runtime\necho \"exit $?\"")
         done = bash(script, *args, env={"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/bin:/bin", **env})
         calls = log.read_text().splitlines() if log.exists() else []
@@ -140,6 +145,17 @@ class HostRuntimeTests(unittest.TestCase):
         self.assertNotIn("Download and set up", done.stdout)
         done, calls = self.run_it(SSH_CONNECTION="10.0.0.2 52000 10.0.0.1 22")
         self.assertEqual(calls, ["setup --network default --keep-model", "service install"])
+
+
+    def test_ollama_is_checked_and_passed_on_only_when_it_is_named(self):
+        done, calls = self.run_it(ollama="0.30.0")
+        self.assertEqual(calls[0], "setup --no-models --network default")
+        self.assertNotIn("Ollama", done.stdout)                  # llama.cpp serves the models: Ollama is left alone
+        done, calls = self.run_it("--runtime", "ollama", ollama="0.30.0")
+        self.assertEqual(calls[0], "setup --no-models --network default --runtime ollama")
+        self.assertIn("Ollama 0.30.0 is older than 0.36.0", done.stdout)
+        done, calls = self.run_it("--runtime", "ollama", SSH_CONNECTION="10.0.0.2 52000 10.0.0.1 22")
+        self.assertEqual(calls[0], "setup --network default --runtime ollama --keep-model")
 
 
 class HostRuntimeFailureTests(unittest.TestCase):

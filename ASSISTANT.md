@@ -20,7 +20,7 @@ the same in the terminal.
 ## Search mode
 
 `./install.sh --search` (or `coderunner setup --search`) installs the index and the search tools only: the
-embedding model on the Neural Engine (Ollama on Linux), the daemon as a login service, no sandbox VM and no
+embedding model on the Neural Engine (on llama.cpp elsewhere), the daemon as a login service, no sandbox VM and no
 chat model. It is for an agent you already use, over MCP (below); `coderunner chat` says so and stops. Add a
 local model later with `coderunner setup`, or the sandbox with `./install.sh`. `sandbox.driver` is `none` and
 `models.chat` empty in this mode.
@@ -32,7 +32,7 @@ local model later with `coderunner setup`, or the sandbox with `./install.sh`. `
                                               │
  ┌──────────────────────── host (trusted) ────┴──────────────────────────────┐
  │ coderunner daemon: agent loop · policy + approvals · audit log · secrets   │
- │   ├─ model runtime (llama.cpp; Ollama on Linux) 127.0.0.1 only            │
+ │   ├─ model runtime (llama.cpp) 127.0.0.1 only                             │
  │   ├─ browser broker ── your Chrome/Brave/Edge: its own profile over a     │
  │   │     private pipe, or a CodeRunner tab group (extension)               │
  │   ├─ connectors: Calendar, Reminders, Notes, Mail drafts, Contacts (opt-in)│
@@ -198,33 +198,39 @@ declares success. If a model fails the test, the next candidate is tried.
   instructions again (37 s for a 27B on an M3 Pro, once per wake). Setup
   unloads the previous model before it loads another.
 
-* On Apple silicon there is one runtime: CodeRunner's own llama.cpp server
-  (llama.cpp's official build, pinned and checksum-checked, fetched by setup
-  when no `llama-server` is installed) serves every model, and embeddings
-  and speech run on Core ML. Ollama is neither installed nor used there
-  unless you name it (`coderunner setup --runtime ollama`); the same shape
+* There is one runtime: CodeRunner's own llama.cpp server (llama.cpp's
+  official build, pinned and checksum-checked, fetched by setup) serves
+  every model. On Apple silicon it runs on Metal, and embeddings and speech
+  run on Core ML. On Linux it runs on the NVIDIA card with the build its
+  driver takes: CUDA 12.8 with driver 570.26 or later on x64; CUDA 13.5 on
+  arm64 (DGX Spark, Jetson) with an R580 driver where the build has kernels
+  for the GPU, R620 elsewhere; Vulkan with any other driver from 440.48
+  (Vulkan 1.2, which llama.cpp's Vulkan backend needs). Vulkan writes at
+  about 0.9 of CUDA's speed and reads prompts at about 0.8 (0.45 on Pascal
+  and older), from paired runs in llama.cpp's Vulkan benchmark discussion,
+  and plans are timed with those factors. A build that cannot reach the card
+  falls back to the one for the processor. Linux without an NVIDIA card
+  gets no local model. Ollama is neither installed nor used unless you name
+  it (`--runtime ollama`), and a home already set up with it keeps it; the
+  model menu then marks the llama.cpp default as recommended. The same shape
   as Ori, which bundles llama.cpp's server and embeds on Core ML. Ollama's
   server keeps up to 8 GB of earlier prompts in memory with no setting for
   it (2.4 GB in one sample-task run on an 18 GB Mac, which then wrote 0.06
   tokens/s), its plain tags became MLX builds that took 16.3 GB for
-  Qwen3.5-9B, and a first run fetched it (0.17 GB) and a second copy of the
-  embedding model through it (1.33 GB) that Core ML does not need. The
-  decision model, which only Ollama serves, is therefore set up on a Mac
-  only when Ollama is the runtime; otherwise the assistant's model judges
-  browser steps. Elsewhere llama.cpp's official build is CPU-only, so
-  Ollama serves the models (its Linux build carries CUDA).
+  Qwen3.5-9B, and a first run fetched it (0.17 GB on a Mac, 1.4 GB on
+  Linux) and a second copy of the embedding model through it (1.33 GB).
 * A second CodeRunner home (a test run, a bench) can serve its own models
-  beside the first: `models.port_base` (8081) is llama.cpp's port, and
-  Prism's build, the browser driver and the Core ML embedding server take
-  the three after it.
+  beside the first: `models.port_base` (8081) is llama.cpp's port; Prism's
+  build, the browser driver, the Core ML embedding server, the decision
+  model, MLX, voice and the llama.cpp embedding server take the seven after
+  it.
 * Model files are kept in `assistant/models` under the CodeRunner home, or
   in the folder `models.dir` names (another disk, say); the app's setup
   screen offers the choice before anything is downloaded. Files already
   downloaded are not moved when the folder changes.
-* Runtimes per model: Ollama serves families whose tool calls it parses;
-  others (GLM-5.x, DeepSeek V4, MiMo, Ling...) run on llama.cpp's own server
-  next to it. When llama.cpp is missing, the plan says which better model it
-  would allow and how to install it.
+* With Ollama named as the runtime, it serves families whose tool calls it
+  parses; others (GLM-5.x, DeepSeek V4, MiMo, Ling...) run on llama.cpp's
+  own server next to it.
 * NVIDIA cards with plenty of system RAM can run mixture-of-experts models
   with the experts in RAM (llama.cpp `--cpu-moe`): a 12 GB card with 64 GB of
   RAM runs Qwen3.6-35B-A3B instead of Qwen3.5-9B.
@@ -294,8 +300,14 @@ declares success. If a model fails the test, the next candidate is tried.
 * Embeddings for memory and files: EmbeddingGemma 2 (text, images and audio
   in one space). On Apple silicon (macOS 15+) it runs on the Neural Engine
   through Core ML and nothing else is fetched (FluidInference's build,
-  served by CodeRunner on 127.0.0.1:8084 in an environment of its own);
-  elsewhere, or with Ollama named as the runtime, through Ollama
+  served by CodeRunner on 127.0.0.1:8084 in an environment of its own).
+  Elsewhere its text encoder runs on a llama.cpp server of its own
+  (127.0.0.1:8088, unsloth's Q8_0 GGUF, 0.31 GB, mean-pooled 768-d unit
+  vectors over OpenAI's `/v1/embeddings`), on the card where it fits beside
+  the assistant's model and on the processor otherwise; it frees its memory
+  when idle. Pictures and sound are found there by their names. An index
+  built with another embedding server is built again, never mixed. With
+  Ollama named as the runtime, embeddings go through Ollama
   (`models.embedding_url`). On Core ML: text, and
   pictures and sound through the build's own vision and audio encoders
   (a picture at the model's default 280 tokens, sound 20 s per
@@ -339,12 +351,12 @@ declares success. If a model fails the test, the next candidate is tried.
   with Core ML pictures and sound as with Ollama's (mean reciprocal rank
   0.76 both), with the GPU idle.
 * Fast "System 1" models share the runtime: an embedding model for memory
-  search, and a decision model (`models.decision`, served through Ollama's
-  decision API) that judges whether a browser step commits something and
-  screens untrusted text for instructions aimed at the assistant. Where
-  Ollama is the runtime, setup
-  installs one when it fits well beside the chat and embedding models (24
-  GB and up), chosen by accuracy on 66 labelled browser steps: tev1 4B
+  search, and a decision model (`models.decision`) that judges whether a
+  browser step commits something and screens untrusted text for
+  instructions aimed at the assistant. Setup installs one when it fits well
+  beside the chat and embedding models: a 4B judge on a llama.cpp server of
+  its own, or, where Ollama is the runtime, one through Ollama's decision
+  API, chosen by accuracy on 66 labelled browser steps: tev1 4B
   missed no committing step and asked on 7 of 39 safe ones (0.5 s each);
   laya (421M) missed 7 and asked on 21; tev1 0.8B asked on 35 of 39.
   Otherwise the assistant model judges browser steps itself (Qwen3.5-9B
@@ -365,20 +377,20 @@ declares success. If a model fails the test, the next candidate is tried.
   ships 3.9: where no newer one is found it downloads Python 3.12.16
   (python-build-standalone's build, the one uv installs; pinned and checked
   against the release's checksums) into `~/.coderunner/runtime`, 67 MB.
-* Nothing to run models with needs installing first. On a Mac setup
-  fetches llama.cpp's pinned build (30 MB) when there is no `llama-server`.
-  Elsewhere, where neither Ollama
-  nor llama.cpp is installed, setup downloads its own copy of Ollama 0.40.3
-  into `~/.coderunner/runtime`, checked against its published checksum (167
-  MB on macOS; 1.4 GB on Linux, where the archive carries NVIDIA's CUDA
-  libraries; it is a zstd archive, unpacked by the zstandard package that
-  comes with CodeRunner on Linux, so no `zstd` command is needed); llama.cpp's and Prism's builds
-  come the same way when a model needs them. EmbeddingGemma 2 needs Ollama
-  0.36.0 and decision models 0.35.0: when the installed Ollama is older, the
-  installer upgrades a Homebrew install and setup otherwise fetches the same
-  copy, leaving the Ollama app alone; if the app is serving an older
-  version, setup asks you to update or quit it. AMD's ROCm libraries (a
-  separate archive) are not fetched, and Windows has no build.
+* Nothing to run models with needs installing first. Setup fetches
+  llama.cpp's pinned build, checked against its published checksum: 30 MB
+  on a Mac; on Linux 0.81 GB for the CUDA 12.8 build with its CUDA
+  libraries, 0.78 GB for CUDA 13.5 on arm64, 30-40 MB for Vulkan (which
+  needs the system's Vulkan loader, `libvulkan1`). Prism's build comes the
+  same way when a model needs it. With `--runtime ollama` and no Ollama
+  installed, setup downloads its own copy of Ollama 0.40.3 into
+  `~/.coderunner/runtime` (167 MB on macOS; 1.4 GB on Linux, a zstd archive
+  unpacked by the zstandard package that comes with CodeRunner on Linux).
+  EmbeddingGemma 2 needs Ollama 0.36.0 and decision models 0.35.0: when the
+  installed Ollama is older, the installer upgrades a Homebrew install and
+  setup otherwise fetches the same copy, leaving the Ollama app alone; if
+  the app is serving an older version, setup asks you to update or quit it.
+  Windows has no build.
 * A machine with no GPU CodeRunner can use (no Apple silicon, no NVIDIA or
   AMD card) is told so before anything is downloaded, with the speed to
   expect: in `coderunner models plan`, on the app's first-run screen and as
@@ -677,7 +689,7 @@ terminal by describing what you want. `coderunner files sources add mail`
 (and `messages`, `notes`, `calendar`) adds the owner's apps to the same index.
 
 * One multimodal embedding model (`files.embedding`, EmbeddingGemma 2 on
-  the Neural Engine or in Ollama) places names, text, pictures and sound in
+  the Neural Engine, on llama.cpp or in Ollama) places names, text, pictures and sound in
   one space. Every file is findable by its name, read with its kind ("HEIF
   image", "QuickTime movie"); text by passage (with its line); PDFs page by
   page, scanned pages read with on-device OCR; CSV and TSV files and Excel
@@ -961,7 +973,7 @@ the recommended one), `{"action": "location", "path": ..., "model": ...}` (an em
 `{"action": "start", "model": ..., "accept_license": ...}`.
 
 Until setup has chosen a model the daemon starts no model runtime: an Ollama installed for something else is
-left alone on a Mac that will use llama.cpp.
+left alone.
 
 ## Remote mode: Claude with your own Anthropic key
 

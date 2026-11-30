@@ -59,6 +59,7 @@ BUILD_IMAGE=0
 SANDBOX_TAG="0.2.0"
 ASSISTANT=1
 MODEL=""
+RUNTIME=""
 TERMINAL_SETUP=0
 OPEN_APP=1
 REPLACE_SANDBOX=0
@@ -82,6 +83,7 @@ Options:
   --build                   Build the sandbox image from this checkout
   --image NAME              Use a specific sandbox image
   --model ID                Use this model instead of the hardware-based pick (sets it up in this terminal)
+  --runtime ollama          Serve models with Ollama instead of CodeRunner's own llama.cpp
   --terminal-setup          Download and set up the model in this terminal instead of in the app.
                             The default on a desktop is the app; over SSH or without a display it is the terminal
   --no-open                 Do not open the app at the end (it prints the command to open it)
@@ -128,6 +130,11 @@ while [ "$#" -gt 0 ]; do
         --model)
             [ "$#" -ge 2 ] || { echo "Error: --model requires a value." >&2; exit 2; }
             MODEL="$2"
+            shift 2
+            ;;
+        --runtime)
+            [ "$#" -ge 2 ] || { echo "Error: --runtime requires a value." >&2; exit 2; }
+            RUNTIME="$2"
             shift 2
             ;;
         --profile)
@@ -923,14 +930,13 @@ install_sandbox_linux() {
 
 # --------------------------------------------------------- host runtime ----
 
-# Where Ollama is the model runtime (Linux, and Macs without Apple silicon), EmbeddingGemma 2 needs Ollama
-# 0.36.0 and decision models 0.35.0. Homebrew installs are upgraded here; otherwise model setup (in the app or
-# `coderunner setup`) fetches its own pinned copy on a Mac (leaving the Ollama app alone) or this explains how to
-# update. On Apple silicon models run on CodeRunner's own llama.cpp with Core ML embeddings, so an installed
-# Ollama is not used.
+# Models run on CodeRunner's own llama.cpp, which setup fetches; an installed Ollama is used only with
+# --runtime ollama. Then EmbeddingGemma 2 needs Ollama 0.36.0 and decision models 0.35.0: Homebrew installs are
+# upgraded here; otherwise model setup (in the app or `coderunner setup`) fetches its own pinned copy on a Mac
+# (leaving the Ollama app alone) or this explains how to update.
 MIN_OLLAMA="0.36.0"
 check_ollama_version() {
-    [[ "$OSTYPE" == "darwin"* && "$(uname -m)" == "arm64" ]] && return 0
+    [ "$RUNTIME" = "ollama" ] || return 0
     command -v ollama &> /dev/null || return 0
     local found
     found=$(ollama --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
@@ -1081,8 +1087,11 @@ setup_host_runtime() {
     esac
     [ "$ASSISTANT" = "1" ] || return 0
 
+    local runtime_args=()
+    [ -n "$RUNTIME" ] && runtime_args=(--runtime "$RUNTIME")
     if [ "$SEARCH" = "1" ]; then
-        if ! "$venv_dir/bin/coderunner" setup --search --no-voice; then
+        check_ollama_version
+        if ! "$venv_dir/bin/coderunner" setup --search --no-voice ${runtime_args[@]+"${runtime_args[@]}"}; then
             host_runtime_failed "its setup did not finish" "Fix the issue above and run: $cr setup --search"
             return 1
         fi
@@ -1102,16 +1111,16 @@ setup_host_runtime() {
     fi
 
     # No model runtime installed here is fine: setup, in the app or in the terminal, fetches what it needs, checked
-    # against its published checksum (llama.cpp and Core ML on Apple silicon; its own copy of Ollama elsewhere).
+    # against its published checksum (llama.cpp everywhere, Core ML on Apple silicon; Ollama with --runtime ollama).
     check_ollama_version
 
     local place
     place=$(setup_place)
     if [ "$place" = "app" ]; then
         # Tokens and the network mode only; the app's first run downloads and checks the model.
-        setup_args=(setup --no-models --network "$NETWORK_MODE")
+        setup_args=(setup --no-models --network "$NETWORK_MODE" ${runtime_args[@]+"${runtime_args[@]}"})
     else
-        setup_args=(setup --network "$NETWORK_MODE")
+        setup_args=(setup --network "$NETWORK_MODE" ${runtime_args[@]+"${runtime_args[@]}"})
         # A rerun keeps the model already set up; a newer default for this Mac is offered in the model menu.
         if [ -n "$MODEL" ]; then setup_args+=(--model "$MODEL"); else setup_args+=(--keep-model); fi
     fi

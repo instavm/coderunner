@@ -27,7 +27,7 @@ git clone https://github.com/instavm/coderunner.git && cd coderunner
 The installer sets up the sandbox VM and the `coderunner` command, then opens the app. The app shows the model it chose for this machine and what it will download. Choose **Download and set up**.
 
 - The installer asks for your admin password once, to install Apple's container tool.
-- You do not need a model runtime. On a Mac, setup fetches its own `llama.cpp` and a Core ML embedding model. On Linux it fetches its own copy of Ollama.
+- You do not need a model runtime. Setup fetches its own `llama.cpp`: on a Mac with a Core ML embedding model, on Linux the build for your NVIDIA card (CUDA with driver 570 or later, Vulkan with an older one). To use Ollama instead, pass `--runtime ollama`.
 - `coderunner app` opens the app again later.
 - To set up in the terminal instead, pass `--terminal-setup` (the default over SSH and on Linux without a display) or run `coderunner setup`.
 - If `coderunner` is not found, add `~/.local/bin` to your PATH.
@@ -42,7 +42,7 @@ coderunner files sources add mail           # optional: mail, messages, notes, c
 claude mcp add coderunner-search -- coderunner mcp --tools search
 ```
 
-This works on Apple silicon with macOS 15 or later, where embeddings run on the Neural Engine, and on Linux, where setup fetches its own copy of Ollama for the embedding model. For Codex: `codex mcp add coderunner-search -- coderunner mcp --tools search`. From the terminal: `coderunner find "apartment lease notice period"`.
+This works on Apple silicon with macOS 15 or later, where embeddings run on the Neural Engine, and on Linux and Intel Macs, where they run on `llama.cpp` on the processor. For Codex: `codex mcp add coderunner-search -- coderunner mcp --tools search`. From the terminal: `coderunner find "apartment lease notice period"`.
 
 The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderunner/tree/v1).
 
