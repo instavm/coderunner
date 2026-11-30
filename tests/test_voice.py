@@ -304,7 +304,6 @@ class EngineDetectionTests(VoiceTestCase):
         self.assertEqual(await run([sys.executable, "-c", "print('hi')"], 10), (0, "hi\n", ""))
 
 
-@needs_ffmpeg
 class QwenFolderTests(VoiceTestCase):
     def test_the_speech_model_goes_to_the_folder_chosen_for_models(self):
         # Setup on a Linux PC downloaded it to the home folder's disk after the owner chose another, and filled it.
@@ -324,6 +323,7 @@ class QwenFolderTests(VoiceTestCase):
         self.assertEqual(voice.qwen.download_gb(), 0)
 
 
+@needs_ffmpeg
 class TranscribeTests(VoiceTestCase):
     async def test_whisper_cli_gets_16k_mono_wav_and_temp_files_are_removed(self):
         self.tool("whisper-cli", FAKE_WHISPER)
