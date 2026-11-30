@@ -400,7 +400,9 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         mp = pool.ModelPool(Config({"files": {"yield_during_llm_turn": True}}, path=self.home / "y.json"), hw=hw64)
         idx = FileIndex(cfg64, Store(self.home / "s.db"), AuditLog(self.home / "a.jsonl"),
                         should_yield=lambda: mp.should_yield_indexing(llm_busy=True))
-        dummy = SimpleNamespace(path=self.home / "doc.txt", folder=False, remote=False, evicted=False,
+        shared = pathlib.Path(tempfile.mkdtemp()).resolve()
+        idx.add_root(str(shared))                   # only a file in a shared folder goes back on the queue
+        dummy = SimpleNamespace(path=shared / "doc.txt", folder=False, remote=False, evicted=False,
                                 kind="text", repo=False)
         done, failed = await idx._index([dummy])
         self.assertEqual((done, failed), (0, 0))
