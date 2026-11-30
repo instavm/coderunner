@@ -2706,7 +2706,9 @@ function renderPlan(plan, problem) {
   }
   card.appendChild(roles);
   // 16 GB Macs: a smaller model is set up too, and used at a start that finds too little memory free.
-  if (plan.low_memory) card.appendChild(el("p", "roles-note muted small", `${plan.low_memory.name} is used when memory is short.`));
+  // When it is short right now, the note under the disk bar says so instead (below).
+  if (plan.low_memory && !plan.memory?.short)
+    card.appendChild(el("p", "roles-note muted small", `${plan.low_memory.name} is used when memory is short.`));
 
   // The free space as one bar, with what this takes of it. Then where it all goes.
   const disk = el("div", "disk"), line = el("div", "disk-line"), sizes = el("span", "disk-sizes");
@@ -2759,8 +2761,11 @@ function renderPlan(plan, problem) {
   }
 
   if (plan.memory?.short) {
+    // With a low-memory model beside it setup does not stop: it starts on that one, and says so here.
     card.appendChild(el("p", "setup-note", `${plan.model.name} needs ${gb(plan.memory.need_gb)} of memory and ` +
-                                           `${gb(plan.memory.free_gb)} is free right now. Close a few apps before you start.`));
+                                           `${gb(plan.memory.free_gb)} is free right now. ` +
+                                           (plan.low_memory ? `${plan.low_memory.name} is used until there is room.`
+                                                            : "Close a few apps before you start.")));
   }
   for (const note of plan.notes) card.appendChild(el("p", "setup-note", note));
   const go = setupButton(plan.downloads.length ? "Download and set up" : "Set up", async () => {
