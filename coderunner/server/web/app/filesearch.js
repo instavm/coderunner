@@ -1,0 +1,100 @@
+// The sidebar's search box also finds files in the shared folders: when to ask the daemon, which answer to keep,
+// and how a match reads as a row. No page here, so it runs under plain node (tests/js/filesearch_test.mjs).
+
+export const FILE_ROWS = 5;
+const ASK_FOR = 10;            // more than are shown: Mail, Notes and other entries that are not files are left out
+const MIN_CHARS = 2;
+const TRUST_STATUS = 60000;    // how long "something is shared" is believed before it is asked again
+
+// Seconds into a recording as the player shows them: 1:23, or 1:02:03.
+export function timeAt(seconds) {
+  seconds = Math.max(0, Math.round(Number(seconds) || 0));
+  const h = Math.floor(seconds / 3600), m = Math.floor(seconds / 60) % 60, s = String(seconds % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+}
+
+// The owner's home folder, as the shared folders show it (the page is not told it otherwise).
+export function homeOf(roots) {
+  for (const root of roots || []) {
+    const found = /^\/(?:Users|home)\/([^/]+)/.exec(String(root));
+    if (found && found[1] !== "Shared") return found[0];
+  }
+  return "";
+}
+
+// A match as a row: the file's name, and under it its folder (the home folder as ~) and where in the file the
+// match is. The whole path and the passage that matched are for the tooltip.
+export function describeMatch(item, home) {
+  const path = String(item.path || "");
+  const cut = path.lastIndexOf("/");
+  const name = path.slice(cut + 1) || path;
+  let folder = cut > 0 ? path.slice(0, cut) : "/";
+  if (home && (folder === home || folder.startsWith(home + "/"))) folder = "~" + folder.slice(home.length);
+  const where = item.page != null ? `page ${item.page}` : item.line != null ? `line ${item.line}`
+              : item.at != null ? timeAt(item.at) : "";
+  const snippet = String(item.snippet || "").trim();
+  return {path, name, sub: [folder, where].filter(Boolean).join(" · "), tip: snippet ? `${path}\n${snippet}` : path};
+}
+
+function anythingShared(status) {
+  const sources = status?.sources;
+  const on = Array.isArray(sources) ? sources : sources?.enabled || [];
+  return (status?.roots || []).length > 0 || on.length > 0;
+}
+
+// What the Files group shows, kept between the task list's redraws:
+//   phase "off"       no group (nothing typed, too short, no index, or the search failed)
+//   phase "unshared"  nothing is shared yet: one row that leads to the Files settings
+//   phase "waiting"   the first answer for what is typed is on its way
+//   phase "found"     the rows (maybe none); kept on screen while a newer query is asked, so typing does not flicker
+// `get(path, signal)` returns the daemon's JSON or throws; `changed(state)` is told after every change.
+export function fileSearch({get, changed, wait = 250, now = Date.now}) {
+  const state = {query: "", phase: "off", items: []};
+  let timer = null, asked = 0, pending = null, known = "", knownAt = 0, home = "";
+
+  const set = (next) => { Object.assign(state, next); changed(state); };
+
+  async function run(query, ask) {
+    const current = () => ask === asked;
+    pending = typeof AbortController === "function" ? new AbortController() : null;
+    const signal = pending?.signal;
+    try {
+      if (known !== "shared" || now() - knownAt > TRUST_STATUS) {
+        const status = await get("/api/files", signal);
+        if (!current()) return;
+        known = anythingShared(status) ? "shared" : "unshared";
+        knownAt = now();
+        home = homeOf(status?.roots);
+      }
+      if (known === "unshared") { set({phase: "unshared", items: []}); return; }
+      if (state.phase !== "found" || !state.items.length) set({phase: "waiting", items: []});
+      const found = await get(`/api/files?q=${encodeURIComponent(query)}&limit=${ASK_FOR}`, signal);
+      if (!current()) return;
+      if (!Array.isArray(found)) throw new Error("not a list");
+      const files = found.filter((item) => String(item.path || "").startsWith("/")).slice(0, FILE_ROWS);
+      set({phase: "found", items: files.map((item) => describeMatch(item, home))});
+    } catch {
+      if (!current()) return;          // an older query's answer, or one given up when the box changed
+      known = "";                       // asked again next time: the index may be back
+      set({phase: "off", items: []});
+    }
+  }
+
+  // The box's text, on every keystroke and every redraw; the same text again changes nothing.
+  function update(text) {
+    const query = String(text || "").trim();
+    if (query === state.query) return;
+    state.query = query;
+    clearTimeout(timer);
+    pending?.abort();
+    pending = null;
+    const ask = ++asked;
+    if (query.length < MIN_CHARS) {
+      if (state.phase !== "off") set({phase: "off", items: []});
+      return;
+    }
+    timer = setTimeout(() => run(query, ask), wait);
+  }
+
+  return {state, update};
+}

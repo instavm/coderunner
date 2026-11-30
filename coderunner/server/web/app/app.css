@@ -1024,6 +1024,11 @@ button.setup-other:hover { color: var(--accent); }
 .conv-act .ico { width: 13px; height: 13px; stroke: currentColor; }
 .conv-act:hover { background: var(--surface); color: var(--text); }
 .conv-act.danger:hover { color: var(--danger); }
+/* Files the search box found, under the tasks it found */
+.conv-files .conv-group:first-child { padding-top: 11px; }
+#conversations > .conv-files:first-child .conv-group:first-child { padding-top: 4px; }
+.conv .w { color: var(--faint); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-note { padding: 6px 10px; font-size: 12.5px; color: var(--faint); }
 
 /* ---- header pills, approval bar, checkpoints & recovery ---- */
 .pill-btn { border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-size: 12px;

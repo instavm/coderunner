@@ -576,19 +576,21 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse({"result": result, "images": images})
 
     async def open_file(request: Request):
-        """A file an answer links to, opened on this computer when the owner clicks it: only a file in the shared
-        folders. Documents, pictures, sound and video open in their usual app; anything that could run (an app,
-        a script, code) is shown in Finder instead, so a link written by a model never starts a program."""
+        """A file an answer links to, or the search box found, opened on this computer when the owner clicks it:
+        only a file in the shared folders. Documents, pictures, sound and video open in their usual app; anything
+        that could run (an app, a script, code) is shown in Finder instead, so a link written by a model never
+        starts a program. A folder (search finds those too) is shown in Finder: an app is a folder as well."""
         index = svc.files
         try:
             body = await request.json()
             path = pathlib.Path(os.path.expanduser(str(body.get("path") or ""))).resolve()
         except Exception:
             return JSONResponse({"error": "Which file?"}, status_code=400)
-        if index is None or not path.is_file() or not index.folders.inside(str(path)):
+        if index is None or not (path.is_file() or path.is_dir()) or not index.folders.inside(str(path)):
             return JSONResponse({"error": "That file is not in your shared folders."}, status_code=404)
         from ..files.kinds import AUDIO, DATA, DOCS, IMAGES, PROSE, VIDEO
-        opens = path.suffix.lower() in PROSE | DATA | DOCS | IMAGES | AUDIO | VIDEO and not os.access(path, os.X_OK)
+        opens = (path.is_file() and path.suffix.lower() in PROSE | DATA | DOCS | IMAGES | AUDIO | VIDEO
+                 and not os.access(path, os.X_OK))
         if sys.platform == "darwin":
             argv = ["open", str(path)] if opens else ["open", "-R", str(path)]
         else:

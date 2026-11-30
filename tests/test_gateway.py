@@ -249,6 +249,32 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ran, [["open", str(shared / "Lease.pdf")], ["open", "-R", str(shared / "run.command")],
                                ["open", "-R", str(shared / "tool.py")]])
 
+    async def test_a_found_folder_is_only_shown_in_finder_even_one_that_is_an_app(self):
+        import subprocess
+        import tempfile
+        from unittest import mock
+        shared = pathlib.Path(tempfile.mkdtemp()).resolve()
+        outside = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (shared / "Taxes 2025").mkdir()
+        (shared / "Tool.app" / "Contents").mkdir(parents=True)
+        (shared / "Trip.pdf").mkdir()                                    # a folder named like a document
+        self.svc.files = types.SimpleNamespace(folders=types.SimpleNamespace(
+            inside=lambda path: shared in pathlib.Path(path).parents))
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        admin = {"Authorization": "Bearer " + ADMIN}
+        with mock.patch("coderunner.server.gateway.subprocess.run", run), \
+                mock.patch("coderunner.server.gateway.sys.platform", "darwin"):
+            async with self.client() as client:
+                post = lambda path: client.post("/api/files/open", json={"path": str(path)}, headers=admin)  # noqa: E731
+                for name in ("Taxes 2025", "Tool.app", "Trip.pdf"):
+                    self.assertEqual((await post(shared / name)).json(), {"opened": False, "shown": True})
+                self.assertEqual((await post(outside)).status_code, 404)
+        self.assertEqual(ran, [["open", "-R", str(shared / name)] for name in ("Taxes 2025", "Tool.app", "Trip.pdf")])
+
     async def test_the_app_tells_when_the_owner_takes_and_hands_back_the_screen(self):
         class FakeBrowser:
             owner_control = False

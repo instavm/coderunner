@@ -23,13 +23,20 @@ const ANSWERS = {
   "/health": {status: "ok"},
   "/api/setup": {configured: true},
   "/api/status": {models: {chat: "coderunner-bonsai-2-9b"}, browser: {mode: "computer"}},
-  "/api/conversations": [{conversation: "c1", title: "Price of the Aeropress", status: "running", task: "t1", updated: now()}],
+  "/api/conversations": [{conversation: "c1", title: "Price of the Aeropress", status: "running", task: "t1", updated: now()},
+                         {conversation: "c2", title: "Questions about the lease renewal", status: "done", updated: now() - 86400}],
   "/api/conversations/c1": {tasks: [{id: "t1", prompt: "What does shop.example charge for the Aeropress Go?", status: "running", created: now()}],
                             events: [{task: "t1", seq: 1, type: "activity", event: "approval.requested", ts: now(), ...ASK}]},
   "/api/approvals": [ASK],
   "/api/computer": {available: false, running: false, state: "working", message: "Getting the computer ready…"},
   "/api/browser/mac": {available: true, sites: [{id: 1, site: "news.example"}], browsers: [{id: "chrome", name: "Chrome"}]},
 };
+const FILES_STATUS = {roots: ["/Users/owner/Documents"], sources: {chosen: [], enabled: [], indexed: {}}};
+const FOUND = [{path: "/Users/owner/Documents/Home/Lease agreement 2025.pdf", kind: "doc", page: 3, snippet: "The rent is due on the first"},
+               {path: "mail://inbox/4120", kind: "mail", snippet: "Your lease renewal"},
+               {path: "/Users/owner/Documents/Notes/lease questions for the landlord and the building manager.md", kind: "text", line: 12},
+               {path: "/Users/owner/Documents/Recordings/Call with landlord.m4a", kind: "audio", at: 83}];
+const opened = [];
 const TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".svg": "image/svg+xml"};
 const PAGE = `<!doctype html><title>Aeropress Go</title><style>body{font:16px -apple-system,sans-serif;margin:32px;color:#222}
 h1{font-size:26px} .price{font-size:22px;color:#0a6}</style><h1>Aeropress Go</h1><p class="price">$39.95</p><p>In stock.</p>`;
@@ -44,6 +51,17 @@ const server = http.createServer((request, response) => {
     return response.end(fs.readFileSync(file));
   }
   if (url.pathname === "/api/events") { response.writeHead(200, {"Content-Type": "text/event-stream"}); return; }   // held open
+  // The search box's file search: the index's status, matches for what is typed, and the file asked to be opened.
+  if (url.pathname === "/api/files/open") {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => { opened.push(JSON.parse(body || "{}").path); response.writeHead(200); response.end("{}"); });
+    return;
+  }
+  if (url.pathname === "/api/files") {
+    response.writeHead(200, {"Content-Type": "application/json"});
+    return response.end(JSON.stringify(url.searchParams.get("q") ? FOUND : FILES_STATUS));
+  }
   response.writeHead(200, {"Content-Type": "application/json"});
   response.end(JSON.stringify(ANSWERS[url.pathname] ?? {}));
 });
@@ -128,7 +146,22 @@ server.listen(port, "127.0.0.1", () => {
     await picture("app-ui-clear.png");
     const covered = !shell.browser().shown;
     const text = await win.webContents.executeJavaScript(`[...document.querySelectorAll(".ask")].map((c) => c.innerText).join("\\n---\\n")`);
-    console.log(JSON.stringify({placed, covered, menu, bounds: shell.browser().bounds, ask: text,
+    // The search box: the task that matches, then the files that do, in light and dark; a click opens the first.
+    await win.webContents.executeJavaScript(`document.getElementById("navSearch").click();
+      const box = document.getElementById("convSearch"); box.value = "lease"; box.dispatchEvent(new Event("input")); true`);
+    await wait(1200);
+    await picture("app-ui-search-light.png");
+    nativeTheme.themeSource = "dark";
+    await wait(1200);
+    await picture("app-ui-search-dark.png");
+    nativeTheme.themeSource = "light";
+    const files = await win.webContents.executeJavaScript(`document.querySelector("#conversations .conv-files")?.innerText || ""`);
+    await win.webContents.executeJavaScript(`document.querySelector("#conversations .conv-files .conv-file").click(); true`);
+    await wait(500);
+    await win.webContents.executeJavaScript(`const b = document.getElementById("convSearch"); b.value = ""; b.dispatchEvent(new Event("input")); true`);
+    await wait(300);
+    const cleared = await win.webContents.executeJavaScript(`!document.querySelector("#conversations .conv-files")`);
+    console.log(JSON.stringify({placed, covered, menu, bounds: shell.browser().bounds, ask: text, files, opened, cleared,
                                 tabs: await win.webContents.executeJavaScript(`document.getElementById("bTabs").innerText`)}));
     server.close();
     site.close();

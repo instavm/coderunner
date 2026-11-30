@@ -3,6 +3,7 @@
 import RFB from "./novnc/core/rfb.js";
 import {el, richText, inline, markdown, answer as answered, itemCards} from "./render.js";
 import {createSettings} from "./settings.js";
+import {fileSearch} from "./filesearch.js";
 
 const $ = (id) => document.getElementById(id);
 // In the desktop app on a Mac the window's own buttons sit over the page's top-left corner.
@@ -817,11 +818,56 @@ function closeAsk(id, allowed) {
 
 // ---- conversations ----------------------------------------------------------
 
+// The search box finds files in the shared folders too, in a Files group under the tasks it matches. The group
+// is one node that stays where it is while the task list is redrawn around it, so a refresh neither asks again
+// nor flickers, and a row being clicked or focused is not swapped out underneath.
+const filesGroup = el("div", "conv-files");
+filesGroup.setAttribute("role", "group");
+filesGroup.setAttribute("aria-label", "Files");
+
+// Not api(): with no file index the daemon answers 503, which api() takes for the daemon being away.
+async function askQuietly(path, signal) {
+  const response = await fetch(path, {credentials: "same-origin", headers: HEADERS, signal});
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+function fileRow(label, sub, tip, open) {
+  const wrap = el("div", "conv-row");
+  const button = el("button", "conv conv-file");
+  button.type = "button";
+  button.title = tip;
+  const t = el("div", "t");
+  t.append(el("span", "label", label));
+  button.append(t);
+  if (sub) button.append(el("div", "w", sub));
+  button.onclick = open;
+  wrap.appendChild(button);
+  return wrap;
+}
+
+function drawFileMatches(found) {
+  if (found.phase === "off") { filesGroup.remove(); filesGroup.replaceChildren(); return; }
+  const rows = [el("div", "conv-group", "Files")];
+  if (found.phase === "unshared")
+    rows.push(fileRow("Share a folder to search files", "", "Open Files in Settings", () => settingsUI.open("files")));
+  else if (found.phase === "waiting") rows.push(el("div", "conv-note", "Searching files…"));
+  else if (!found.items.length) rows.push(el("div", "conv-note", "No files match"));
+  // A match opens the way a file an answer links to does (the "open-file" handler below): on this computer.
+  else for (const f of found.items)
+    rows.push(fileRow(f.name, f.sub, f.tip, () => document.dispatchEvent(new CustomEvent("open-file", {detail: {path: f.path}}))));
+  filesGroup.replaceChildren(...rows);
+  const nav = $("conversations");
+  if (nav && filesGroup.parentNode !== nav) nav.appendChild(filesGroup);
+}
+
+const fileFinder = fileSearch({get: askQuietly, changed: drawFileMatches});
+
 let convCache = [];
 function drawConversations(list) {
   const q = ($("convSearch")?.value || "").trim().toLowerCase();
-  const nav = $("conversations");
-  nav.replaceChildren();
+  const box = $("conversations");
+  const nav = document.createDocumentFragment();
   let group = "";
   for (const c of list) {
     // The check's own tasks are on the Check screen; here only the one running now, or the one being read.
@@ -872,6 +918,9 @@ function drawConversations(list) {
     }
     nav.appendChild(wrap);
   }
+  for (const node of [...box.childNodes]) if (node !== filesGroup) node.remove();
+  box.insertBefore(nav, filesGroup.parentNode === box ? filesGroup : null);
+  fileFinder.update($("convSearch")?.value || "");
 }
 
 function updateApprovalBar(list) {
@@ -904,6 +953,8 @@ async function loadConversations() {
   scheduleDeck();
 }
 $("convSearch")?.addEventListener("input", () => drawConversations(convCache));
+// Escape or the clear button in a search box: some engines say so only with "search".
+$("convSearch")?.addEventListener("search", () => drawConversations(convCache));
 
 function refreshThreadFiles() {
   const btn = $("threadFilesBtn"), pop = $("threadFilesPop");
