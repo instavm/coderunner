@@ -564,6 +564,10 @@ class Daemon:
         """remote: this one message on Claude (the owner's retry of a task the local model did not finish)."""
         conversation = f"{channel}:{chat_id}"
         if not remote and not self.config.get("models.chat") and not getattr(getattr(self, "svc", None), "remote", None):
+            # Search mode has no chat model by design (and no sandbox: installs from before it was recorded as a
+            # mode are told by that); anywhere else setup has not been finished yet.
+            if self.config.get("assistant.mode") != "search" and self.config.get("sandbox.driver") != "none":
+                return "No model is set up yet. Open the app to set one up, or run `coderunner setup`."
             return ("No local chat model is set up (search mode). Use the search tools from your own agent over "
                     "MCP (`coderunner mcp --tools search`), or run `coderunner setup` to add a model.")
         ready = getattr(self, "model_ready", None)

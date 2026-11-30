@@ -2317,7 +2317,8 @@ function showModelState(status) {
 // Only the status while it loads; everything that shows the model is drawn again once it has.
 async function watchModel() {
   const status = await api("/api/status").catch(() => null);
-  if (status?.model?.state === "starting") showModelState(status);
+  if (!status) { modelWait.timer = setTimeout(watchModel, 2000); return; }    // the daemon is away: asked again
+  if (status.model?.state === "starting") showModelState(status);
   else loadModels();
 }
 

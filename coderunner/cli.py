@@ -536,7 +536,8 @@ def _no_model(config: Config) -> bool:
     """Nothing to answer with yet: no model set up here and remote mode off. Search mode has no chat model by
     design and says so itself."""
     from .models import remote
-    return config.get("assistant.mode") != "search" and not remote.ready(config)
+    search = config.get("assistant.mode") == "search" or config.get("sandbox.driver") == "none"
+    return not search and not remote.ready(config)
 
 
 def cmd_chat(args, config: Config) -> int:
