@@ -963,22 +963,43 @@ setup_place() {
     fi
 }
 
+# A step of the host runtime failed: what is in place, what is not, and what to do. Search mode installs nothing
+# else; otherwise the sandbox is ready by now. Always a failure, for the exit status.
+host_runtime_failed() {     # host_runtime_failed <what failed> <what to do>
+    if [ "$SEARCH" = "1" ]; then
+        echo "❌ Search mode is not installed: $1."
+    elif [ "$ASSISTANT" = "1" ]; then
+        echo "❌ The sandbox is ready, but the assistant is not: $1."
+    else
+        echo "❌ The sandbox is ready, but the coderunner CLI is not: $1."
+    fi
+    echo "   $2"
+    return 1
+}
+
 # A dedicated virtualenv holds the host assistant (`coderunner` CLI and
 # daemon) and the Claude Desktop stdio proxy, independent of system Python.
 setup_host_runtime() {
-    local venv_dir="$CODERUNNER_HOME/venv" bin python
+    local venv_dir="$CODERUNNER_HOME/venv" bin python again="Then run ./install.sh again with the same options."
     if [ ! -x "$venv_dir/bin/python" ]; then
         if ! python=$(find_python) && ! python=$(fetch_python); then
-            echo "Python 3.10+ is needed for the host assistant and could not be downloaded; the sandbox is ready"
-            echo "on its own. Install Python 3.10 or later and run ./install.sh again."
-            return 0
+            host_runtime_failed "it needs Python 3.10 or later, which is not here and could not be downloaded" \
+                "Install Python 3.10 or later. $again"
+            return 1
         fi
         echo "Creating Python virtualenv at $venv_dir (from $python) ..."
-        "$python" -m venv "$venv_dir" || { echo "Warning: could not create virtualenv."; return 0; }
+        "$python" -m venv "$venv_dir" \
+            || { host_runtime_failed "could not create a virtualenv at $venv_dir" "Fix the error above. $again"; return 1; }
     fi
     if ! "$venv_dir/bin/pip" install --quiet --upgrade "fastmcp==3.4.7" -e "${SCRIPT_DIR}[mcp]"; then
-        echo "Warning: failed to install the host assistant into $venv_dir."
-        return 0
+        # `coderunner sandbox reset` and the keeper run this with --no-assistant to create the VM again, offline too:
+        # what they asked for is the sandbox, and the coderunner they run from is still there.
+        if [ "$ASSISTANT" = "0" ] && [ -x "$venv_dir/bin/coderunner" ]; then
+            echo "⚠️  Could not update the coderunner CLI in $venv_dir (pip failed above); this keeps the one already installed."
+            return 0
+        fi
+        host_runtime_failed "could not install it into $venv_dir (pip failed above)" "Fix the error above. $again"
+        return 1
     fi
     bin="$HOME/.local/bin"
     mkdir -p "$bin"
@@ -1004,8 +1025,8 @@ setup_host_runtime() {
 
     if [ "$SEARCH" = "1" ]; then
         if ! "$venv_dir/bin/coderunner" setup --search --no-voice; then
-            echo "⚠️  Search setup did not finish. Fix the issue above and run: coderunner setup --search"
-            return 0
+            host_runtime_failed "its setup did not finish" "Fix the issue above and run: $cr setup --search"
+            return 1
         fi
         if "$venv_dir/bin/coderunner" service install; then
             echo "✅ CodeRunner installed as a login service (search mode)."
@@ -1035,7 +1056,11 @@ setup_host_runtime() {
         setup_args=(setup --network "$NETWORK_MODE")
         [ -n "$MODEL" ] && setup_args+=(--model "$MODEL")
     fi
+    # A setup that did not finish still gets the login service, the next steps and the app (whose first run can
+    # finish it), and fails the install at the end.
+    local setup_failed=0
     if ! "$venv_dir/bin/coderunner" "${setup_args[@]}"; then
+        setup_failed=1
         echo "⚠️  Setup did not finish. Fix the issue above and run: coderunner setup"
     fi
     # The service goes in before the app opens: it starts the daemon, and the app's own `coderunner up` waits for
@@ -1053,20 +1078,26 @@ setup_host_runtime() {
     echo "  $cr status                   check the sandbox, model and daemon"
     echo "  $cr remote enable            reach it privately from your phone over Tailscale"
     echo "  See ASSISTANT.md for channels, connectors and the safety model."
-    [ "$place" = "app" ] || return 0
-
-    # A reinstall over a home with a model already set up opens straight to the app, hence "if it shows".
-    echo
-    if [ "$OPEN_APP" = "0" ]; then
-        echo "Open the app with: $cr app"
-        echo "If it shows Set up your assistant, choose Download and set up to finish."
-    elif "$venv_dir/bin/coderunner" app; then
-        echo "The app is open. If it shows Set up your assistant, choose Download and set up to finish."
-    else
-        # The install itself is done; only the window did not open (Electron could not be fetched, say).
-        echo "⚠️  The app did not open. Try again with: $cr app"
-        echo "   Or set up the model in this terminal instead: $cr setup"
+    if [ "$place" = "app" ]; then
+        # A reinstall over a home with a model already set up opens straight to the app, hence "if it shows".
+        echo
+        if [ "$OPEN_APP" = "0" ]; then
+            echo "Open the app with: $cr app"
+            echo "If it shows Set up your assistant, choose Download and set up to finish."
+        elif "$venv_dir/bin/coderunner" app; then
+            echo "The app is open. If it shows Set up your assistant, choose Download and set up to finish."
+        else
+            # The install itself is done; only the window did not open (Electron could not be fetched, say).
+            echo "⚠️  The app did not open. Try again with: $cr app"
+            echo "   Or set up the model in this terminal instead: $cr setup"
+        fi
     fi
+    if [ "$setup_failed" = "1" ]; then
+        echo
+        host_runtime_failed "its setup did not finish" "Fix the issue above and run: $cr setup"
+        return 1
+    fi
+    return 0
 }
 
 if [ "$SEARCH" = "1" ]; then

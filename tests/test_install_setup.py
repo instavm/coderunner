@@ -114,6 +114,67 @@ class HostRuntimeTests(unittest.TestCase):
         self.assertEqual(calls, ["setup --network default", "service install"])
 
 
+class HostRuntimeFailureTests(unittest.TestCase):
+    """A step of the host runtime that fails ends the install with a non-zero exit that names it."""
+
+    def run_it(self, *args: str, python: bool = False, venv: bool = False, pip: bool = True,
+               setup: bool = True) -> subprocess.CompletedProcess:
+        home = pathlib.Path(tempfile.mkdtemp())
+        crhome = home / ".coderunner"
+        bin_ = crhome / "venv" / "bin"
+        bin_.mkdir(parents=True)
+        if venv:                    # a venv from an earlier install, with its coderunner
+            (bin_ / "python").write_text("#!/bin/sh\nexit 0\n")
+            (bin_ / "coderunner").write_text(f"#!/bin/sh\n[ \"$1\" = setup ] && exit {0 if setup else 1}\nexit 0\n")
+        (bin_ / "pip").write_text(f"#!/bin/sh\nexit {0 if pip else 1}\n")
+        for path in bin_.iterdir():
+            path.chmod(0o755)
+        fake_python = home / "python3.12"
+        fake_python.write_text(f"#!/bin/sh\nmkdir -p {bin_} && exit 0\n")
+        fake_python.chmod(0o755)
+        names = ("setup_place", "check_ollama_version", "host_runtime_failed", "setup_host_runtime")
+        found = f"echo {fake_python}" if python else "return 1"
+        script = (f'{OPTIONS}\nSCRIPT_DIR={ROOT}\nCODERUNNER_HOME={crhome}\nOSTYPE=darwin25\n'
+                  f'[ "$SEARCH" = 1 ] && ASSISTANT=1\n'
+                  f"find_python() {{ {found}; }}\nfetch_python() {{ return 1; }}\n"
+                  + "\n".join(function(n) for n in names if f"{n}() {{" in INSTALL)
+                  + "\nsetup_host_runtime\n")
+        return bash(script, *args, env={"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/bin:/bin"})
+
+    def test_search_mode_without_python_installed_nothing_and_says_so(self):
+        done = self.run_it("--search")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("sandbox is ready", done.stdout)
+        self.assertIn("Python 3.10 or later", done.stdout)
+
+    def test_the_default_mode_without_python_has_a_sandbox_but_no_assistant(self):
+        done = self.run_it()
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("The sandbox is ready, but the assistant is not", done.stdout)
+
+    def test_a_venv_that_cannot_be_made_or_a_failed_pip_install_fail_the_install(self):
+        done = self.run_it(python=True, pip=False)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("could not install it into", done.stdout)
+        done = self.run_it("--no-assistant", python=True, pip=False)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("the coderunner CLI is not", done.stdout)
+
+    def test_no_assistant_keeps_a_coderunner_already_installed_when_pip_cannot_refresh_it(self):
+        # `coderunner sandbox reset` and the keeper run the installer with --no-assistant, offline too.
+        done = self.run_it("--no-assistant", venv=True, pip=False)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("keeps the one already installed", done.stdout)
+
+    def test_search_or_assistant_setup_that_does_not_finish_fails_the_install(self):
+        done = self.run_it("--search", venv=True, setup=False)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("coderunner setup --search", done.stdout)
+        done = self.run_it("--no-open", venv=True, setup=False)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("coderunner setup", done.stdout)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
