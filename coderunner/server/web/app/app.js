@@ -2262,7 +2262,9 @@ async function loadModels() {
     const avatar = el("span", `side-avatar ${kind}`);
     avatar.appendChild(el("i", "side-avatar-dot"));
     const shortName = server ? modelName(remote.model) : remote ? modelName(remote.model) : modelName(models.chat) || "Local";
-    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : "On this Mac";
+    // A 16 GB Mac that started short of memory runs its smaller model: said under its name, with why on hover.
+    const short = !remote && !elsewhere && models.low_memory;
+    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : short ? "While memory is short" : "On this Mac";
     const textCol = el("span", "side-models-text");
     textCol.append(el("span", "side-models-name", shortName), el("span", "side-models-sub", whereText));
     leadWrap.append(avatar, textCol);
@@ -2272,7 +2274,9 @@ async function loadModels() {
     line.append(leadWrap, chev);
     line.title = (server ? `Requests go to your server at ${remote.host}. ` :
       elsewhere ? `Requests go to your server at ${elsewhere}. ` :
-      remote ? "Requests go to Anthropic (not private). " : "Local on this computer. ") + "Click for Models and Settings.";
+      remote ? "Requests go to Anthropic (not private). " :
+      short ? "Local on this computer. The larger model loads at a start with more memory free. " :
+      "Local on this computer. ") + "Click for Models and Settings.";
     if ($("quickModelBtn")) {
       $("quickModelBtn").replaceChildren(el("span", "", shortName), icon("M7 10l5 5l5-5"));
     }
