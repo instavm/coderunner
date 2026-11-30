@@ -541,6 +541,16 @@ class AppBrowserSwitchTests(unittest.TestCase):
             daemon = Daemon(Config({**base, "browser": {"mode": "computer"}}))     # CI runs it on Linux and macOS
             self.assertIsInstance(daemon.svc.browser, BrowserSwitch)
             self.assertIsInstance(daemon.svc.app_browser, AppBridge)
+            # A home whose sandbox is installed browses there, whatever mode an install left or a page chose:
+            # never in a Chrome of this machine. Without a sandbox (search mode) the mode stays.
+            from coderunner.sandbox.drivers import DockerDriver
+            for status, mode, expected in (("running", "dedicated", "computer"), ("exited", "chrome", "computer"),
+                                           ("missing", "dedicated", "dedicated")):
+                with self.subTest(status=status, mode=mode), \
+                        mock.patch.object(DockerDriver, "status", return_value=status):
+                    started = Daemon(Config({**base, "browser": {"mode": mode}}))
+                    self.assertEqual(started.config.get("browser.mode"), expected)
+                    self.assertEqual(isinstance(started.svc.browser, BrowserSwitch), expected == "computer")
             off = Daemon(Config({**base, "browser": {"mode": "computer", "mac_switch": False}}))
             self.assertNotIsInstance(off.svc.browser, BrowserSwitch)
             self.assertIsNone(off.svc.app_browser)

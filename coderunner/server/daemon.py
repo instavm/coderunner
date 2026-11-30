@@ -306,6 +306,29 @@ class Daemon:
         idle = mac_idle_seconds()
         return idle is not None and idle >= Keeper.OWNER_AWAY_S
 
+    def _browse_on_the_sandbox(self, driver, audit) -> None:
+        """A home with CodeRunner's sandbox browses only in the sandbox's Chrome, and in the app's own browser for a
+        site that blocks it: never in a browser of the owner's machine. The mode became "computer" only when the
+        keeper installed the desktop into a sandbox without one; an image built with it (every install since the
+        desktop went into the Dockerfile) kept the default "dedicated", so on a Linux PC each task opened a Chrome
+        window of its own beside the app, and a blocked site never went on in the app's browser (the switch is
+        only made in "computer" mode). The owner's Chrome ("chrome", the extension) and a Chrome of the
+        assistant's own ("dedicated") remain only for a home without a sandbox."""
+        if (self.config.get("browser.mode") or "dedicated") == "computer":
+            return
+        if getattr(driver, "name", "") not in ("apple", "docker"):
+            return
+        try:
+            status = driver.status()
+        except Exception:
+            return
+        if status in ("missing", "unavailable", "service-stopped", "unknown", ""):
+            return                                  # no sandbox installed (search mode), or its service is down
+        self.config.set("browser.mode", "computer")
+        with contextlib.suppress(OSError):
+            self.config.save()
+        audit.write("browser.mode_default", mode="computer", sandbox=status)
+
     def _computer_mode(self) -> None:
         """The keeper gave the sandbox its desktop and moved the assistant's browser there."""
         self.svc.browser.restart = self._restart_vm_browser
@@ -428,6 +451,7 @@ class Daemon:
         self.driver = driver
         url = self.config.get("sandbox.url") or driver.default_url()
         svc.sandbox = SandboxClient(url, paths.api_token())
+        self._browse_on_the_sandbox(driver, audit)
 
         from ..browser import BrowserBroker
         if os.name == "posix":

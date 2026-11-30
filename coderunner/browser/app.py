@@ -32,7 +32,6 @@ import tempfile
 from typing import Any
 
 from ..core import paths
-from . import launcher as host_launcher
 from .cdp import CDPError
 from .extension import ChromeBridge, ExtensionLauncher, ExtensionProcess
 
@@ -172,11 +171,13 @@ class AppLauncher(ExtensionLauncher):
 
 
 class MacLauncher:
-    """The Mac browser for a blocked site: the app's browser when the app is open, else a Chrome window of the
-    assistant's own profile (launcher.py). A Chrome window was preferred to giving up to a hand-off: the task
-    goes on, on as honest a Mac browser, and the owner already said yes to their Mac."""
+    """The browser on this computer for a blocked site: the app's own browser, never one of the owner's. Without
+    the app open there is none, and the switch hands the step to the owner in the sandbox's browser instead. A
+    Chrome window of the assistant's own profile used to stand in for it; on a Linux PC that put a Chrome
+    window beside the app for every blocked site, while CodeRunner ships a browser of its own and one in the
+    sandbox. `fallback` is kept for a launcher a test passes."""
 
-    def __init__(self, bridge: AppBridge | None, fallback=host_launcher):
+    def __init__(self, bridge: AppBridge | None, fallback=None):
         self.app = AppLauncher(bridge) if bridge is not None else None
         self.fallback = fallback
         self._used: Any = None
@@ -185,22 +186,27 @@ class MacLauncher:
         return self.app is not None and self.app.bridge.connected()
 
     def using_fallback(self) -> bool:
-        return self._used is self.fallback
+        return self.fallback is not None and self._used is self.fallback
 
     def available(self, config) -> bool:
-        return self.app_open() or bool(self.fallback.find_browser(config))
+        return self.app_open() or (self.fallback is not None and bool(self.fallback.find_browser(config)))
 
     def find_browser(self, config) -> str | None:
-        return EXECUTABLE if self.app_open() else self.fallback.find_browser(config)
+        if self.app_open() or self.fallback is None:
+            return EXECUTABLE if self.app is not None else None
+        return self.fallback.find_browser(config)
 
     async def launch(self, executable: str, profile_dir, headless: bool = False):
-        if executable == EXECUTABLE and self.app is not None:
+        if self.app is not None and (executable == EXECUTABLE or self.fallback is None):
             self._used = self.app
-            return await self.app.launch(executable, profile_dir, headless)
+            return await self.app.launch(executable, profile_dir, headless)   # waits for the app, else NOT_OPEN
+        if self.fallback is None:
+            raise CDPError(NOT_OPEN)
         self._used = self.fallback
-        return await self.fallback.launch(executable, profile_dir, False)    # a window the owner can see
+        return await self.fallback.launch(executable, profile_dir, False)
 
     def terminate(self, process) -> None:
-        used = self._used or self.fallback
+        used = self._used or self.app or self.fallback
         self._used = None
-        used.terminate(process)
+        if used is not None:
+            used.terminate(process)

@@ -720,7 +720,9 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       ["dedicated", "Separate Chrome window", `Clean Chrome profile on ${thisMachine()} with no shared logins or cookies.`],
     ];
     const modeRows = [];
-    for (const [key, label, desc] of modes) {
+    // With the sandbox installed the assistant browses only there and in the app's own browser (the daemon keeps
+    // the mode "computer"): a browser of this machine is not offered.
+    for (const [key, label, desc] of data.mode === "computer" ? modes.slice(0, 1) : modes) {
       const radio = el("input", "set-radio");
       radio.type = "radio"; radio.name = "browser_mode"; radio.checked = data.mode === key;
       const pick = async () => {

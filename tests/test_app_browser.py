@@ -204,7 +204,16 @@ class BridgeTests(HomeCase):
             serving.cancel()
             app.writer.close()
 
-    async def test_without_the_app_the_mac_browser_is_a_chrome_window_of_its_own(self):
+    async def test_without_the_app_there_is_no_browser_on_this_computer_and_no_chrome_window(self):
+        # A Chrome window stood in for the app's browser; on a Linux PC it opened beside the app for every
+        # blocked site. Now the switch hands the step to the owner in the sandbox's browser.
+        launcher = MacLauncher(self.bridge)
+        self.assertFalse(launcher.app_open())
+        self.assertFalse(launcher.available(Config({})))
+        self.assertEqual(launcher.find_browser(Config({})), app_browser.EXECUTABLE)
+        self.assertFalse(launcher.using_fallback())
+
+    async def test_a_launcher_given_as_fallback_still_stands_in(self):
         fallback = mock.Mock(find_browser=lambda config: "/Applications/Google Chrome.app/x")
         launcher = MacLauncher(self.bridge, fallback=fallback)
         self.assertFalse(launcher.app_open())
