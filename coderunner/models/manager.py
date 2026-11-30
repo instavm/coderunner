@@ -37,6 +37,8 @@ SLOWER_THAN_ESTIMATED = 1.5     # measured step time / estimate past which setup
 MIN_FREE_GB = 5.0           # disk kept free by downloads unless files.min_free_gb says otherwise
 MEMORY_MARGIN_GB = 1.0      # memory left free beside a model that loads: with 8.8 GB free, a 9.7 GB model swapped
 LOCAL = ("ollama", "llama.cpp", "prism")
+# True of `coderunner setup`; the app, which does not fetch a model it did not show, leaves this note out.
+DISK_NOTE = "setup uses the best model that fits the disk"
 
 
 def _is_managed_local(rt: Runtime | None) -> bool:
@@ -173,29 +175,41 @@ RUNTIME_GB = {"ollama-darwin.tgz": 0.17, "ollama-linux-amd64.tar.zst": 1.44, "ol
 
 def downloads(config, planned: dict, hw: hardware.Hardware | None = None) -> list[dict]:
     """What setup still has to fetch for this plan, as [{"what", "gb"}]: runtimes that are not here, then the
-    assistant's model, the embedding builds and the decision model. gb is None where the catalog has no size
+    assistant's model, the model it falls back to when memory is short, the embedding builds and the decision
+    model. gb is None where the catalog has no size
     (a discovered model's is in its reasons)."""
     from . import coreml
     hw = _hardware(config, hw)
     found: list[dict] = []
     ollama = OllamaRuntime(config)
     name = (planned.get("model") or {}).get("runtime") or ""
-    uses_ollama = name == "ollama" or planned.get("embedding") or planned.get("decision")
+    judge_on = (planned.get("decision") or {}).get("runtime") or ""
+    # Only what setup runs on Ollama: on 24 GB+ Macs the decision model is a llama.cpp judge (_setup_decision),
+    # and the first screen listed an Ollama download that setup never made.
+    uses_ollama = name == "ollama" or planned.get("embedding") or judge_on == "ollama"
     if uses_ollama and (ollama.binary() is None or ollama.outdated()) and ollama.can_install():
         found.append({"what": f"Ollama {ollama.RELEASE}", "gb": RUNTIME_GB.get(ollama.build()[0])})
     mlx = MLXRuntime(config)
-    local = {"ollama": ollama, "llama.cpp": LlamaCppRuntime(config, hw=hw), "prism": PrismRuntime(config, hw=hw),
+    llama = LlamaCppRuntime(config, hw=hw)
+    local = {"ollama": ollama, "llama.cpp": llama, "prism": PrismRuntime(config, hw=hw),
              **({"mlx": mlx} if mlx.managed() else {})}
-    if name in ("llama.cpp", "prism") and local[name].binary() is None:
-        found.append({"what": "llama.cpp" if name == "llama.cpp" else "Prism's llama.cpp build", "gb": RUNTIME_GB[name]})
+    # Setup installs llama.cpp's pinned build wherever CodeRunner has none of its own (LlamaCppRuntime.ensure_build),
+    # even with a llama-server on PATH; the judge runs on that build too.
+    if (name == "llama.cpp" or judge_on == "llama.cpp") and not llama.own_build() \
+            and (llama.can_install() or llama.binary() is None):
+        found.append({"what": "llama.cpp", "gb": RUNTIME_GB["llama.cpp"]})
+    if name == "prism" and local["prism"].binary() is None:
+        found.append({"what": "Prism's llama.cpp build", "gb": RUNTIME_GB["prism"]})
     elif name == "mlx" and mlx.managed() and mlx.python() is None:
         found.append({"what": "MLX runtime (mlx-lm)", "gb": RUNTIME_GB["mlx"]})
-    for role, key in (("assistant model", "model"), ("embedding model (Ollama)", "embedding"),
-                      ("decision model", "decision")):
+    for role, key in (("assistant model", "model"), ("low-memory model", "low_memory"),
+                      ("embedding model (Ollama)", "embedding"), ("decision model", "decision")):
         cand = planned.get(key)
         if not cand:
             continue
         rt = local.get(cand.get("runtime") or "ollama", ollama)
+        if key == "decision" and rt.name == "llama.cpp":
+            rt = JudgeRuntime(config)               # its own state file (judge.json), as _setup_decision uses
         try:
             entry = catalog.lookup(cand["id"], hw=hw, config=config, runtime=rt.name)
         except KeyError:
@@ -231,12 +245,15 @@ def _embedding_download_gb(config, hw, embedder: Runtime | None) -> float:
 
 
 def _prism(config, hw: hardware.Hardware, rt: Runtime | None) -> PrismRuntime | None:
-    """Prism ML's llama.cpp build as a second runtime to rank models with, for ternary Bonsai models,
-    when this platform has a build and the owner has not pinned another runtime."""
+    """Prism ML's llama.cpp build as a second runtime to rank models with, for ternary Bonsai models, only when
+    the owner asked for it: its build is installed already, or models.prism is on. Offered wherever a build could
+    be downloaded, it became a 16 GB Mac's default at about 32 s a step; one runtime on Apple silicon is
+    CodeRunner's own llama.cpp. `--runtime prism` still works: it goes through _runtime, not here."""
     if (rt is not None and rt.name == "prism") or _pinned(config) is not None:
         return None
     prism = PrismRuntime(config, hw=hw)
-    return prism if prism.available() else None
+    wanted = prism.binary() is not None or bool(config.get("models.prism", False))
+    return prism if wanted and prism.available() else None
 
 
 def _chat_on_llama(hw) -> bool:
@@ -348,7 +365,18 @@ def _ranked(hw, config, rt: Runtime | None, prism: Runtime | None, extra: list[d
         found.append(cand)
     measured = _measured(hw)
     found = [_with_measured(c, measured, rt.name if rt else None) for c in found]
-    return sorted((c for c in found if c["ok"]), key=fit._order) + [c for c in found if not c["ok"]]
+    # A discovered model leads only once sample tasks have run it here; until then it ranks after every viable
+    # catalog model. Untested, Ornith 1.5 35B-A3B became a 32 GB Mac's default and "Sentiment Analysis 7B"
+    # an 18 GB Mac's Fast preset.
+    viable = sorted((c for c in found if c["ok"]), key=lambda c: (fit.untested(c), *fit._order(c)))
+    return fit.tier_default_first(hw, viable) + [c for c in found if not c["ok"]]
+
+
+def _low_memory(hw, viable: list[dict], chosen: dict | None, rt: Runtime | None) -> dict | None:
+    """The model set up beside the tier's default to load when memory is short at a start (fit.tier_low_memory),
+    where CodeRunner runs the llama.cpp server that has to choose between them."""
+    return fit.tier_low_memory(hw, viable, chosen) if rt is not None and rt.name == "llama.cpp" \
+        and _is_managed_local(rt) else None
 
 
 def _entry(model_id: str, extra: list[dict], hw=None, config=None, runtime: str | None = None) -> dict:
@@ -365,7 +393,7 @@ class Endpoint:
 
 
 def _hardware(config, hw: hardware.Hardware | None) -> hardware.Hardware:
-    hw = hw or hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+    hw = hw or hardware.detect(config=config)
     from . import probe
     hw = probe.apply(hw, probe.load(hw))          # cached Tier 0 GPU/ANE probe (no-op if not run yet)
     if not hw.measured:
@@ -434,8 +462,8 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         entry = _entry(chosen["id"], extra) if local else None
         need = _download_gb(entry, chosen, chosen_on) if local and not chosen_on.installed(entry) else 0.0
         if need > room:
-            notes.append(f"{chosen['id']} is {_no_room(config, need)}: setup uses the best model that fits the "
-                         "disk, so free some space first for this one.")
+            notes.append(f"{chosen['id']} is {_no_room(config, need)}: {DISK_NOTE}, so free some space first "
+                         "for this one.")
     if chosen is None:
         notes.append(f"No chat model of at least {fit.MIN_CHAT_PARAMS_B:.0f}B parameters fits the "
                      f"{hw.budget_gb:.1f} GB budget. Free memory, lower sandbox.memory_gb, or point "
@@ -451,7 +479,8 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
                                          budget_gb=hardware.apple_budget(hw.ram_gb, limit, hw.sandbox_memory_gb))
             bigger = _discovered(config, raised, rt, llama=llama) if runtime is None else []    # builds that now fit
             better = max((c for c in _ranked(raised, config, rt, prism, bigger, llama)
-                          if c["ok"] and c["step_s"] <= fit.MAX_STEP_S and c["ctx"] >= fit.MIN_AGENT_CTX
+                          if c["ok"] and not fit.untested(c) and c["step_s"] <= fit.MAX_STEP_S
+                          and c["ctx"] >= fit.MIN_AGENT_CTX
                           and fit.utility(c) > fit.utility(chosen) + WORTH_A_NOTE), key=fit.utility, default=None)
             if better:
                 limit_mb = int(limit * 1024)
@@ -466,7 +495,7 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         # Mixture-of-experts models with their experts in system RAM, which only llama.cpp does.
         unserved += [{**c, "missing_runtime": True}
                      for c in fit.recommend(hw, config, "chat", "llama.cpp") if c.get("offload")]
-    missing = max((c for c in unserved if c["step_s"] <= fit.MAX_STEP_S and c["fit"] != "no"
+    missing = max((c for c in unserved if c["step_s"] <= fit.MAX_STEP_S and c["fit"] != "no" and not fit.untested(c)
                    and (chosen is None or fit.utility(c) > fit.utility(chosen) + WORTH_A_NOTE)),
                   key=fit.utility, default=None)
     if missing:
@@ -477,7 +506,10 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         chosen_rt = prism
     elif chosen and chosen.get("runtime") == "llama.cpp" and llama is not None:
         chosen_rt = llama
-    ollama = art == "ollama" or (chosen_rt is not rt and OllamaRuntime(config).available())
+    low = _low_memory(hw, viable, chosen, chosen_rt)
+    # Setup embeds and judges through Ollama only when the main runtime is Ollama (see setup's embedder and
+    # judge_rt); an Ollama that merely happens to be installed planned a download setup never made.
+    ollama = art == "ollama"
     embedder = next(iter(fit.recommend(hw, config, "embedding", "ollama")), None) if ollama else None
     judge_rt = "ollama" if ollama else ("llama.cpp" if chosen_rt and chosen_rt.name in ("llama.cpp", "prism") else None)
     judge = decision_pick(hw, config, chosen["need_gb"] + (embedder or {}).get("need_gb", 0.0), runtime=judge_rt) \
@@ -488,6 +520,8 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         "tier": hardware.ram_tier(hw.ram_gb) if hw.gpu == "apple" and hw.ram_gb else None,
         "runtime": chosen_rt.describe() if chosen_rt else None,
         "model": chosen,
+        "low_memory": low and {"id": low["id"], "name": pretty(low["id"]), "ctx": low["ctx"], "need_gb": low["need_gb"],
+                               "runtime": low["runtime"], "vision": low["vision"]},
         "presets": fit.presets(hw, viable),
         "alternatives": viable[1:6],
         "rejected": [c for c in candidates if not c["ok"]],
@@ -687,6 +721,19 @@ def _memory_short(cand: dict, hw, rt: Runtime) -> tuple[float, float] | None:
     return need, free
 
 
+def _text_only(entry: dict, cand: dict) -> dict:
+    """The entry without its vision role when the plan left its projector out (it does not fit)."""
+    if cand.get("vision") or "vision" not in entry.get("roles", []):
+        return entry
+    return {**entry, "roles": [r for r in entry["roles"] if r != "vision"]}
+
+
+def _llama_flags(cand: dict, hw) -> dict:
+    """How CodeRunner's llama.cpp loads a model, the same at setup and at every start (chat_for_start)."""
+    return {"kv_q8": bool(cand.get("ctx", 0) >= 65536 or cand.get("fit") == "tight"),
+            "no_mmap": bool(hw.gpu == "apple" and hw.ram_gb >= 64 and cand.get("fit") == "good")}
+
+
 def _free_gpu(config, keep: Runtime) -> None:
     """Unload the model the assistant used so far before another one loads: two models at once froze an 18 GB
     Mac twice. Ollama keeps its other models (embeddings); a llama.cpp server of another runtime stops (its own
@@ -769,6 +816,10 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
         queue = [c for c in _ranked(hw, config, rt, prism, extra, llama) if c["ok"]]
         if not queue:
             return {"ok": False, "error": plan(config, hw, rt)["notes"][-1]}
+    # A 16 GB Mac's default comes with a smaller model, fetched with it and loaded instead whenever too little
+    # memory is free for the default (chat_for_start); a model the owner named comes alone.
+    low = None if model_id else \
+        _low_memory(hw, queue, queue[0], llama if queue[0].get("runtime") == "llama.cpp" and llama is not None else rt)
 
     attempts = []
     main = rt
@@ -782,10 +833,10 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
             rt = llama
         else:
             rt = main
-        entry = _entry(cand["id"], extra)
+        entry = _text_only(_entry(cand["id"], extra), cand)          # its projector does not fit
         tried += 1
-        if not cand.get("vision") and "vision" in entry.get("roles", []):
-            entry = {**entry, "roles": [r for r in entry["roles"] if r != "vision"]}    # projector does not fit
+        pair = low if index == 0 else None              # the model loaded instead when memory is short
+        low_entry = _text_only(_entry(pair["id"], extra), pair) if pair else None
         try:
             verdict, why, link = _license_gate(entry, rt, config, accept_license, hub)
         except HubError as exc:                 # Hugging Face out of reach, or limiting this connection
@@ -801,16 +852,17 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
             progress(f"skipping {entry['id']}: {why}")
             continue
         progress(f"{entry['id']} via {rt.name}: {'; '.join(cand['reasons'][:3])}")
-        pulled = False
+        pulled = low_pulled = loading_low = False
         try:
             if rt.name == "ollama":
                 rt.start()  # the Ollama API does the pulling
-            if not rt.installed(entry):
+            missing = [(e, c) for e, c in ((entry, cand), (low_entry, pair)) if e is not None and not rt.installed(e)]
+            if missing:
                 # A download that would fill the disk is not started; the next model that fits is tried (a first
                 # run on an 18 GB Mac fetches 11 GB, and the Mac this was measured on had 11.4 GB free).
                 if others is None:
                     others = _embedding_download_gb(config, hw, main) if embedding else 0.0
-                need = _download_gb(entry, cand, rt) + others
+                need = sum(_download_gb(e, c, rt) for e, c in missing) + others
                 short = _no_room(config, need)
                 if not other_downloads and (attempts or too_big):
                     # An attempt that ran its checks and failed them carries no error of its own.
@@ -830,10 +882,12 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                     continue
                 progress(f"{entry['id']}: {need:.1f} GB to download with its embedding models, "
                          f"{_room_gb(config)[1]:.1f} GB free")
-                rt.pull(entry, progress)
+                for e, _ in missing:
+                    rt.pull(e, progress)
                 # Only a finished download is deleted when the model is then rejected: an interrupted one
                 # stays, so running setup again resumes it (7 GB over a flaky connection).
-                pulled = True
+                pulled = any(e is entry for e, _ in missing)
+                low_pulled = any(e is low_entry for e, _ in missing)
             built = rt.build_format(entry)
             if built not in (None, "gguf"):
                 # Ollama's plain tags became MLX builds on Apple silicon: qwen3.5:9b took 16.3 GB on an 18 GB
@@ -843,7 +897,14 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                                    "its memory was planned for")
             _free_gpu(config, rt)
             short = _memory_short(cand, hw, rt)
-            if short and model_id and insist:
+            load_entry, load_cand = entry, cand
+            if short and pair:
+                # Set up for the machine, used when there is room: this run loads the smaller model, and every
+                # start looks again (chat_for_start).
+                load_entry, load_cand, loading_low = low_entry, pair, True
+                progress(f"{entry['id']} needs {short[0]:.1f} GB of memory and {short[1]:.1f} GB is free right now; "
+                         f"using {pair['id']} until there is room")
+            elif short and model_id and insist:
                 progress(f"warning: {entry['id']} needs {short[0]:.1f} GB of memory and {short[1]:.1f} GB is free "
                          "right now; loading it anyway because it was requested")
             elif short:
@@ -869,58 +930,68 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                                  "is free. Close some apps and try again"
                                  + (f", or use {pretty(smaller)} (--model {smaller})." if smaller else ".")}
             if isinstance(rt, LlamaCppRuntime) and not isinstance(rt, PrismRuntime):
-                use_no_mmap = bool(hw.gpu == "apple" and hw.ram_gb >= 64 and cand.get("fit") == "good")
-                use_kv_q8 = bool(cand.get("ctx", 0) >= 65536 or cand.get("fit") == "tight")
-                model = rt.prepare(entry, cand["ctx"], offload=bool(cand.get("offload")),
-                                   kv_q8=use_kv_q8, no_mmap=use_no_mmap)
+                if not pulled:
+                    rt.ensure_build(progress)       # weights already here: the pinned build still replaces PATH's
+                model = rt.prepare(load_entry, load_cand["ctx"], offload=bool(load_cand.get("offload")),
+                                   **_llama_flags(load_cand, hw))
             else:
-                model = rt.prepare(entry, cand["ctx"], offload=True) if cand.get("offload") else \
-                    rt.prepare(entry, cand["ctx"])
-            progress(f"loading {entry['id']} into memory")
+                model = rt.prepare(load_entry, load_cand["ctx"], offload=True) if load_cand.get("offload") else \
+                    rt.prepare(load_entry, load_cand["ctx"])
+            progress(f"loading {load_entry['id']} into memory")
             try:
                 rt.start()
             except Exception as exc:
                 # A server that does not come up says nothing about the model: it may be short of memory right
                 # now, or have been given an argument it does not take (--no-mmap, once, on a build that calls
                 # it --load-mode; setup then deleted 7.6 GB that had taken two hours to fetch). The weights stay.
-                attempts.append({"model": entry["id"], "error": str(exc)})
-                progress(f"{entry['id']} did not start: {exc}; its download is kept")
+                attempts.append({"model": load_entry["id"], "error": str(exc)})
+                progress(f"{load_entry['id']} did not start: {exc}; its download is kept")
                 continue
-            vision = rt.vision(entry, model)
+            vision = rt.vision(load_entry, model)
             progress(f"smoke testing {model}{' with vision' if vision else ''}")
             result = _run_async(smoke(rt.base_url, model, vision=vision, api_key=rt.api_key))
         except Exception as exc:
             attempts.append({"model": entry["id"], "error": str(exc)})
             progress(f"{entry['id']} failed: {exc}")
-            _discard(rt, entry, pulled, progress)
+            if loading_low:         # the default's weights are never deleted because this run used the smaller model
+                _discard(rt, low_entry, low_pulled, progress)
+            else:
+                _discard(rt, entry, pulled, progress)
             continue
-        attempts.append({"model": entry["id"], "smoke": result})
+        attempts.append({"model": load_entry["id"], "smoke": result})
         for check in result["checks"]:
             progress(f"  {'pass' if check['passed'] else 'FAIL'} {check['name']}: {check['detail']} ({check['seconds']}s)")
         if not all(c["passed"] for c in result["checks"] if c["name"] != "vision"):
-            progress(f"{entry['id']} failed the smoke test")
-            _discard(rt, entry, pulled, progress)
+            progress(f"{load_entry['id']} failed the smoke test")
+            if loading_low:
+                _discard(rt, low_entry, low_pulled, progress)
+            else:
+                _discard(rt, entry, pulled, progress)
             continue
         if vision and not result["passed"]:
             vision = False
             progress("vision check failed; continuing with text only")
-        speed = _measure(measure, rt, model, progress)
+        # The smaller model is not timed: what it measures would rank the default's place in the queue.
+        speed = None if loading_low else _measure(measure, rt, model, progress)
         if speed:
             attempts[-1]["speed"] = speed
             cal = bench.calibration(hw, entry, cand.get("runtime") or _artifact_runtime(rt), speed, cand["ctx"])
             bench.save(cal)
             progress(f"measured {speed['read_tok_s']:.0f} tok/s reading, {speed['gen_tok_s']:.1f} tok/s writing: "
                      f"{speed['step_s']:.0f} s per agent step (estimated {cand['step_s']:.0f} s)")
-            if not model_id and speed["step_s"] > SLOWER_THAN_ESTIMATED * cand["step_s"]:
+            if not model_id and pair is None and speed["step_s"] > SLOWER_THAN_ESTIMATED * cand["step_s"]:
                 # Slower here than the spec sheet said: rank the remaining candidates again with what was
-                # measured, and move on if one of them is now clearly better.
+                # measured, and move on if one of them is now clearly better. Not from a tier's own default with
+                # its low-memory model: those are the owner's choice for this kind of Mac.
                 measured = bench.apply(hw, cal)
                 now = fit.candidate(entry, measured, config, "chat", cand.get("runtime"))
                 # This model's own measurement, not the machine factors (which are kept within a range).
                 now.update(tok_s=speed["gen_tok_s"], read_tok_s=speed["read_tok_s"], step_s=speed["step_s"])
+                # Discovered models keep their place behind the catalog until sample tasks have run them.
+                untried = {c["id"] for c in queue[index + 1:] if fit.untested(c)}
                 rest = sorted((fit.candidate(_entry(c["id"], extra), measured, config, "chat", c.get("runtime"))
-                               for c in queue[index + 1:]), key=fit._order)
-                if rest and rest[0]["ok"] and fit._order(rest[0]) < fit._order(now) and (
+                               for c in queue[index + 1:]), key=lambda c: (c["id"] in untried, *fit._order(c)))
+                if rest and rest[0]["ok"] and rest[0]["id"] not in untried and fit._order(rest[0]) < fit._order(now) and (
                         now["step_s"] > fit.MAX_STEP_S or fit.utility(rest[0]) > fit.utility(now) + WORTH_A_NOTE):
                     progress(f"{entry['id']} is slower here than estimated; trying {rest[0]['id']}")
                     attempts[-1]["error"] = "slower on this machine than estimated"
@@ -928,12 +999,19 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                     _discard(rt, entry, pulled, progress)
                     continue
 
+        # The default is the assistant's model even in a run that loaded the smaller one beside it (its vision as
+        # planned, not yet checked); chat_for_start chooses between them at every start.
+        low_vision = vision if loading_low else bool(pair and pair.get("vision") and catalog.has_vision(low_entry, rt.name))
+        if loading_low:
+            model, vision = rt.model_id(entry), bool(cand.get("vision")) and catalog.has_vision(entry, rt.name)
         config.set("models.runtime", rt.name)
         config.set("models.runtime_pinned", runtime is not None)     # the owner's choice, kept by later plans
         config.set("models.base_url", rt.base_url)
         config.set("models.chat", model)
         config.set("models.vision", vision)
         config.set("models.context", cand["ctx"])
+        config.set("models.low_memory", {"for": entry["id"], "id": pair["id"], "chat": rt.model_id(low_entry),
+                                         "context": pair["ctx"], "vision": low_vision} if pair else {})
         if embedding:
             # Prism's build serves only the chat model; embeddings come from Ollama beside it.
             embedder = main if rt is not main and main is not None and main.name == "ollama" else rt
@@ -953,6 +1031,7 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                      f"{need - _room_gb(config)[0]:.1f} GB more, then run `coderunner models setup` to move to it")
         return {"ok": True, "runtime": rt.name, "base_url": rt.base_url, "model": model, "entry": entry["id"],
                 "ctx": cand["ctx"], "vision": vision, "embedding": config.get("models.embedding") or "",
+                "low_memory": pair and {"model": pair["id"], "in_use": loading_low},
                 "smoke": result, "attempts": attempts, "skipped_for_disk": [why for _, why in too_big]}
     if too_big and not any("smoke" in a for a in attempts):
         need, smallest = min(too_big)             # the least there is to free
@@ -1067,8 +1146,9 @@ DRIVER_CTX = 16384     # a driver keeps its last three screenshots (about 1,300 
 
 
 def _chat_need(config, hw) -> float | None:
-    """Memory the assistant's configured model needs (curated or discovered HF model)."""
-    alias = config.get("models.chat") or ""
+    """Memory the assistant's configured model needs (curated or discovered HF model): the one set up, not a
+    low-memory model a run uses in its place, since a driver or voice set up beside it is kept for good."""
+    alias = config.saved("models.chat") or ""
     model_id = alias.split(":")[0].removeprefix("coderunner-")
     runtime = config.get("models.runtime") or None
     rt_arg = None if runtime in ("auto", "openai") else runtime
@@ -1076,7 +1156,7 @@ def _chat_need(config, hw) -> float | None:
         entry = catalog.lookup(model_id, hw=hw, config=config, runtime=rt_arg)
     except KeyError:
         return None
-    return fit.estimate(entry, hw, ctx=int(config.get("models.context") or 32768), runtime=rt_arg)["need_gb"]
+    return fit.estimate(entry, hw, ctx=int(config.saved("models.context") or 32768), runtime=rt_arg)["need_gb"]
 
 
 def driver_pick(hw: hardware.Hardware, config, used_gb: float | None) -> dict | None:
@@ -1216,7 +1296,7 @@ def voice_omni_status(config) -> dict:
 
 def bench_here(config, model: str | None = None, measure=None, hw: hardware.Hardware | None = None) -> dict:
     """Time the configured model (or `model` on the configured runtime), save the calibration and re-plan."""
-    hw = hw or hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+    hw = hw or hardware.detect(config=config)
     ep = ensure_running(config)
     model = model or ep.model
     if not model or not ep.base_url:
@@ -1310,7 +1390,8 @@ def choices(config, hw: hardware.Hardware | None = None) -> list[dict]:
     if llama is not None:
         found += fit.recommend(hw, config, "chat", "llama.cpp", include_rejected=True)
     from . import remote
-    using = entry_id(config) if remote.active(config) is None else ""
+    # The model set up is the one marked: choosing it again would only set it up again, without its low-memory model.
+    using = entry_id(config, saved=True) if remote.active(config) is None else ""
     picked, seen = [], set()
     for small in (False, True):
         for cand in found:
@@ -1336,9 +1417,11 @@ def choices(config, hw: hardware.Hardware | None = None) -> list[dict]:
     return picked
 
 
-def entry_id(config) -> str:
-    """The catalog id of the configured chat model."""
-    return (config.get("models.chat") or "").split(":")[0].removeprefix("coderunner-")
+def entry_id(config, saved: bool = False) -> str:
+    """The catalog id of the chat model this run uses; with saved, of the one set up (they differ while a 16 GB
+    Mac runs its low-memory model, see chat_for_start)."""
+    chat = config.saved("models.chat") if saved else config.get("models.chat")
+    return (chat or "").split(":")[0].removeprefix("coderunner-")
 
 
 def endpoint(config) -> Endpoint:
@@ -1349,6 +1432,16 @@ def endpoint(config) -> Endpoint:
     api_key = os.environ.get("CODERUNNER_MODEL_API_KEY") or config.get("models.api_key") or ""
     return Endpoint(base_url=base_url.rstrip("/"), model=config.get("models.chat") or "", api_key=api_key,
                     vision=bool(config.get("models.vision")), embedding_model=config.get("models.embedding") or "")
+
+
+def local_chat(config) -> Runtime | None:
+    """The runtime ensure_running starts for the chat model, or None when there is none for it to start: no chat
+    model set up, remote mode, or an endpoint the owner runs themselves."""
+    from . import remote
+    if not config.get("models.chat") or remote.active(config) is not None:
+        return None
+    rt = choose_runtime(config)
+    return rt if _is_managed_local(rt) and rt.base_url.rstrip("/") == endpoint(config).base_url else None
 
 
 def restart(config) -> bool:
@@ -1420,3 +1513,79 @@ def ensure_running(config) -> Endpoint:
     if (config.get("models.embedding_url") or "").rstrip("/") == embedder.base_url and not embedder.running():
         embedder.start()            # it loads the model on the first request and releases it when idle
     return ep
+
+
+def _low_record(config) -> dict | None:
+    """models.low_memory when it belongs to the model set up and CodeRunner's llama.cpp serves both; else None."""
+    low = config.get("models.low_memory") or {}
+    if not isinstance(low, dict) or not low.get("id") or low.get("for") != entry_id(config, saved=True):
+        return None
+    if (config.saved("models.runtime") or "") != "llama.cpp":
+        return None
+    from . import remote
+    return low if remote.active(config) is None else None
+
+
+def _run_of(low: dict, config) -> dict:
+    return {"chat": low.get("chat") or "", "context": int(low.get("context") or config.saved("models.context") or 32768),
+            "vision": bool(low.get("vision")), "low_memory": True}
+
+
+def chat_for_start(config, hw: hardware.Hardware | None = None, free_gb: float | None = None) -> dict | None:
+    """Which model CodeRunner's llama.cpp server loads at this start, made ready for it, where setup left a
+    low-memory model beside the assistant's (models.low_memory, 16 GB Macs): the low-memory one when the
+    assistant's model needs more than is free now with MEMORY_MARGIN_GB beside it, else the assistant's, also when
+    free memory cannot be read. A server already running keeps what it has. Returns what this run uses
+    ({chat, context, vision, low_memory, need_gb, free_gb}); None where there is nothing to choose. Nothing is
+    saved: use_for_run points this process's settings at it."""
+    low = _low_record(config)
+    if low is None:
+        return None
+    hw = _hardware(config, hw)
+    rt = LlamaCppRuntime(config, hw=hw)
+    if rt.base_url.rstrip("/") != endpoint(config).base_url:
+        return None
+    try:
+        main = catalog.lookup(entry_id(config, saved=True), hw=hw, config=config, runtime="llama.cpp")
+        small = catalog.lookup(low["id"], hw=hw, config=config, runtime="llama.cpp")
+    except KeyError:
+        return None
+    ctx = int(config.saved("models.context") or 32768)
+    state = rt._state()
+    # What loads is what was downloaded: a projector on disk is loaded with the model whatever models.vision says.
+    def as_loaded(entry: dict) -> dict:
+        return _text_only(entry, {"vision": bool((state.get("models", {}).get(entry["id"]) or {}).get("mmproj"))})
+    main, small = as_loaded(main), as_loaded(small)
+    est = fit.estimate(main, hw, ctx, "llama.cpp")
+    need = est["need_gb"]
+    run = {"chat": config.saved("models.chat") or "", "context": ctx, "vision": bool(config.saved("models.vision")),
+           "low_memory": False}
+    if rt.running():
+        if (state.get("active") or {}).get("id") == low["id"]:
+            run = _run_of(low, config)
+        return {**run, "need_gb": need, "free_gb": None}
+    free = hardware.available_gb(hw.ram_gb) if free_gb is None else free_gb
+    if free is not None and need + MEMORY_MARGIN_GB > free and rt.installed(small):
+        run = _run_of(low, config)
+        small_est = fit.estimate(small, hw, run["context"], "llama.cpp")
+        rt.prepare(small, run["context"], offload=bool(small_est.get("offload")), **_llama_flags(small_est, hw))
+    else:
+        rt.prepare(main, ctx, offload=bool(est.get("offload")), **_llama_flags(est, hw))
+    return {**run, "need_gb": need, "free_gb": None if free is None else round(free, 2)}
+
+
+def chat_in_use(config) -> dict | None:
+    """chat_for_start's answer for a command run beside the daemon: the low-memory model when CodeRunner's llama.cpp
+    server has it loaded or made ready to load; None otherwise. Reads no memory and loads nothing."""
+    low = _low_record(config)
+    if low is None or (LlamaCppRuntime(config)._state().get("active") or {}).get("id") != low["id"]:
+        return None
+    return _run_of(low, config)
+
+
+def use_for_run(config, run: dict | None) -> None:
+    """Point this process's settings at the low-memory model for this run only (Config.run): every reader of
+    models.chat, models.context and models.vision sees the model the server has, and saving the config keeps the
+    model set up."""
+    if run and run.get("low_memory"):
+        config.run.update({"models.chat": run["chat"], "models.context": run["context"], "models.vision": run["vision"]})

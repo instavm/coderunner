@@ -123,13 +123,20 @@ def apple_budget(ram_gb: float, gpu_limit_gb: float, sandbox_gb: float, ane_gb: 
     return max(0.0, min(gpu_limit_gb, ram_gb - sandbox_gb - os_app_reserve_gb(ram_gb) - ane_gb))
 
 
+# Qwen3.5-4B (or its compact quant where the full one is tight) is the 8 GB default: on the six sample tasks it
+# passed 5 against Bonsai 2 4B's 2, and Bonsai sent a message on a draft-only request (29 Nov 2026). A 16 GB Mac
+# runs the same model when its memory is short.
+SMALL_MAC_CHAT = ("qwen3.5-4b", "qwen3.5-4b-compact")
+
 # Unified RAM tier profiles for Apple Silicon (8 GB through 512 GB).
 APPLE_TIERS: tuple[dict, ...] = (
-    # Qwen3.5-4B (or its compact quant where the full one is tight) is the 8 GB default: on the six sample tasks
-    # it passed 5 against Bonsai 2 4B's 2, and Bonsai sent a message on a draft-only request (29 Nov 2026).
     {"min_gb": 0,   "tier_gb": 8,   "label": "8 GB",   "target_ctx": 16384,  "parallel_tasks": 1, "sandbox_gb": 1.0, "sandbox_on_demand": True,  "driver_mode": "off",         "dedicated_judge": False, "dual_resident": False, "no_mmap": False,
-     "default_chat": ("qwen3.5-4b", "qwen3.5-4b-compact")},
-    {"min_gb": 14,  "tier_gb": 16,  "label": "16 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 1.5, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
+     "default_chat": SMALL_MAC_CHAT},
+    # Bonsai 2.5 27B (2-bit) at 32K on CodeRunner's llama.cpp, a tight fit here (9.7 of 10.7 GiB): the owner chose
+    # the stronger model over headroom (default_at_target), and every start checks what is free first and loads
+    # the low_memory model instead when the 27B would not fit (manager.chat_for_start).
+    {"min_gb": 14,  "tier_gb": 16,  "label": "16 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 1.5, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False,
+     "default_chat": ("bonsai-2.5-27b",), "default_at_target": True, "low_memory": SMALL_MAC_CHAT},
     {"min_gb": 17,  "tier_gb": 18,  "label": "18 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
     {"min_gb": 22,  "tier_gb": 24,  "label": "24 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": False, "no_mmap": False},
     {"min_gb": 30,  "tier_gb": 32,  "label": "32 GB",  "target_ctx": 65536,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": False, "no_mmap": False},
@@ -153,6 +160,33 @@ def ram_tier(ram_gb: float) -> dict:
     return dict(picked)
 
 
+SANDBOX_GB = 2.0             # sandbox.memory_gb's default (core/config.py)
+
+
+def sandbox_reserve_gb(config=None, ram_gb: float | None = None, apple: bool | None = None) -> float:
+    """GiB the memory budget keeps for the sandbox VM: sandbox.memory_gb, except that on Apple silicon the
+    default gives way to the RAM tier's own sandbox_gb where that is smaller. With the default 2 GB an 8 GB Mac
+    had 3.5 GiB left and rejected both Qwen3.5-4B builds its tier names; there the VM starts on demand and the
+    tier budgets 1 GB for it. A value the owner set is kept as it is (a saved config holds every setting, so the
+    default itself cannot be told from a choice of 2). Tiers of 18 GB and up budget 2 GB or more, so their
+    budgets are unchanged (16 GB is capped by the GPU limit)."""
+    configured = float((config.get("sandbox.memory_gb") if config is not None else None) or SANDBOX_GB)
+    if configured != SANDBOX_GB:
+        return configured
+    if ram_gb is None or apple is None:
+        system, machine = platform.system().lower(), platform.machine().lower()
+        if apple is None:
+            apple = system == "darwin" and machine == "arm64"
+        if ram_gb is None and apple:
+            try:
+                ram_gb = int((_run(["sysctl", "-n", "hw.memsize"]) or "0").strip()) / GiB
+            except ValueError:
+                ram_gb = 0.0
+    if not apple or not ram_gb:
+        return configured
+    return min(configured, float(ram_tier(ram_gb)["sandbox_gb"]))
+
+
 def parallel_tasks(config=None, hw: Hardware | None = None) -> int:
     """Shared local task concurrency and server slot capacity policy across scheduling and llama-server.
 
@@ -163,7 +197,7 @@ def parallel_tasks(config=None, hw: Hardware | None = None) -> int:
     if set_by_owner:
         return max(1, int(set_by_owner))
     if hw is None and config is not None:
-        hw = detect(float(config.get("sandbox.memory_gb") or 2))
+        hw = detect(config=config)
     if hw is not None and getattr(hw, "gpu", "") == "apple" and getattr(hw, "ram_gb", 0):
         return int(ram_tier(hw.ram_gb)["parallel_tasks"])
     return 2
@@ -318,7 +352,9 @@ def available_gb(ram_gb: float = 0, *, run: Callable[[list[str]], str | None] | 
 
 def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | None] | None = None,
            read: Callable[[str], str] | None = None, system: str | None = None,
-           machine: str | None = None) -> Hardware:
+           machine: str | None = None, config=None) -> Hardware:
+    """With `config`, the sandbox reserve comes from sandbox_reserve_gb (what every caller should use);
+    a number is for tests and probes that set it themselves."""
     run, read = run or _run, read or _read
     system = (system or platform.system()).lower()
     machine = (machine or platform.machine()).lower()
@@ -330,7 +366,10 @@ def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | Non
             hw.ram_gb = int((run(["sysctl", "-n", "hw.memsize"]) or "0").strip()) / GiB
         except ValueError:
             pass
-        if machine == "arm64" or hw.chip.startswith("Apple"):
+        apple = machine == "arm64" or hw.chip.startswith("Apple")
+        if config is not None:
+            hw.sandbox_memory_gb = sandbox_reserve_gb(config, hw.ram_gb, apple)
+        if apple:
             try:
                 wired_mb = int((run(["sysctl", "-n", "iogpu.wired_limit_mb"]) or "0").strip())
             except ValueError:
@@ -351,6 +390,8 @@ def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | Non
         hw.wsl = "microsoft" in read("/proc/version").lower()
         cpu = re.search(r"model name\s*:\s*(.+)", read("/proc/cpuinfo"))
         hw.chip = cpu.group(1).strip() if cpu else ""
+    if config is not None:
+        hw.sandbox_memory_gb = sandbox_reserve_gb(config, hw.ram_gb, False)
 
     gpus = _nvidia(run)
     if gpus:

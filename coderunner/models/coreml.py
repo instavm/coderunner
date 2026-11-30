@@ -24,7 +24,7 @@ import time
 from ..core import paths
 from .hardware import Hardware
 from .hub import Hub
-from .runtimes import PORT_BASE, Progress, Runtime, _ok, _spawn, _terminate, _wait_ready, idle_seconds, models_dir, server_port
+from .runtimes import PORT_BASE, Progress, Runtime, _launch, _ok, _terminate, _wait_ready, idle_seconds, models_dir, server_port
 
 PORT = 8084
 PACKAGES = ["coremltools==9.0", "tokenizers==0.23.3", "numpy>=2,<3", "pillow>=11,<13"]
@@ -131,7 +131,7 @@ class CoreMLRuntime(Runtime):
         if not self.available():
             raise RuntimeError("The Core ML runtime is not installed; run `coderunner models setup`")
         entry = catalog.get((self.config.get("models.embedding_entry") if self.config else None) or "embeddinggemma-2")
-        proc = _spawn("coreml-server", self.command(entry))
+        proc = _launch("coreml-server", "python", self.command(entry))
         _wait_ready(self.running, proc, timeout, "the Core ML server", str(paths.assistant_dir() / "logs" / "coreml-server.log"))
 
     def stop(self) -> None:

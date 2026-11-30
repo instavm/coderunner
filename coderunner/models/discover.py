@@ -38,8 +38,11 @@ PUBLISHERS = ("Qwen", "google", "deepseek-ai", "zai-org", "mistralai", "microsof
               "thinkingmachines", "ornith-ai")
 GGUF_PUBLISHERS = ("unsloth", "bartowski", "ggml-org", "lmstudio-community", "mradermacher", "ubergarm")
 CHAT_PIPELINES = {"text-generation", "image-text-to-text", "any-to-any"}
+# Classifiers and detectors answer with a label, not as an assistant: microsoft/sentiment-analysis-7b
+# passed the chat pipeline filter and became an 18 GB Mac's Fast preset.
 NOT_CHAT = re.compile(r"(?i)(?:^|[-_])(base|embed\w*|rerank\w*|guard|reward|tts|asr|ocr|speech|vae|diffusion|"
-                      r"image-\d|draft|eagle|mtp|dspark|probe|singprobe|bf16|awq|gptq|int4|int8)(?:$|[-_])")
+                      r"image-\d|draft|eagle|mtp|dspark|probe|singprobe|bf16|awq|gptq|int4|int8|"
+                      r"sentiment\w*|classif\w*|moderat\w*|detect\w*|toxic\w*|ner|nli|spam|pii|intent)(?:$|[-_])")
 # Specialist models (OCR, screen-driving agents, robotics...) are not general assistants: setup's smoke
 # test would reject them, but only after a multi-gigabyte download, so they are left out up front.
 SPECIALIST = re.compile(r"(?i)(ocr|parsing|gui[-_ ]?(agent|owl)|computer.?use|ui.?agent|ui-mate|fara\d|robot|"

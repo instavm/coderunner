@@ -1,5 +1,6 @@
 // CodeRunner's native helper for the file index (macOS): text in images with Vision, PDF pages with PDFKit
-// (scanned pages read with Vision), and file events with FSEvents. Output is one JSON object per line.
+// (scanned pages, and pages mostly covered by pictures, read with Vision), and file events with FSEvents. Output
+// is one JSON object per line.
 //
 //   files-helper ocr                     image paths on stdin, one per line -> {"path", "text"}
 //   files-helper pdf <path> <max> <0|1>  -> {"pages": [...], "total": n}; 1 reads scanned pages with OCR
@@ -22,8 +23,10 @@ func emit(_ object: [String: Any]) {
 // had stopped working) until a restart, and every picture read as empty. The fast model still worked, so it
 // reads the picture when the accurate one fails. Picture by picture: the accurate model also turns down the odd
 // image on a healthy Mac, and one such picture must not send every later one to the fast model.
+// `expectsText`: a scanned page, where finding nothing is more likely a failed run than a blank page (the accurate
+// model can come back empty while the Neural Engine is busy), so an empty result goes to the fast model as well.
 
-func recognize(_ image: CGImage) -> String {
+func recognize(_ image: CGImage, expectsText: Bool = false) -> String {
     func read(_ level: VNRequestTextRecognitionLevel) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = level
@@ -32,7 +35,7 @@ func recognize(_ image: CGImage) -> String {
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
-    if let text = try? read(.accurate) { return text }
+    if let text = try? read(.accurate), !(expectsText && text.isEmpty) { return text }
     return (try? read(.fast)) ?? ""
 }
 
@@ -59,8 +62,73 @@ func ocr() {
     while let line = readLine() {
         let path = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if path.isEmpty { continue }
-        autoreleasepool { emit(["path": path, "text": image(at: path).map(recognize) ?? ""]) }
+        autoreleasepool { emit(["path": path, "text": image(at: path).map { recognize($0) } ?? ""]) }
     }
+}
+
+// A page whose text layer holds fewer characters than this is a scan, read from its picture alone.
+let scannedText = 20
+// A page whose pictures cover at least this share of it is read by OCR too, though its text layer is not empty: a
+// scan with a printed footer or a stamp holds only those lines in its layer, while a text page with a logo stays
+// near 0. Over 2,652 pages of real PDFs this read 153 pages, and on 24 of them OCR found at least twice the text.
+let pictureCovered = 0.5
+
+/// A PDF page drawn at 2,048 pixels on its longer side, for reading its words.
+func render(_ page: PDFPage) -> CGImage? {
+    let bounds = page.bounds(for: .mediaBox)
+    let scale = 2048 / max(bounds.width, bounds.height, 1)
+    return page.thumbnail(of: CGSize(width: bounds.width * scale, height: bounds.height * scale), for: .mediaBox)
+        .cgImage(forProposedRect: nil, context: nil, hints: nil)
+}
+
+/// Where pictureCover is in a page's drawing: the current placement, the saved ones, the area covered so far.
+final class Drawing {
+    var placement = CGAffineTransform.identity
+    var saved: [CGAffineTransform] = []
+    var area = 0.0
+}
+
+/// The share of a page's area that its pictures cover, from the page's own drawing (each image as it is placed),
+/// so a scan reads as about 1 and a text page with a logo as about 0. Pictures inside forms are not counted.
+func pictureCover(_ page: CGPDFPage) -> Double {
+    let box = page.getBoxRect(.mediaBox)
+    guard box.width > 0, box.height > 0, let table = CGPDFOperatorTableCreate() else { return 0 }
+    CGPDFOperatorTableSetCallback(table, "q") { _, info in
+        let drawing = Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue()
+        drawing.saved.append(drawing.placement)
+    }
+    CGPDFOperatorTableSetCallback(table, "Q") { _, info in
+        let drawing = Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue()
+        if let placement = drawing.saved.popLast() { drawing.placement = placement }
+    }
+    CGPDFOperatorTableSetCallback(table, "cm") { scanner, info in
+        let drawing = Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue()
+        var values = [CGPDFReal](repeating: 0, count: 6)
+        for index in (0..<6).reversed() { guard CGPDFScannerPopNumber(scanner, &values[index]) else { return } }
+        drawing.placement = CGAffineTransform(a: values[0], b: values[1], c: values[2], d: values[3],
+                                              tx: values[4], ty: values[5]).concatenating(drawing.placement)
+    }
+    CGPDFOperatorTableSetCallback(table, "Do") { scanner, info in
+        let drawing = Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue()
+        var name: UnsafePointer<CChar>?
+        guard CGPDFScannerPopName(scanner, &name), let name,
+              let object = CGPDFContentStreamGetResource(CGPDFScannerGetContentStream(scanner), "XObject", name)
+        else { return }
+        var stream: CGPDFStreamRef?
+        var subtype: UnsafePointer<CChar>?
+        guard CGPDFObjectGetValue(object, .stream, &stream), let stream,
+              let dictionary = CGPDFStreamGetDictionary(stream),
+              CGPDFDictionaryGetName(dictionary, "Subtype", &subtype), let subtype, String(cString: subtype) == "Image"
+        else { return }
+        // An image fills the unit square, placed on the page by the current transform.
+        let placed = CGRect(x: 0, y: 0, width: 1, height: 1).applying(drawing.placement)
+        drawing.area += Double(abs(placed.width * placed.height))
+    }
+    let drawing = Drawing()
+    let content = CGPDFContentStreamCreateWithPage(page)
+    let scanner = CGPDFScannerCreate(content, table, Unmanaged.passUnretained(drawing).toOpaque())
+    CGPDFScannerScan(scanner)
+    return min(drawing.area / Double(box.width * box.height), 1)
 }
 
 func pdf(_ path: String, maxPages: Int, readScans: Bool) {
@@ -79,12 +147,14 @@ func pdf(_ path: String, maxPages: Int, readScans: Bool) {
         autoreleasepool {
             guard let page = document.page(at: index) else { pages.append(""); return }
             var text = page.string ?? ""
-            if readScans && text.trimmingCharacters(in: .whitespacesAndNewlines).count < 20 {
-                let bounds = page.bounds(for: .mediaBox)
-                let scale = 2048 / max(bounds.width, bounds.height, 1)
-                let picture = page.thumbnail(of: CGSize(width: bounds.width * scale, height: bounds.height * scale),
-                                             for: .mediaBox)
-                if let scan = picture.cgImage(forProposedRect: nil, context: nil, hints: nil) { text = recognize(scan) }
+            if readScans && text.trimmingCharacters(in: .whitespacesAndNewlines).count < scannedText {
+                if let scan = render(page) { text = recognize(scan, expectsText: true) }
+            } else if readScans, let drawn = page.pageRef, pictureCover(drawn) >= pictureCovered,
+                      let scan = render(page) {
+                // Mostly a picture with some text on top: the text layer may hold only those lines, so the picture
+                // is read too, and whichever holds more is kept.
+                let recognized = recognize(scan, expectsText: true)
+                if recognized.count > text.count { text = recognized }
             }
             pages.append(text)
         }

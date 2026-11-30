@@ -18,7 +18,7 @@ from coderunner.core.audit import AuditLog
 from coderunner.core.config import Config
 from coderunner.files import Embedder, FileAccessError, FileIndex, pack, unpack
 from coderunner.files import power, search
-from coderunner.files.extract import HELPER_SOURCE, passages, wordy
+from coderunner.files.extract import HELPER_SOURCE, Media, passages, wordy
 from coderunner.files.vectors import VectorIndex, code_bytes, signs
 from coderunner.core.store import Store
 from fakes import Svc
@@ -290,6 +290,19 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("reindex" in e["event"] for e in self.audit.tail()))
         await embedder.aclose()
         await other.aclose()
+
+    async def test_pdfs_from_before_pictured_pages_were_read_are_read_again_once(self):
+        (self.docs / "certificate.pdf").write_bytes(b"%PDF-1.4 stand-in")
+        index = self.index()
+        with mock.patch.object(Media, "pages", mock.AsyncMock(return_value=["Registration of the dentist"])) as pages:
+            await index.index_once()
+            self.store.execute("UPDATE files SET profile = '' WHERE path LIKE '%.pdf'")     # as indexed before
+            before = {r["path"]: r["indexed"] for r in self.store.query("SELECT path, indexed FROM files")}
+            self.assertEqual((await index.index_once())["indexed"], 1)     # the PDF alone, not the notes or code
+            self.assertEqual((await index.index_once())["indexed"], 0)     # and only once
+        self.assertEqual(pages.await_count, 2)
+        after = {r["path"]: r["indexed"] for r in self.store.query("SELECT path, indexed FROM files")}
+        self.assertEqual([pathlib.Path(p).name for p in after if after[p] != before[p]], ["certificate.pdf"])
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is needed for media")
     async def test_a_new_media_encoder_re_embeds_only_media(self):
@@ -606,6 +619,161 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(chosen), 60)
 
 
+class TypingTests(unittest.IsolatedAsyncioTestCase):
+    """The search box's searches: the word being typed, the instant answer, and an embedder that fails or is late."""
+
+    def setUp(self):
+        self.store = Store(":memory:")
+        self.dims = 8
+        self.text("/d/flowers.txt", "Pressed flowers from the garden, dried in a book.")
+        self.name("/d/photo of a flower.jpg", "image")
+        self.name("/d/zebra at the waterhole.HEIC", "image")
+        self.name("/d/Running shoes receipt.pdf", "doc")
+        self.text("/d/invoice.txt", "Invoice 4 of 12 for the gutter repair.")
+        self.text("/d/ab.txt", "ab testing plan")
+        # Found by meaning alone: no word of the questions below is in it.
+        self.text("/d/meadow.txt", "Wildflower meadow in June", vector=[1.0] + [0.0] * (self.dims - 1))
+
+    def add(self, path, kind, part, text, modality, vector=None):
+        self.store.execute("INSERT OR IGNORE INTO files(path, kind, size, mtime, indexed, chunks, error) "
+                           "VALUES (?, ?, ?, 1, 1, 1, '')", (path, kind, len(path)))
+        vector = vector or [0.0] * (self.dims - 1) + [1.0]
+        return self.store.execute("INSERT INTO file_chunks(path, part, text, embedding, code, modality, loc) "
+                                  "VALUES (?, ?, ?, ?, ?, ?, ?)", (path, part, text, pack(vector), code_bytes(vector),
+                                                                   modality, None)).lastrowid
+
+    def text(self, path, body, vector=None):
+        self.add(path, "text", "from line 1", body, "text", vector)
+
+    def name(self, path, kind):
+        piece = self.add(path, kind, "name", f"{pathlib.Path(path).name} d {kind}", "name")
+        self.store.execute("INSERT INTO file_names_src(id, text) VALUES (?, ?)",
+                           (piece, f"{pathlib.Path(path).stem} {kind}"))
+
+    def searcher(self, embedder=None):
+        return search.Searcher(self.store, VectorIndex(self.store), embedder)
+
+    @staticmethod
+    def found(results):
+        return [pathlib.Path(r["path"]).name for r in results]
+
+    def test_the_word_being_typed_is_the_last_one_with_three_letters_and_no_space_after_it(self):
+        self.assertEqual(search.growing("flower pho", True), "pho")
+        self.assertEqual(search.growing("Flower PHO", True), "pho")
+        self.assertIsNone(search.growing("flower pho", False))           # not typing: every word is whole
+        self.assertIsNone(search.growing("flower pho ", True))           # a space says the word is finished
+        self.assertIsNone(search.growing("flower pho\n", True))
+        self.assertIsNone(search.growing("flower ph", True))             # two letters match too much
+        self.assertEqual(search.growing("invoice 412", True), "412")
+        self.assertIsNone(search.growing("", True))
+        # The expression without a word being typed is the one searches always used.
+        self.assertEqual(search.expression(["flower", "pho"]), '"flower" AND "pho"')
+        self.assertEqual(search.expression(["a", "b"], None, " OR "), '"a" OR "b"')
+        self.assertEqual(search.expression(["flower", "pho"], "pho"), '"flower" AND "pho"*')
+        self.assertEqual(search.expression(["runni"], "runni", stem="run"), '("runni"* OR "run")')
+
+    async def test_the_last_word_is_a_prefix_only_while_typing(self):
+        searcher = self.searcher()
+        self.assertEqual(await searcher.search("flower pho"), [])                       # as the agent asks: whole words
+        self.assertEqual(self.found(await searcher.search("flower pho", typing=True)), ["photo of a flower.jpg"])
+        self.assertEqual(await searcher.search("flower pho ", typing=True), [])          # finished: "pho" is a word
+        self.assertEqual(await searcher.search("flower ph", typing=True), [])            # under three letters
+        self.assertEqual(self.found(await searcher.search("dried flo", typing=True)), ["flowers.txt"])
+        # A whole word typed is still found, and an earlier word is never a prefix.
+        self.assertEqual(self.found(await searcher.search("zebra", typing=True)), ["zebra at the waterhole.HEIC"])
+        self.assertEqual(await searcher.search("zeb waterhole", typing=True), [])
+        # Without the flag a search is what it was.
+        self.assertEqual(self.found(await searcher.search("garden")), ["flowers.txt"])
+
+    async def test_a_prefix_reaches_names_the_stemmed_index_keeps_shorter(self):
+        searcher = self.searcher()
+        # The names index is stemmed: "running" is kept as "run", which the prefix "runni" does not begin.
+        self.assertEqual(self.store.query("SELECT rowid FROM file_names WHERE file_names MATCH ?", ('"runni"*',)), [])
+        self.assertEqual(searcher._stem_begun("runni"), "run")
+        self.assertIsNone(searcher._stem_begun("run"))                   # nothing shorter to reach
+        self.assertIsNone(searcher._stem_begun("scan_0042"))             # split into words of its own, not stemmed
+        named = [pathlib.Path(p).name for p, _ in searcher._names(["runni"], None, "runni")]
+        self.assertEqual(named, ["Running shoes receipt.pdf"])
+        self.assertEqual([pathlib.Path(p).name for p, _ in searcher._names(["zeb"], None, "zeb")],
+                         ["zebra at the waterhole.HEIC"])
+        self.assertEqual(searcher._names(["runni"], None), [])           # not typing: a whole word
+        self.assertEqual(self.found(await searcher.search("receipt runni", typing=True)),
+                         ["Running shoes receipt.pdf"])
+
+    async def test_the_instant_answer_reads_the_word_index_alone(self):
+        class Unused:
+            async def query(self, text):
+                raise AssertionError("the instant answer asks no model")
+        searcher = self.searcher(Unused())
+        # Words of one or two letters without a digit are left out ("x"), unless they are all there is.
+        self.assertEqual(self.found(searcher.keywords("x zeb")), ["zebra at the waterhole.HEIC"])
+        self.assertEqual(self.found(searcher.keywords("ab")), ["ab.txt"])
+        self.assertEqual(self.found(searcher.keywords("invoice 4")), ["invoice.txt"])     # a digit counts
+        self.assertEqual(searcher.keywords("invoice 5"), [])
+        self.assertEqual(self.found(searcher.keywords("flower pho")), ["photo of a flower.jpg"])
+        self.assertEqual(searcher.keywords("flower pho "), [])                           # finished: "pho" is a word
+        self.assertEqual(self.found(searcher.keywords("flower ph")), ["photo of a flower.jpg"])    # "ph" left out
+        self.assertEqual(searcher.keywords("  "), [])
+        # The same shape as a search's results, so the page draws either.
+        [quick] = searcher.keywords("gutter rep")
+        [full] = await searcher.search("gutter rep", typing=True)
+        self.assertEqual(quick, full)
+        self.assertIn("gutter repair", quick["snippet"])
+        self.assertEqual(self.found(searcher.keywords("flower", kind="image")), ["photo of a flower.jpg"])
+
+    def test_the_instant_answer_scores_only_the_first_matches(self):
+        for n in range(40):
+            self.text(f"/d/note {n}.txt", f"garden note {n}")
+        searcher = self.searcher()
+        self.assertEqual(len(searcher.keywords("garden", limit=30)), 30)
+        queries, query = [], self.store.query
+
+        def record(sql, params=()):
+            queries.append(sql)
+            return query(sql, params)
+        self.store.query = record
+        with mock.patch.object(search, "INSTANT_MATCHES", 5), mock.patch.object(search, "INSTANT_SLICE", 2):
+            self.assertEqual(len(searcher.keywords("garden", limit=30)), 5)
+            queries.clear()
+            self.assertEqual(len(searcher.keywords("garden", limit=2)), 2)
+        ranked = [q for q in queries if "MATCH" in q]
+        self.assertEqual(len(ranked), 1)
+        self.assertNotIn("ORDER BY", ranked[0])                          # no ranking of every match first
+        self.assertEqual(len([q for q in queries if q.startswith("SELECT id, path FROM file_chunks")]), 1)  # one slice
+
+    async def test_a_failed_embedding_leaves_words_and_names_to_answer(self):
+        class Gone:
+            async def query(self, text):
+                raise httpx.ConnectError("the embedding server is gone")
+        searcher = self.searcher(Gone())
+        self.assertEqual(self.found(await searcher.search("dried flowers")), ["flowers.txt"])
+        self.assertEqual(self.found(await searcher.search("dried flo", typing=True)), ["flowers.txt"])
+        self.assertEqual(searcher._embedding, set())
+
+    async def test_a_late_embedding_is_not_waited_for_while_typing_and_not_cancelled(self):
+        events = []
+
+        class Cold:
+            async def query(self, text):
+                events.append("asked")
+                await asyncio.sleep(0.3)
+                events.append("embedded")
+                return [1.0] + [0.0] * 7
+        searcher = self.searcher(Cold())
+        with mock.patch.object(search, "MEANING_WAIT", 0.05):
+            began = time.monotonic()
+            found = self.found(await searcher.search("dried flowers", typing=True))
+            self.assertLess(time.monotonic() - began, 0.25)
+            self.assertEqual(found, ["flowers.txt"])                      # words alone: the meadow is not there
+            self.assertEqual(len(searcher._embedding), 1)                 # still embedding, held by the searcher
+            await asyncio.sleep(0.4)
+            self.assertEqual(events, ["asked", "embedded"])               # finished, not cancelled
+            self.assertEqual(searcher._embedding, set())
+            # Without the flag (the agent, `coderunner find`) the search waits for the meaning, as before.
+            found = self.found(await searcher.search("dried flowers"))
+        self.assertIn("meadow.txt", found)
+
+
 @unittest.skipUnless(SWIFT, "the macOS helper needs the Swift compiler")
 class HelperTests(unittest.IsolatedAsyncioTestCase):
     """The native helper, built once into a temporary CodeRunner folder."""
@@ -644,6 +812,23 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pathlib.Path(found[0]["path"]).name, "screenshot.png")      # read with OCR
         self.assertEqual(found[0]["part"], "text in the image")
 
+    async def test_a_scan_with_a_printed_footer_is_read_by_ocr_and_a_text_page_with_a_picture_is_not(self):
+        words = "Meadowlark Bakery registration 4471"
+        scan = self.docs / "scan.pdf"
+        scan.write_bytes(picture_pdf(self.docs, words, layer="Page 1 of 3 - Confidential"))
+        letter = self.docs / "letter.pdf"
+        # The picture covers under half the page: were it read, its words would outnumber the layer's.
+        letter.write_bytes(picture_pdf(self.docs, words, layer="Letter to the members, page 1", cover=0.3))
+        plain = self.docs / "plain.pdf"
+        plain.write_bytes(picture_pdf(self.docs, words))
+        media = self.index.media
+        self.assertIn("Meadowlark Bakery", (await media.pages(scan))[0])
+        self.assertEqual([page.strip() for page in await media.pages(letter)], ["Letter to the members, page 1"])
+        self.assertIn("Meadowlark Bakery", (await media.pages(plain))[0])
+        # Without OCR the scan keeps its footer alone.
+        self.assertEqual([page.strip() for page in await media.pages(scan, read_scans=False)],
+                         ["Page 1 of 3 - Confidential"])
+
     async def test_file_events_arrive_within_seconds(self):
         seen: set[str] = set()
 
@@ -671,6 +856,40 @@ def make_pdf(pages: list[str]) -> bytes:
                        "/Resources << /Font << /F1 3 0 R >> >> >>".encode())
         kids.append(len(objects))
     objects[1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
+    return pdf_file(objects)
+
+
+def picture_pdf(folder: pathlib.Path, words: str, layer: str = "", cover: float = 1.0) -> bytes:
+    """A one-page PDF drawing a picture of `words` (a page of make_pdf rendered to JPEG by sips) over `cover` of
+    the page from its top left, with `layer` as its text layer at the foot: a scan with a printed footer, a plain
+    scan, or a text page with a picture on it."""
+    source, jpeg = folder / ".words.pdf", folder / ".words.jpg"
+    source.write_bytes(make_pdf([words]))
+    subprocess.run(["sips", "-s", "format", "jpeg", "-Z", "1700", str(source), "--out", str(jpeg)],
+                   capture_output=True, check=True)
+    size = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(jpeg)], capture_output=True,
+                          text=True, check=True).stdout.split()
+    pixels = int(size[size.index("pixelWidth:") + 1]), int(size[size.index("pixelHeight:") + 1])
+    picture = jpeg.read_bytes()
+    source.unlink()
+    jpeg.unlink()
+    width, height = 612 * cover ** 0.5, 792 * cover ** 0.5
+    stream = f"q {width:.1f} 0 0 {height:.1f} 0 {792 - height:.1f} cm /Im0 Do Q".encode()
+    if layer:
+        stream += f" BT /F1 9 Tf 72 30 Td ({layer}) Tj ET".encode()
+    return pdf_file([
+        b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Type /XObject /Subtype /Image /Width {pixels[0]} /Height {pixels[1]} /ColorSpace /DeviceRGB "
+        f"/BitsPerComponent 8 /Filter /DCTDecode /Length {len(picture)} >>\nstream\n".encode() + picture
+        + b"\nendstream",
+        f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R "
+        b"/Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> >>"])
+
+
+def pdf_file(objects: list[bytes]) -> bytes:
+    """A PDF of these numbered objects (the first is the catalog), with its cross-reference table."""
     out, offsets = bytearray(b"%PDF-1.4\n"), []
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))

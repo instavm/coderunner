@@ -3,13 +3,19 @@
 CodeRunner runs a capable assistant entirely on hardware you own: a local
 language/vision model, an isolated sandbox VM for code, your own browser under
 guard rails, opt-in connectors to your apps, and messaging channels so you can
-reach it from your phone. Nothing leaves your machine unless you approve it.
+reach it from your phone. The model, your files, the index and the history stay on
+your machine; web searches and the pages a task opens go to those sites, and a
+remote model or a chat channel gets data only after you turn it on.
 
 ```bash
 git clone https://github.com/instavm/coderunner.git && cd coderunner
-./install.sh          # sandbox VM + host runtime + best local model for this machine
+./install.sh          # sandbox VM + host runtime, then opens the app to set up the model
 coderunner chat       # talk to it; approvals are asked right in the terminal
 ```
+
+The app's first screen picks the best local model for this machine; "Download and set up" fetches and checks it.
+`./install.sh --terminal-setup` (the default over SSH and on Linux without a display) or `coderunner setup` does
+the same in the terminal.
 
 ## Search mode
 
@@ -55,7 +61,7 @@ local model later with `coderunner setup`, or the sandbox with `./install.sh`. `
 
 ## Models: picked for your hardware
 
-`coderunner setup` (run by the installer) detects the machine (Apple Silicon
+Setup (the app's first screen, or `coderunner setup`) detects the machine (Apple Silicon
 unified memory and GPU working-set limit; NVIDIA VRAM pooled across cards,
 DGX Spark / GB10 and Jetson unified memory, and the GPU generation; AMD;
 CPU-only RAM; WSL2), subtracts what the sandbox VM needs, and picks the

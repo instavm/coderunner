@@ -10,6 +10,7 @@ large files come in several ranges at once.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -44,6 +45,11 @@ def token() -> str:
 
 
 RESUMES = 20           # times a dropped download carries on from where it stopped
+# A busy server (429, 502, 503, 504) is waited out like a dropped connection, but for fewer tries in a row: Retry-After
+# is honoured up to RETRY_AFTER_MAX seconds, else 2, 4, 6 ... seconds. The partial file is kept throughout.
+BUSY_STATUS = (429, 502, 503, 504)
+BUSY_TRIES = 8
+RETRY_AFTER_MAX = 60
 # Large files come in PARALLEL ranges at once. Measured on a home line (Oct 2026): one connection to Hugging
 # Face's CDN held 1.5 MB/s through a whole 2.9 GB file while fresh ones got 0.9-6.6 MB/s, and four together
 # 7.3 MB/s, what the line carries. Each range is written into its place in the .part file, so a download
@@ -58,6 +64,28 @@ class _NoRanges(Exception):
 
 class HubError(Exception):
     pass
+
+
+class _Busy(Exception):
+    """The server answered with a status that is worth trying again after `wait` seconds."""
+
+    def __init__(self, status: int, wait: float):
+        self.status, self.wait = status, wait
+
+
+def _busy(response: httpx.Response, tries: int) -> _Busy:
+    after = response.headers.get("retry-after", "").strip()
+    wait = min(RETRY_AFTER_MAX, int(after)) if after.isdigit() else min(30, 2 * tries)
+    return _Busy(response.status_code, wait)
+
+
+def _disk_full(exc: OSError) -> None:
+    """A full disk as a plain error (the partial file stays, so the download goes on from where it stopped);
+    any other error from the disk goes up as it is."""
+    if exc.errno == errno.ENOSPC:
+        raise HubError("The disk filled up during the download. Free some space and try again; "
+                       "it continues where it stopped.") from exc
+    raise exc
 
 
 class RateLimited(HubError):
@@ -112,7 +140,10 @@ class Hub:
             raise HubError(f"{url} needs access: accept the model terms on Hugging Face and set HF_TOKEN")
         if response.status_code >= 400:
             raise HubError(f"{url} returned {response.status_code}: {response.text[:200]}")
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:               # a sign-in page or proxy answered in place of the Hub
+            raise HubError("Hugging Face did not answer as expected; this network may need a sign-in page first.") from exc
         if cache:
             cache.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache.with_name(f"{cache.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -291,7 +322,7 @@ class Hub:
                 for block in iter(lambda: handle.read(1 << 20), b""):
                     digest.update(block)
                     offset += len(block)
-        last, resumes = 0.0, 0
+        last, resumes, busy = 0.0, 0, 0
         while True:
             headers = {**(self._auth() if auth is None else auth), **({"Range": f"bytes={offset}-"} if offset else {})}
             before = offset
@@ -299,6 +330,8 @@ class Hub:
                 with self.client.stream("GET", url, headers=headers, timeout=httpx.Timeout(30, read=300)) as response:
                     if response.status_code in (401, 403):
                         raise HubError(f"{repo} needs access: accept its terms on Hugging Face and set HF_TOKEN")
+                    if response.status_code in BUSY_STATUS:
+                        raise _busy(response, busy + 1)
                     if response.status_code == 416 and offset:
                         pass  # the partial file is already complete
                     elif response.status_code == 200 and offset:
@@ -317,6 +350,15 @@ class Hub:
                                     last = time.monotonic()
                                     progress(_progress(file, done, total))
                 return digest
+            except _Busy as wait:
+                busy += 1
+                if busy > BUSY_TRIES:
+                    raise HubError(f"Download of {repo}/{file} failed with {wait.status}; run again to resume") from None
+                if progress:
+                    progress(f"downloading {file}: the server is busy; trying again shortly")
+                time.sleep(wait.wait)
+            except OSError as exc:
+                _disk_full(exc)
             except httpx.HTTPError as exc:
                 # Hugging Face's CDN closed connections every 1.4-1.7 GB in testing: carry on from where it stopped
                 # while each attempt gets further.
@@ -348,7 +390,7 @@ class Hub:
             state.write_text(json.dumps({"size": size, "ranges": ranges}))
 
         def fetch(r: list[int]) -> None:
-            start, end, resumes = r[0], r[1], 0
+            start, end, resumes, busy = r[0], r[1], 0, 0
             while r[2] < end - start and not stop.is_set():
                 before = r[2]
                 headers = {**(self._auth() if auth is None else auth), "Range": f"bytes={start + r[2]}-{end - 1}"}
@@ -357,6 +399,8 @@ class Hub:
                                             timeout=httpx.Timeout(30, read=300)) as response:
                         if response.status_code in (401, 403):
                             raise HubError(f"{repo} needs access: accept its terms on Hugging Face and set HF_TOKEN")
+                        if response.status_code in BUSY_STATUS:
+                            raise _busy(response, busy + 1)
                         if response.status_code == 200:
                             raise _NoRanges()
                         if response.status_code != 206:
@@ -375,6 +419,14 @@ class Hub:
                                         progress(_progress(file, sum(x[2] for x in ranges), size))
                     if r[2] <= before:
                         raise HubError(f"Download of {repo}/{file} stopped sending; run again to resume")
+                except _Busy as wait:
+                    busy += 1
+                    if busy > BUSY_TRIES:
+                        raise HubError(f"Download of {repo}/{file} failed with {wait.status}; "
+                                       "run again to resume") from None
+                    time.sleep(wait.wait)
+                except OSError as exc:
+                    _disk_full(exc)
                 except httpx.HTTPError as exc:
                     resumes += 1
                     if r[2] <= before or resumes > RESUMES:
@@ -394,7 +446,7 @@ class Hub:
                         errors.append(exc)
         finally:
             os.close(fd)
-            with lock:
+            with lock, contextlib.suppress(OSError):        # a full disk may refuse this too
                 save()
         if errors:
             raise next((e for e in errors if isinstance(e, _NoRanges)), errors[0])

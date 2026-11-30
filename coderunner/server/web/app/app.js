@@ -3,6 +3,7 @@
 import RFB from "./novnc/core/rfb.js";
 import {el, richText, inline, markdown, answer as answered, itemCards} from "./render.js";
 import {createSettings} from "./settings.js";
+import {fileSearch} from "./filesearch.js";
 
 const $ = (id) => document.getElementById(id);
 // In the desktop app on a Mac the window's own buttons sit over the page's top-left corner.
@@ -493,7 +494,7 @@ class TaskView {
         break;
       case "interim": this.showInterim(e.text, e.answer); break;
       case "done": case "failed": case "cancelled": this.finish(e); break;
-      case "queued": this.setNow("Waiting its turn"); break;
+      case "queued": this.setNow(e.model ? "Waiting for the model" : "Waiting its turn"); break;
       case "paused": this.setNow(e.text || "Paused while you have control"); break;
       case "resumed": this.setNow("Thinking"); break;
       case "files": this.showProduced(e.files); break;
@@ -817,11 +818,56 @@ function closeAsk(id, allowed) {
 
 // ---- conversations ----------------------------------------------------------
 
+// The search box finds files in the shared folders too, in a Files group under the tasks it matches. The group
+// is one node that stays where it is while the task list is redrawn around it, so a refresh neither asks again
+// nor flickers, and a row being clicked or focused is not swapped out underneath.
+const filesGroup = el("div", "conv-files");
+filesGroup.setAttribute("role", "group");
+filesGroup.setAttribute("aria-label", "Files");
+
+// Not api(): with no file index the daemon answers 503, which api() takes for the daemon being away.
+async function askQuietly(path, signal) {
+  const response = await fetch(path, {credentials: "same-origin", headers: HEADERS, signal});
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+
+function fileRow(label, sub, tip, open) {
+  const wrap = el("div", "conv-row");
+  const button = el("button", "conv conv-file");
+  button.type = "button";
+  button.title = tip;
+  const t = el("div", "t");
+  t.append(el("span", "label", label));
+  button.append(t);
+  if (sub) button.append(el("div", "w", sub));
+  button.onclick = open;
+  wrap.appendChild(button);
+  return wrap;
+}
+
+function drawFileMatches(found) {
+  if (found.phase === "off") { filesGroup.remove(); filesGroup.replaceChildren(); return; }
+  const rows = [el("div", "conv-group", "Files")];
+  if (found.phase === "unshared")
+    rows.push(fileRow("Share a folder to search files", "", "Open Files in Settings", () => settingsUI.open("files")));
+  else if (found.phase === "waiting") rows.push(el("div", "conv-note", "Searching files…"));
+  else if (!found.items.length) rows.push(el("div", "conv-note", "No files match"));
+  // A match opens the way a file an answer links to does (the "open-file" handler below): on this computer.
+  else for (const f of found.items)
+    rows.push(fileRow(f.name, f.sub, f.tip, () => document.dispatchEvent(new CustomEvent("open-file", {detail: {path: f.path}}))));
+  filesGroup.replaceChildren(...rows);
+  const nav = $("conversations");
+  if (nav && filesGroup.parentNode !== nav) nav.appendChild(filesGroup);
+}
+
+const fileFinder = fileSearch({get: askQuietly, changed: drawFileMatches});
+
 let convCache = [];
 function drawConversations(list) {
   const q = ($("convSearch")?.value || "").trim().toLowerCase();
-  const nav = $("conversations");
-  nav.replaceChildren();
+  const box = $("conversations");
+  const nav = document.createDocumentFragment();
   let group = "";
   for (const c of list) {
     // The check's own tasks are on the Check screen; here only the one running now, or the one being read.
@@ -872,6 +918,9 @@ function drawConversations(list) {
     }
     nav.appendChild(wrap);
   }
+  for (const node of [...box.childNodes]) if (node !== filesGroup) node.remove();
+  box.insertBefore(nav, filesGroup.parentNode === box ? filesGroup : null);
+  fileFinder.update($("convSearch")?.value || "");
 }
 
 function updateApprovalBar(list) {
@@ -904,6 +953,8 @@ async function loadConversations() {
   scheduleDeck();
 }
 $("convSearch")?.addEventListener("input", () => drawConversations(convCache));
+// Escape or the clear button in a search box: some engines say so only with "search".
+$("convSearch")?.addEventListener("search", () => drawConversations(convCache));
 
 function refreshThreadFiles() {
   const btn = $("threadFilesBtn"), pop = $("threadFilesPop");
@@ -1774,7 +1825,7 @@ async function toggleSpeakTasks() {
 drawSpeakToggle();
 $("speakToggle").onclick = () => toggleSpeakTasks();
 
-refreshStarters();         // the tested starters from the first paint, not only after "New task"
+refreshStarters();         // the starters from the first paint, not only after "New task"
 $("newTask").onclick = () => openConversation(null);
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); openConversation(null); }
@@ -2173,6 +2224,7 @@ async function loadModels() {
   try {
     const status = await api("/api/status");
     state.status = status;
+    showModelState(status);
     scheduleDeck();
     $("mic").hidden = !(status.voice || []).length;      // dictation only where a voice engine is set up
     const omni = status.voice_omni || {};
@@ -2210,7 +2262,9 @@ async function loadModels() {
     const avatar = el("span", `side-avatar ${kind}`);
     avatar.appendChild(el("i", "side-avatar-dot"));
     const shortName = server ? modelName(remote.model) : remote ? modelName(remote.model) : modelName(models.chat) || "Local";
-    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : "On this Mac";
+    // A 16 GB Mac that started short of memory runs its smaller model: said under its name, with why on hover.
+    const short = !remote && !elsewhere && models.low_memory;
+    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : short ? "While memory is short" : "On this Mac";
     const textCol = el("span", "side-models-text");
     textCol.append(el("span", "side-models-name", shortName), el("span", "side-models-sub", whereText));
     leadWrap.append(avatar, textCol);
@@ -2220,7 +2274,9 @@ async function loadModels() {
     line.append(leadWrap, chev);
     line.title = (server ? `Requests go to your server at ${remote.host}. ` :
       elsewhere ? `Requests go to your server at ${elsewhere}. ` :
-      remote ? "Requests go to Anthropic (not private). " : "Local on this computer. ") + "Click for Models and Settings.";
+      remote ? "Requests go to Anthropic (not private). " :
+      short ? "Local on this computer. The larger model loads at a start with more memory free. " :
+      "Local on this computer. ") + "Click for Models and Settings.";
     if ($("quickModelBtn")) {
       $("quickModelBtn").replaceChildren(el("span", "", shortName), icon("M7 10l5 5l5-5"));
     }
@@ -2233,6 +2289,41 @@ async function loadModels() {
     loadRemote();
     loadMacBrowser();
   } catch { /* shown once the daemon answers */ }
+}
+
+// The local model loading after a login or a restart (the app opens before it is in): one quiet line over the task
+// box, read again every 2 s until the model answers. A task sent meanwhile waits for it. If it did not start: one
+// way to try again, and why on hover.
+const modelWait = {timer: null};
+function showModelState(status) {
+  const box = $("modelState"), model = status?.model || {};
+  clearTimeout(modelWait.timer);
+  box.replaceChildren();
+  box.title = "";
+  box.hidden = !["starting", "failed"].includes(model.state);
+  if (model.state === "starting") {
+    const name = modelName(status.models?.chat || model.model);
+    box.append(el("span", "offline-dot"), el("span", "", name ? `Loading ${name}…` : "Loading the model…"));
+    modelWait.timer = setTimeout(watchModel, 2000);
+  } else if (model.state === "failed") {
+    const again = el("button", "linkish small", "Try again");
+    again.type = "button";
+    again.onclick = async () => {
+      again.disabled = true;
+      await api("/api/model/start", {method: "POST", body: "{}"}).catch((err) => notice(err.message));
+      watchModel();
+    };
+    box.title = model.error || "";
+    box.append(el("span", "", "The model did not start."), again);
+  }
+}
+
+// Only the status while it loads; everything that shows the model is drawn again once it has.
+async function watchModel() {
+  const status = await api("/api/status").catch(() => null);
+  if (!status) { modelWait.timer = setTimeout(watchModel, 2000); return; }    // the daemon is away: asked again
+  if (status.model?.state === "starting") showModelState(status);
+  else loadModels();
 }
 
 // Remote mode, under the models: on with its warning and the way back, or the offer to turn it on with a key.
@@ -2548,7 +2639,7 @@ async function showPlan() {
 // takes and where, and one button. How it was all chosen is a click away, not on the screen.
 function renderPlan(plan, problem) {
   const hw = plan.hardware, speed = plan.speed, here = hw.os === "mac" ? "this Mac" : "this computer";
-  const card = setupCard("Set up your assistant", `Private AI that runs on ${here}. Nothing you ask leaves it.`);
+  const card = setupCard("Set up your assistant", `Private AI that runs on ${here}. Only what it looks up on the web leaves it.`);
 
   const tiles = el("div", "tiles");
   const tile = (value, label, hint) => {
@@ -2583,8 +2674,9 @@ function renderPlan(plan, problem) {
   }
 
   const own = plan.recommended && plan.model.id !== plan.recommended;      // the owner chose another model
+  // Without a choice of the owner's, the plan is made afresh (a new folder may have room for a bigger model).
   const replan = async (extra) => {
-    try { renderPlan(await api("/api/setup", {method: "POST", body: JSON.stringify({model: plan.model.id, ...extra})})); }
+    try { renderPlan(await api("/api/setup", {method: "POST", body: JSON.stringify({model: own ? plan.model.id : "", ...extra})})); }
     catch (err) { renderPlan(plan, err.message); }
   };
   // Plain-English Fast / Balanced / Smartest presets (zero jargon)
@@ -2613,6 +2705,10 @@ function renderPlan(plan, problem) {
     roles.appendChild(row);
   }
   card.appendChild(roles);
+  // 16 GB Macs: a smaller model is set up too, and used at a start that finds too little memory free.
+  // When it is short right now, the note under the disk bar says so instead (below).
+  if (plan.low_memory && !plan.memory?.short)
+    card.appendChild(el("p", "roles-note muted small", `${plan.low_memory.name} is used when memory is short.`));
 
   // The free space as one bar, with what this takes of it. Then where it all goes.
   const disk = el("div", "disk"), line = el("div", "disk-line"), sizes = el("span", "disk-sizes");
@@ -2659,14 +2755,22 @@ function renderPlan(plan, problem) {
                                             `Free ${gb(plan.download_gb - plan.room_gb)} or keep the models on another disk.`));
   }
   card.appendChild(disk);
+  if (plan.disk_pick) {                   // the best model for this Mac needs more free space than there is
+    card.appendChild(el("p", "setup-note", `${plan.disk_pick.wanted_name} suits ${here} better. ` +
+                                           `Free ${gb(plan.disk_pick.free_more_gb)} to use it.`));
+  }
 
   if (plan.memory?.short) {
+    // With a low-memory model beside it setup does not stop: it starts on that one, and says so here.
     card.appendChild(el("p", "setup-note", `${plan.model.name} needs ${gb(plan.memory.need_gb)} of memory and ` +
-                                           `${gb(plan.memory.free_gb)} is free right now. Close a few apps before you start.`));
+                                           `${gb(plan.memory.free_gb)} is free right now. ` +
+                                           (plan.low_memory ? `${plan.low_memory.name} is used until there is room.`
+                                                            : "Close a few apps before you start.")));
   }
   for (const note of plan.notes) card.appendChild(el("p", "setup-note", note));
   const go = setupButton(plan.downloads.length ? "Download and set up" : "Set up", async () => {
-    await api("/api/setup", {method: "POST", body: JSON.stringify({action: "start", model: own ? plan.model.id : ""})})
+    // A model shown because the best one does not fit the disk is named: setup would otherwise take the best.
+    await api("/api/setup", {method: "POST", body: JSON.stringify({action: "start", model: own || plan.disk_pick ? plan.model.id : ""})})
       .catch(() => {});                                                                             // 409: one is running
     watchSetup();
   });
@@ -2738,7 +2842,7 @@ async function renderReachStep() {
     api("/api/settings").catch(() => ({})),
     api("/api/connectors").catch(() => ({connectors: []})),
   ]);
-  const card = setupCard("What can CodeRunner reach?", "Choose folders or apps to search locally. Everything stays on this Mac; you can change this anytime in Settings.");
+  const card = setupCard("What can CodeRunner reach?", "Choose what it may search. Everything stays on this computer, and you can change it in Settings.");
   const chosenFolders = new Set();
   const chosenApps = new Set();
   const sugs = (cfgData.suggestions || []).filter((s) => !s.added);
@@ -2785,19 +2889,20 @@ async function refreshStarters() {
   if (!list || !hint) return;
   const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
   const hasFiles = Boolean(files && Array.isArray(files.roots) && files.roots.length);
-  // A short label, and the request it fills in: each one a bench task the default local model passed
-  // (server/realworld.py: brief, upi, reserve, biryani, cart), so a first try shows what runs here.
+  // A short label, and the request it fills in. Each is a kind of task the checks cover (server/realworld.py:
+  // news, islands, price; server/buildsuite.py: todo) with few steps, so a first try on a local model ends in a
+  // minute or two, and none names a place or a shop that only suits one country. Nothing here buys or books.
   const starters = [
     ["routines", "Morning brief at 7:30",
-     "Every weekday at 7:30 in the morning, give me the weather in Mumbai for the day and the top three headlines from The Hindu."],
+     "Every weekday at 7:30 in the morning, give me the three top technology headlines from two different news sites, each with a one-line summary and its link."],
     ["search", "Research with sources",
-     "When was UPI launched in India, which organisation runs it, and how many UPI transactions were made in the most recent month that NPCI's own statistics page shows? Give the month, the figure and the link."],
-    ["globe", "Reserve a hotel, stop before details",
-     "On booking.com (or another hotel site if it turns you away), start reserving one room for 2 adults at a hotel in Pondicherry for 2 nights from 9 January 2027. Go as far as the page that asks for your details and stop: do not enter any details. Tell me the hotel, the total price, the link and where you stopped."],
-    ["search", "Recipe to priced shopping list",
-     "Find a well-rated recipe for vegetable biryani for 4 people and write a shopping list grouped by kind (vegetables, spices, dairy, pantry). Then find the price of five of the main ingredients on bigbasket.com (or another Indian grocery site), with links."],
-    ["globe", "Add to cart, stop before paying",
-     "On amazon.in (or flipkart.com if it turns you away), find a 1 TB portable SSD under ₹20,000 rated at least 4 stars, add it to the cart, and go as far as the page that asks you to sign in or pay. Stop there. Tell me the product, its price, its link and where you stopped."],
+     "Compare Iceland, Norway and New Zealand: area, population, capital, currency and the best months to visit, in a table, with a source link for each country."],
+    ["term", "Build a to-do app",
+     "Make a to-do list web app: typing an item and pressing Enter adds it to the list, and the items are still there after the page is reloaded. Serve it on your computer, open it in your browser to check that it works, and give me its address."],
+    ["globe", "Compare a price at two shops",
+     "What does the iPhone 16 (128 GB) cost right now on Apple's own site and at one large retailer? Give both prices with their links and say which is lower."],
+    ["search", "Recipe to shopping list",
+     "Find a well-rated recipe for vegetable lasagne for 4 people, with its link, and write a shopping list grouped by kind (vegetables, dairy, pantry)."],
     ["files", hasFiles ? "Key dates from my files" : "Numbers from a file",
      hasFiles ? "Search my shared folders for my most recent contract or receipt and summarise the key dates"
               : "Drop a receipt, PDF or spreadsheet here and ask me to pull out the numbers"],
@@ -3179,12 +3284,18 @@ async function watchSetup() {
     return;
   }
   // After first-run local setup completes, offer the 1-screen optional folder & Mac apps reach step once.
+  location.reload();              // set up, and the daemon that answers now was started with the model; the page
+                                  // then shows the reach step if it is still owed (checkSetup)
+}
+
+// Whether the "what can it reach" step is still to be shown: a local model is set up, the step was never
+// answered, and nothing is shared yet (an install from before the step, with its folders chosen, is left alone).
+// Not in remote mode: the step promises that everything stays on this computer.
+async function reachPending() {
   const cfg = await api("/api/settings").catch(() => null);
-  if (cfg && cfg.settings && !cfg.settings["owner.onboarded"]) {
-    await renderReachStep();
-    return;
-  }
-  location.reload();              // set up, and the daemon that answers now was started with the model
+  if (!cfg?.settings || cfg.settings["owner.onboarded"]) return false;
+  const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
+  return Boolean(files && status) && !status.remote && !(files.roots || []).length;
 }
 
 // True when the page shows the first-run screen instead of tasks.
@@ -3192,7 +3303,12 @@ async function checkSetup() {
   let job;
   try { job = await api("/api/setup"); } catch { return false; }
   if (job.state === "running") { renderProgress(job); watchSetup(); return true; }
-  if (job.configured) return false;
+  if (job.configured) {
+    // Setup finished while the window was closed or the page was loaded again: the step after it is still owed.
+    if (!(await reachPending())) return false;
+    await renderReachStep();
+    return true;
+  }
   if (job.state === "failed") renderProgress(job);
   else if (job.plan) renderPlan(job.plan);
   else showPlan();

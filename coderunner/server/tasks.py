@@ -12,6 +12,7 @@ import logging
 import contextlib
 import json
 import secrets
+import shutil
 import time
 import types
 
@@ -42,6 +43,11 @@ RESUMED = "Resumed after a restart"
 GAVE_UP = ("I couldn't finish this: the assistant restarted several times while working on it. Anything said above "
            "still stands. You can ask again.")
 LAST_MINUTE_S = 60          # a task with a time limit resumed past it still has this long to write its answer
+NOT_STARTED = "The model did not start ({}). You can ask again."
+
+
+class ModelNotStarted(RuntimeError):
+    """The local model could not be started (Daemon.model_ready); the message is the reason, in one line."""
 
 
 def shots_dir():
@@ -485,6 +491,9 @@ class Tasks:
             # Stopped by the owner or at a caller's time limit: it answers at once with what it had found. The
             # daemon stopping is not an end: the task goes on from its journal when it starts again.
             status, reply = (None, "") if emit.shutdown else ("cancelled", stopped_reply(getattr(emit, "run", None)))
+        except ModelNotStarted as exc:      # it never began: the reason is all there is to say
+            self.daemon.svc.audit.write("task.failed", task=task_id, error=f"model not started: {exc}"[:400])
+            status, reply = "failed", NOT_STARTED.format(str(exc) or "no reason given")
         except Exception as exc:        # the app shows the failure instead of waiting for ever
             # Said as a person would say it. What went wrong is in the audit trail for whoever looks.
             self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
@@ -602,6 +611,14 @@ class Tasks:
         return None
 
     async def _name_untitled(self) -> None:
+        # A model still loading (the app opens before it is in) is waited for: a name asked of it now would fail
+        # and leave the name made from the request for good. One that did not start is not started for a name.
+        ready = getattr(self.daemon, "model_ready", None)
+        if ready is not None:
+            try:
+                await ready(start_again=False)
+            except ModelNotStarted:
+                return
         while self._untitled and self._model_free():
             conversation = self._untitled.pop()             # the newest first
             await self._name(conversation)
@@ -722,10 +739,41 @@ class Tasks:
         found = self.store.one("SELECT 1 AS x FROM tasks WHERE conversation = ? LIMIT 1", (conversation,))
         if not found:
             return False
-        for table in ("tasks", "task_events", "conversation_titles"):
+        from ..files import attached
+        ids = [row["id"] for row in self.store.query("SELECT id FROM tasks WHERE conversation = ?", (conversation,))]
+        files = self._attached_only_here(conversation)
+        # The thread's own text (messages is what the model was shown as history), its journal rows and events.
+        for task_id in ids:
+            for table in ("task_calls", "task_journal"):
+                with contextlib.suppress(Exception):
+                    self.store.execute(f"DELETE FROM {table} WHERE task = ?", (task_id,))
+        for table in ("messages", "tasks", "task_events", "conversation_titles"):
             with contextlib.suppress(Exception):
                 self.store.execute(f"DELETE FROM {table} WHERE conversation = ?", (conversation,))
+        # Page pictures are named after their task; files the owner attached are kept under their own id.
+        for task_id in ids:
+            for shot in shots_dir().glob(f"{task_id}-*.jpg") if shots_dir().exists() else []:
+                shot.unlink(missing_ok=True)
+        for upload_id in files:
+            shutil.rmtree(attached.attached_dir() / upload_id, ignore_errors=True)
         return True
+
+    def _attached_only_here(self, conversation: str) -> set[str]:
+        """Ids of files attached in this conversation's thread and in no other one."""
+        from ..files import attached
+        def found(rows) -> set[str]:
+            out: set[str] = set()
+            for row in rows:
+                with contextlib.suppress(Exception):
+                    for info in json.loads(row["data"]).get("attachments") or []:
+                        if isinstance(info, dict) and attached.ID.fullmatch(str(info.get("id", ""))):
+                            out.add(info["id"])
+            return out
+        mine = found(self.store.query(
+            "SELECT data FROM task_events WHERE conversation = ? AND data LIKE '%attachments%'", (conversation,)))
+        shared = found(self.store.query(
+            "SELECT data FROM task_events WHERE conversation != ? AND data LIKE '%attachments%'", (conversation,)))
+        return mine - shared
 
     def wait(self, task_id: str) -> asyncio.Future:
         """A future for the task's row once it has ended (done, failed or cancelled); at once for one that has."""

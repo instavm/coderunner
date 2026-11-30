@@ -21,6 +21,11 @@ under them, and shown after the first of the results that gather in them (first,
 group of things). Exact copies of a file count once; a document saved twice and changed since, found by the
 same passage, counts as a version of the first.
 
+While a question is typed (the app's search box), the last word also matches longer words it begins, and two
+answers are asked for at once: an instant one from the word index alone (Searcher.keywords), then the full search,
+which waits for the question's meaning only a moment. A search answers from words and names whenever the meaning
+is missing: no embedding model, a failed embedding, or a late one.
+
 Measured on ori's bench corpus (389 files with noise, 108 file questions, 87 folder questions) and on the
 owner's real folders: see VALIDATION.md.
 """
@@ -55,6 +60,15 @@ LONGEST_WORD = 64           # a run this long without a space is not a word (bas
 MAX_COPIES = 5              # other places of a copied file named in its result
 CLUSTER_SHARE = 0.25        # a folder is shown among the first ten when they are this share of its own files
 COUNT_CACHE = 600.0         # seconds the per-folder file counts are kept
+MEANING_WAIT = 1.5          # seconds a search made while typing waits for the question's embedding, then answers from
+                            # words and names: the embedding server exits after 10 idle minutes and the first question
+                            # after that waits for it to load again, longer than a search box can stay blank
+PREFIX_LETTERS = 3          # letters a word being typed needs before it also matches longer words: a one- or
+                            # two-letter prefix matches a large share of every word there is
+INSTANT_MATCHES = 2000      # pieces scored for an instant answer: scoring every match of a broad prefix ("inv*" over
+                            # a million pieces) is what costs, and these are enough for a screenful until the full
+                            # search replaces them
+INSTANT_SLICE = 300         # matches resolved to their files at a time, best first, until there are enough files
 WORD = re.compile(r"\w+", re.UNICODE)
 STOPWORDS = {"a", "an", "the", "of", "in", "on", "at", "to", "for", "from", "by", "with", "and", "or", "my", "me",
              "i", "is", "are", "was", "were", "it", "this", "that", "what", "where", "when", "which", "who",
@@ -96,6 +110,32 @@ def terms(query: str) -> list[str]:
     words = list(dict.fromkeys(w.lower() for w in WORD.findall(query)))
     kept = [w for w in words if w not in STOPWORDS]
     return kept or words
+
+
+def growing(query: str, typing: bool) -> str | None:
+    """The word still being typed: the raw text's last word, lowercased, when the text is being typed and does
+    not end in a space (a space says the word is finished), once it has PREFIX_LETTERS letters. Taken from the
+    text as typed, before it is stripped and its words are deduplicated and filtered."""
+    if not typing or not query or query[-1].isspace():
+        return None
+    words = WORD.findall(query)
+    last = words[-1].lower() if words else ""
+    return last if len(last) >= PREFIX_LETTERS else None
+
+
+def expression(words: list[str], grow: str | None = None, joiner: str = " AND ", stem: str | None = None) -> str:
+    """The words for FTS5, at most 16; `grow`, the word being typed, also as the start of longer words. `stem`: a
+    word of a stemmed index that `grow` begins with, matched too ("runni" begins "run", the stem of "running",
+    which the prefix "runni" cannot reach once the index holds only "run")."""
+    parts = []
+    for word in words[:16]:
+        if word != grow:
+            parts.append(f'"{word}"')
+        elif stem:
+            parts.append(f'("{word}"* OR "{stem}")')
+        else:
+            parts.append(f'"{word}"*')
+    return joiner.join(parts)
 
 
 def kind_hints(query: str) -> set[str]:
@@ -228,9 +268,15 @@ class Searcher:
         self._fingerprints: dict[tuple, bytes] = {}
         self._fingerprint_lock = threading.Lock()
         self._counts: tuple[dict[str, int], float] | None = None
-        self._name_words: tuple[list[tuple[str, int]], float] | None = None
+        self._name_words: tuple[list[tuple[str, int]], set[str], float] | None = None
+        self._embedding: set[asyncio.Task] = set()      # question embeddings a search stopped waiting for
 
-    async def search(self, query: str, kind: str | None = None, limit: int = 8) -> list[dict]:
+    async def search(self, query: str, kind: str | None = None, limit: int = 8, typing: bool = False) -> list[dict]:
+        """Files for a question, best first. `typing`: the question is being typed, so its last word also matches
+        longer words it begins (unless the text ends in a space), and the question's meaning is waited for at most
+        MEANING_WAIT seconds. Without a meaning (no embedder, a failed or a late embedding) words and names
+        answer."""
+        grow = growing(query or "", typing)
         query = (query or "").strip()
         if not query:
             return []
@@ -239,9 +285,10 @@ class Searcher:
         words = terms(query)
         lookup = is_lookup(query.split())        # "HX-55821" as typed, not split into hx and 55821
         meaning, lexical, named = await asyncio.gather(
-            self._meaning(query, kinds) if not lookup else asyncio.sleep(0, {}),
-            asyncio.to_thread(self._words, words, kinds),
-            asyncio.to_thread(self._names, words, kinds) if RANKER == "hybrid" else asyncio.sleep(0, []))
+            self._meaning_or_none(query, kinds, MEANING_WAIT if typing else None) if not lookup
+            else asyncio.sleep(0, {}),
+            asyncio.to_thread(self._words, words, kinds, grow),
+            asyncio.to_thread(self._names, words, kinds, grow) if RANKER == "hybrid" else asyncio.sleep(0, []))
         paths = set(meaning) | {p for p, _ in lexical} | {p for p, _ in named}
         if not paths:
             return []
@@ -297,7 +344,58 @@ class Searcher:
         ranked, copies, versions = await asyncio.to_thread(self._collapse, ranked, files, chosen, limit)
         return self._results(ranked, chosen, files, words, copies, versions)
 
+    def keywords(self, query: str, kind: str | None = None, limit: int = 8) -> list[dict]:
+        """An instant answer for each keystroke, from the word index alone, before the question's meaning is known:
+        files whose name or text holds the typed words, the last one also as the start of longer words once it has
+        PREFIX_LETTERS letters (unless the text ends in a space). Words of one or two letters without a digit ("a",
+        "of") are left out unless they are all there is, so "photo of a zeb" still finds the zebra photo by its
+        name. In the same shape as `search`, without copies and versions (telling them apart reads the files)."""
+        typed = terms((query or "").strip())
+        if not typed:
+            return []
+        limit = max(1, min(int(limit), 30))
+        telling = [w for w in typed if len(w) >= PREFIX_LETTERS or any(c.isdigit() for c in w)]
+        words = telling or typed
+        # Not ORDER BY rank: that scores every match first. The first INSTANT_MATCHES are scored and sorted here.
+        found = sorted(self.store.query(
+            "SELECT rowid AS id, bm25(file_chunks_fts) AS rank FROM file_chunks_fts WHERE file_chunks_fts MATCH ? "
+            "LIMIT ?", (expression(words, growing(query or "", True)), INSTANT_MATCHES)),
+            key=lambda r: (r["rank"], r["id"]))
+        chosen: dict[str, int] = {}
+        files: dict[str, dict] = {}
+        kept: list[str] = []
+        for start in range(0, len(found), INSTANT_SLICE):
+            if len(kept) >= limit:
+                break
+            ids = [r["id"] for r in found[start:start + INSTANT_SLICE]]
+            owner = {r["id"]: r["path"] for r in self._rows("SELECT id, path FROM file_chunks WHERE id IN ({})", ids)}
+            fresh = []
+            for piece in ids:
+                path = owner.get(piece)
+                if path is not None and path not in chosen:
+                    chosen[path] = piece
+                    fresh.append(path)
+            files.update({r["path"]: r for r in self._rows(
+                "SELECT path, kind, size, holds FROM files WHERE path IN ({})", fresh)})
+            kept += [p for p in fresh if p in files and (not kind or files[p]["kind"] == kind)]
+        return self._results(kept[:limit], chosen, files, typed, {}, {})
+
     # ---- meaning ---------------------------------------------------------------
+
+    async def _meaning_or_none(self, query: str, kinds: set[str] | None,
+                               wait: float | None) -> dict[str, tuple[float, int]]:
+        """The meaning ranking, or none when the embedding fails or takes longer than `wait` seconds: the answer
+        then goes out from words and names. A late embedding is not cancelled but left to finish. Cancelled while
+        the embedder starts its server again (Embedder.recover), the restart's lock would be let go while the
+        restart goes on in its thread, and the next question could start a second server; left to finish, the
+        server is up for the next keystroke and the vector is kept for the next search of the same words."""
+        task = asyncio.ensure_future(self._meaning(query, kinds))
+        self._embedding.add(task)                  # the event loop keeps only a weak reference to a task
+        task.add_done_callback(self._embedding.discard)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), wait)
+        except Exception:                          # late, the server gone, an HTTP error, a malformed answer
+            return {}
 
     async def _meaning(self, query: str, kinds: set[str] | None) -> dict[str, tuple[float, int]]:
         """Each file's best similarity (standardised within its piece's modality when STANDARDISE) and the piece
@@ -415,18 +513,19 @@ class Searcher:
 
     # ---- words and names -------------------------------------------------------------
 
-    def _words(self, words: list[str], kinds: set[str] | None) -> list[tuple[str, int]]:
+    def _words(self, words: list[str], kinds: set[str] | None, grow: str | None = None) -> list[tuple[str, int]]:
         """Files in BM25 order (SQLite FTS5) by their best piece holding every word, with that piece. Ranked inside
         the full-text index first and only then joined to the pieces: joined in one query, SQLite read the piece
-        behind every match (6 s for a question whose words matched 130,000 of 332,000 pieces)."""
+        behind every match (6 s for a question whose words matched 130,000 of 332,000 pieces). `grow`: the word
+        being typed, also as the start of longer words (this index keeps words as written, so a prefix reaches
+        every word it begins)."""
         if not words:
             return []
         joiner = " AND " if RANKER == "hybrid" else " OR "
-        expression = joiner.join(f'"{w}"' for w in words[:16])
         depth = WORD_DEPTH * (4 if kinds else 1) if RANKER == "hybrid" else 1000
         ranked = [r["id"] for r in self.store.query(
             "SELECT rowid AS id FROM file_chunks_fts WHERE file_chunks_fts MATCH ? "
-            "ORDER BY bm25(file_chunks_fts) LIMIT ?", (expression, depth))]
+            "ORDER BY bm25(file_chunks_fts) LIMIT ?", (expression(words, grow, joiner), depth))]
         owner = {r["id"]: r["path"] for r in self._rows("SELECT id, path FROM file_chunks WHERE id IN ({})", ranked)}
         found: dict[str, int] = {}
         for chunk in ranked:
@@ -434,43 +533,43 @@ class Searcher:
                 found.setdefault(owner[chunk], chunk)
         return list(found.items())
 
-    def _names(self, words: list[str], kinds: set[str] | None) -> list[tuple[str, int]]:
+    def _names(self, words: list[str], kinds: set[str] | None, grow: str | None = None) -> list[tuple[str, int]]:
         """Files and folders whose own name (and kind) holds every word, best BM25 first. When none does: folders
         named with the folder they are in ("audio downloads"); then the words that only say what kind of file is
-        wanted left out ("costa rica pics"); then a misspelt word taken as the nearest name word ("personel")."""
+        wanted left out ("costa rica pics"); then a misspelt word taken as the nearest name word ("personel").
+        `grow`: the word being typed, also as the start of longer words."""
         if not words:
             return []
-        found = self._name_pieces(words, kinds)
+        found = self._name_pieces(words, kinds, grow=grow)
         if not found and len(words) > 1:
-            found = self._name_pieces(words, kinds, with_parent=True, folders_only=True)
+            found = self._name_pieces(words, kinds, grow=grow, with_parent=True, folders_only=True)
         rest = words
         if not found:
             rest = [w for w in words if w not in FILLER]
             if rest and len(rest) < len(words):
-                found = self._name_pieces(rest, kinds)
+                found = self._name_pieces(rest, kinds, grow=grow)
             else:
                 rest = words
         if not found and rest:
             vocabulary = self._words_of_names()
-            corrected = [w if self._name_holds(w) else (nearest_word(w, vocabulary) or w) for w in rest]
+            corrected = [w if self._name_holds(w, grow) else (nearest_word(w, vocabulary) or w) for w in rest]
             if corrected != rest:
-                found = self._name_pieces(corrected, kinds)
+                found = self._name_pieces(corrected, kinds, grow=grow)
         return found
 
-    def _name_pieces(self, words: list[str], kinds: set[str] | None, *, with_parent: bool = False,
-                     folders_only: bool = False) -> list[tuple[str, int]]:
-        expression = " AND ".join(f'"{w}"' for w in words[:16])
+    def _name_pieces(self, words: list[str], kinds: set[str] | None, *, grow: str | None = None,
+                     with_parent: bool = False, folders_only: bool = False) -> list[tuple[str, int]]:
         depth = WORD_DEPTH * (4 if kinds else 1)
         if with_parent:
             rows = self.store.query(
                 "SELECT c.id, c.path, f.kind, bm25(file_chunks_fts) AS rank FROM file_chunks_fts "
                 "JOIN file_chunks c ON c.id = file_chunks_fts.rowid JOIN files f ON f.path = c.path "
                 "WHERE file_chunks_fts MATCH ? AND c.modality = 'name' AND f.kind = 'folder' ORDER BY rank LIMIT ?",
-                (expression, depth))
+                (expression(words, grow), depth))
             return [(r["path"], r["id"]) for r in rows]
         rows = self.store.query(
             "SELECT rowid AS id, bm25(file_names) AS rank FROM file_names WHERE file_names MATCH ? ORDER BY rank LIMIT ?",
-            (expression, depth))
+            (expression(words, grow, stem=self._stem_begun(grow)), depth))
         owner = {r["id"]: (r["path"], r["kind"]) for r in self._rows(
             "SELECT c.id, c.path, f.kind FROM file_chunks c JOIN files f ON f.path = c.path WHERE c.id IN ({})",
             [r["id"] for r in rows])}
@@ -483,22 +582,34 @@ class Searcher:
                 found.setdefault(path, row["id"])
         return list(found.items())
 
-    def _name_holds(self, word: str) -> bool:
-        return self.store.one("SELECT rowid FROM file_names WHERE file_names MATCH ? LIMIT 1", (f'"{word}"',)) is not None
+    def _name_holds(self, word: str, grow: str | None = None) -> bool:
+        return self.store.one("SELECT rowid FROM file_names WHERE file_names MATCH ? LIMIT 1",
+                              (expression([word], grow, stem=self._stem_begun(grow)),)) is not None
 
-    def _words_of_names(self) -> list[tuple[str, int]]:
-        """The words of every name, with how many names hold each; read once in COUNT_CACHE seconds."""
+    def _stem_begun(self, grow: str | None) -> str | None:
+        """The longest word of the names index (porter-stemmed) that the word being typed begins with and goes
+        past, if any. A typed prefix is stemmed too, and then reaches only stems that begin with it: "runni" finds
+        no "run", the stem of "running", though the name says "running"; the longest such stem is the likeliest
+        one of the word being typed. Only for a word of letters: the index splits "scan_0042" and "IMG_4123" into
+        words of their own, and "scan" is not where they were going."""
+        if not grow or not grow.isalpha():
+            return None
+        stems = self._words_of_names(as_set=True)
+        return next((grow[:n] for n in range(len(grow) - 1, PREFIX_LETTERS - 1, -1) if grow[:n] in stems), None)
+
+    def _words_of_names(self, as_set: bool = False):
+        """The words of every name, with how many names hold each (or, `as_set`, the words alone); read once in
+        COUNT_CACHE seconds."""
         now = time.monotonic()
-        if self._name_words is not None and now - self._name_words[1] < COUNT_CACHE:
-            return self._name_words[0]
-        try:
-            self.store.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.file_name_words USING fts5vocab(main, "
-                               "'file_names', 'row')")
-            words = [(r["term"], r["doc"]) for r in self.store.query("SELECT term, doc FROM temp.file_name_words")]
-        except Exception:
-            words = []
-        self._name_words = (words, now)
-        return words
+        if self._name_words is None or now - self._name_words[2] >= COUNT_CACHE:
+            try:
+                self.store.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.file_name_words USING fts5vocab(main, "
+                                   "'file_names', 'row')")
+                words = [(r["term"], r["doc"]) for r in self.store.query("SELECT term, doc FROM temp.file_name_words")]
+            except Exception:
+                words = []
+            self._name_words = (words, {word for word, _ in words}, now)
+        return self._name_words[1] if as_set else self._name_words[0]
 
     # ---- folders the results gather in ---------------------------------------------
 

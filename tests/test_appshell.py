@@ -105,7 +105,7 @@ console.log(JSON.stringify([
     def test_dictation_puts_the_words_in_the_box_and_never_sends_them(self):
         web = appshell.app_dir().parent / "coderunner" / "server" / "web" / "app"
         page, markup = (web / "app.js").read_text(), (web / "index.html").read_text()
-        code = page[page.index("// ---- dictation"):page.index("refreshStarters();         // the tested starters")]
+        code = page[page.index("// ---- dictation"):page.index("refreshStarters();         // the starters")]
         self.assertIn('fetch("/api/voice", {method: "POST"', code)
         self.assertIn("box.setRangeText(", code)                 # at the cursor, after what is there
         self.assertNotIn("requestSubmit", code)                  # the owner reads it and sends it
@@ -201,6 +201,19 @@ console.log(JSON.stringify([
         code = "\n".join(line for line in page.splitlines() if not line.strip().startswith("//"))
         self.assertNotRegex(code, r"favicon|googleusercontent|icons\.duckduckgo")     # no icon service is asked
 
+    def test_the_search_box_finds_files_once_typing_stops_and_keeps_only_the_latest_answer(self):
+        root = appshell.app_dir().parent
+        web = root / "coderunner" / "server" / "web" / "app"
+        done = subprocess.run(["node", str(root / "tests" / "js" / "filesearch_test.mjs"), str(web / "filesearch.js")],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr[-800:])
+        page, markup = (web / "app.js").read_text(), (web / "index.html").read_text()
+        self.assertIn('placeholder="Search tasks and files…" aria-label="Search tasks and files"', markup)
+        # A found file opens the way a file an answer links to does, and the search never trips the offline line.
+        self.assertIn('new CustomEvent("open-file", {detail: {path: f.path}})', page)
+        self.assertIn('settingsUI.open("files")', page[page.index("function drawFileMatches"):])
+        self.assertIn("fileSearch({get: askQuietly,", page)
+
     def test_the_checkouts_own_electron_is_used_before_coderunners_copy(self):
         app = self.home / "checkout" / "app"
         self.assertIsNone(appshell.installed(app))
@@ -232,6 +245,36 @@ console.log(JSON.stringify([
         with mock.patch.object(appshell, "build", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "no build for this platform"):
                 appshell.install()
+
+    def test_a_download_that_fails_or_is_interrupted_says_so_plainly_and_leaves_no_partial_file(self):
+        class Dropped:
+            def __init__(self, error):
+                self.error = error
+
+            def __enter__(self):
+                return self
+
+            def raise_for_status(self):
+                pass
+
+            def iter_bytes(self, size):
+                yield b"half of it"
+                raise self.error
+
+            def __exit__(self, *exc):
+                return False
+
+        for error in (appshell.httpx.ConnectError("offline"), OSError("broken pipe")):
+            with mock.patch.object(appshell, "build", return_value=("darwin-arm64", "0" * 64)), \
+                    mock.patch.object(appshell.httpx, "stream", return_value=Dropped(error)):
+                with self.assertRaisesRegex(RuntimeError, r"could not be downloaded.*run `coderunner app` again"):
+                    appshell.install()
+            self.assertEqual(list(appshell.managed_dir().iterdir()), [])
+        with mock.patch.object(appshell, "build", return_value=("darwin-arm64", "0" * 64)), \
+                mock.patch.object(appshell.httpx, "stream", return_value=Dropped(KeyboardInterrupt())):
+            with self.assertRaises(KeyboardInterrupt):
+                appshell.install()
+        self.assertEqual(list(appshell.managed_dir().iterdir()), [])
 
     def test_the_app_opens_on_this_home_in_a_process_of_its_own(self):
         binary = self.fake_electron(appshell.managed_dir())

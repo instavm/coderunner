@@ -576,19 +576,21 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse({"result": result, "images": images})
 
     async def open_file(request: Request):
-        """A file an answer links to, opened on this computer when the owner clicks it: only a file in the shared
-        folders. Documents, pictures, sound and video open in their usual app; anything that could run (an app,
-        a script, code) is shown in Finder instead, so a link written by a model never starts a program."""
+        """A file an answer links to, or the search box found, opened on this computer when the owner clicks it:
+        only a file in the shared folders. Documents, pictures, sound and video open in their usual app; anything
+        that could run (an app, a script, code) is shown in Finder instead, so a link written by a model never
+        starts a program. A folder (search finds those too) is shown in Finder: an app is a folder as well."""
         index = svc.files
         try:
             body = await request.json()
             path = pathlib.Path(os.path.expanduser(str(body.get("path") or ""))).resolve()
         except Exception:
             return JSONResponse({"error": "Which file?"}, status_code=400)
-        if index is None or not path.is_file() or not index.folders.inside(str(path)):
+        if index is None or not (path.is_file() or path.is_dir()) or not index.folders.inside(str(path)):
             return JSONResponse({"error": "That file is not in your shared folders."}, status_code=404)
         from ..files.kinds import AUDIO, DATA, DOCS, IMAGES, PROSE, VIDEO
-        opens = path.suffix.lower() in PROSE | DATA | DOCS | IMAGES | AUDIO | VIDEO and not os.access(path, os.X_OK)
+        opens = (path.is_file() and path.suffix.lower() in PROSE | DATA | DOCS | IMAGES | AUDIO | VIDEO
+                 and not os.access(path, os.X_OK))
         if sys.platform == "darwin":
             argv = ["open", str(path)] if opens else ["open", "-R", str(path)]
         else:
@@ -600,17 +602,30 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse({"opened": opens, "shown": not opens})
 
     async def files(request: Request):
+        """GET without `q`: the index's status. GET with `q`: the files that answer it, best first (`kind` keeps
+        files of one kind, `limit` says how many, 8 by default). Two answers for a search box, asked for together
+        while the question is typed:
+          `instant=1`  at once, from the word index alone, no model: the typed words, the last one also as the
+                       start of longer words unless the text ends in a space;
+          `typing=1`   the full search, the last word read the same way, and the question's meaning waited for
+                       at most a moment (search.MEANING_WAIT), then words and names answer without it.
+        POST: share or forget a folder or a source, or index now."""
         index = svc.files
         if index is None:
             return JSONResponse({"error": "file index unavailable"}, status_code=503)
         if request.method == "GET":
-            query = request.query_params.get("q")
+            params = request.query_params
+            query = params.get("q")
             if query:
                 try:
-                    limit = int(request.query_params.get("limit") or 8)
+                    limit = int(params.get("limit") or 8)
                 except ValueError:
                     limit = 8
-                return JSONResponse(await index.search(query, request.query_params.get("kind") or None, limit))
+                kind = params.get("kind") or None
+                if (params.get("instant") or "").lower() in ("1", "true"):
+                    return JSONResponse(await index.keywords(query, kind, limit))
+                typing = (params.get("typing") or "").lower() in ("1", "true")
+                return JSONResponse(await index.search(query, kind, limit, typing=typing))
             return JSONResponse(index.status())
         body = await request.json()
         try:

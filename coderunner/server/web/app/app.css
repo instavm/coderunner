@@ -325,6 +325,9 @@ a.att-file:hover { border-color: var(--accent); }
 .ask.closed { border-color: var(--line); border-left-color: var(--line-strong); background: var(--surface-2); box-shadow: none; }
 
 .composer-shell { position: relative; width: min(740px, calc(100% - 36px)); margin: 0 auto 14px; }
+/* The model still loading after a login or a restart, or not started: one quiet line over the task box. */
+.model-state { display: flex; align-items: center; gap: 8px; padding: 0 6px 8px; }
+.model-state[hidden] { display: none; }
 #composer { display: flex; flex-direction: column; width: 100%; margin: 0; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 16px; padding: 0; box-shadow: var(--shadow-card); transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
 #composer:focus-within { border-color: color-mix(in srgb, var(--text) 28%, transparent); box-shadow: var(--shadow-card), 0 0 0 3px var(--focus-ring); }
 #composer[hidden] { display: none; }
@@ -827,6 +830,7 @@ button.b-item:disabled { color: var(--muted); cursor: default; }
 
 /* A model for each job: one line each. */
 .roles { border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); padding: 3px 14px; text-align: left; }
+.roles-note { margin: 6px 0 0; text-align: left; }
 .role { display: grid; grid-template-columns: 18px 104px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
 .role:first-child { border-top: 0; }
 .ico { width: 18px; height: 18px; fill: none; stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
@@ -880,9 +884,23 @@ button.setup-other:hover { color: var(--accent); }
 /* How it was chosen, and what setup printed: a click away. */
 .setup-why { margin-top: 9px; }
 /* At the window's opening height the plan, its memory note and the other way in all fit without scrolling. */
+/* The reach step's choices: whole rows to click, close enough together that eight of them, the button and the
+   way to skip all fit the app's window. */
+.setup .set-row { min-height: 38px; padding: 7px 14px; cursor: pointer; text-align: left; }
+.setup .set-row:hover { background: var(--surface-hover); }
+.setup .set-row input[type="checkbox"] { cursor: pointer; }
+/* First run: the setup screens say what is happening themselves, the daemon starting again with its model
+   included, so the "Reconnecting" bar stays away. */
+.first-run #offline, .first-run .model-state { display: none; }
+/* The app's own window opens 720 high: the one button must be on screen without scrolling, also on a Mac that
+   shows the memory note above it. */
 @media (max-height: 760px) {
-  .tiles { margin-top: 16px; } .setup-label { margin-top: 14px; } .role { padding: 6px 0; } .disk { margin-top: 12px; }
-  .setup-note { margin-top: 9px; padding: 7px 12px; } .setup-go { margin-top: 14px; } .setup-other { margin-top: 8px; }
+  .setup-logo { width: 34px; height: 34px; border-radius: 9px; } .setup-brand { margin-top: 6px; }
+  .setup h1 { font-size: 23px; margin-top: 8px; }
+  .tiles { margin-top: 12px; } .tile { padding: 8px 10px 7px; }
+  .preset-grid { margin-top: 8px; } .preset-card { padding: 8px 13px; gap: 2px; }
+  .setup-label { margin-top: 10px; margin-bottom: 6px; } .role { padding: 4px 0; } .disk { margin-top: 10px; }
+  .setup-note { margin-top: 8px; padding: 6px 12px; } .setup-go { margin-top: 12px; } .setup-other { margin-top: 8px; }
 }
 .setup-why[hidden] { display: none; }
 .setup-why summary { cursor: pointer; color: var(--muted); font-size: 12.5px; list-style: none; }
@@ -1024,6 +1042,11 @@ button.setup-other:hover { color: var(--accent); }
 .conv-act .ico { width: 13px; height: 13px; stroke: currentColor; }
 .conv-act:hover { background: var(--surface); color: var(--text); }
 .conv-act.danger:hover { color: var(--danger); }
+/* Files the search box found, under the tasks it found */
+.conv-files .conv-group:first-child { padding-top: 11px; }
+#conversations > .conv-files:first-child .conv-group:first-child { padding-top: 4px; }
+.conv .w { color: var(--faint); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.conv-note { padding: 6px 10px; font-size: 12.5px; color: var(--faint); }
 
 /* ---- header pills, approval bar, checkpoints & recovery ---- */
 .pill-btn { border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-size: 12px;

@@ -23,8 +23,7 @@ _BENCH_LOCK = asyncio.Lock()
 def run_tier0(config=None, *, force: bool = False, include_cdn: bool = True,
               progress: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
     """Run Tier 0 pre-download bare-metal Mac probe (Metal GPU + Core ML ANE + SSD + HF CDN)."""
-    sandbox_gb = float(config.get("sandbox.memory_gb") or 2) if config is not None else 2.0
-    hw = hardware.detect(sandbox_gb)
+    hw = hardware.detect(config=config) if config is not None else hardware.detect(2.0)
     return probe.run(hw=hw, include_cdn=include_cdn, force=force, progress=progress)
 
 

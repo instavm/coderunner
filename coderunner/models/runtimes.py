@@ -51,6 +51,35 @@ def _spawn(name: str, cmd: list[str], env: dict | None = None) -> subprocess.Pop
     return proc
 
 
+class _Earlier:
+    """A server process a daemon before this one started, waited for like a new one."""
+
+    def __init__(self, name: str, pid: int, expect: str):
+        self.name, self.pid, self.expect, self.returncode = name, pid, expect, None
+
+    def poll(self) -> int | None:
+        if self.returncode is None and not _alive(self.name, self.pid, self.expect):
+            self.returncode = -1
+        return self.returncode
+
+
+def _launch(name: str, expect: str, cmd: list[str], env: dict | None = None):
+    """The server its pidfile names while that one is still alive, else a new one. A daemon that stops while its
+    model loads (a restart in place) leaves the server loading, and /health answers only once the weights are in:
+    a second server started then could not listen on the port, and the first would be left with no pidfile to be
+    stopped by. One from before is taken only when it serves the same port: a pidfile kept over a reboot can
+    name a pid that is now another process of the same kind (the daemon is a python process too)."""
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        pid = int(_pidfile(name).read_text().strip())
+        if name in _procs and _procs[name].pid == pid and _procs[name].poll() is None:
+            return _procs[name]                 # this daemon's own, still loading
+        port = cmd[cmd.index("--port") + 1] if "--port" in cmd[:-1] else None
+        if name not in _procs and _alive(name, pid, expect) and port is not None and f"--port {port}" in \
+                subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout:
+            return _Earlier(name, pid, expect)
+    return _spawn(name, cmd, env)
+
+
 def _alive(name: str, pid: int, expect: str) -> bool:
     if name in _procs and _procs[name].pid == pid:
         return _procs[name].poll() is None
@@ -546,8 +575,28 @@ class LlamaCppRuntime(Runtime):
         return self.binary() is not None
 
     def can_install(self) -> bool:
-        """Whether llama.cpp publishes a build for this platform (pull fetches it when no llama-server is here)."""
+        """Whether llama.cpp publishes a build for this platform (pull fetches it when CodeRunner has none)."""
         return llama_build_for_host() is not None
+
+    def own_build(self) -> bool:
+        """Whether a build CodeRunner installed (assistant_dir()/runtimes/llama-b*) is here, not only one on PATH."""
+        return any((paths.assistant_dir() / "runtimes").glob("llama-b*/**/llama-server"))
+
+    def ensure_build(self, progress: Progress | None = None) -> None:
+        """Install the pinned, checksum-verified build unless CodeRunner has one. A Homebrew llama-server on PATH
+        used to stand in for it for good, though its flags were never tested with it (and Homebrew's is often
+        older); it is used only when the pinned build cannot be installed."""
+        if self.own_build() or not self.can_install():
+            if not self.binary():
+                self.install(progress)
+            return
+        try:
+            self.install(progress)
+        except Exception as exc:
+            if not self.binary():
+                raise
+            if progress:
+                progress(f"llama.cpp's own build could not be installed ({exc}); using {self.binary()}")
 
     def running(self) -> bool:
         return _ok(f"http://127.0.0.1:{self.port}/health")
@@ -563,8 +612,7 @@ class LlamaCppRuntime(Runtime):
         self.state_path.write_text(json.dumps(state, indent=2))
 
     def pull(self, entry: dict, progress: Progress | None = None) -> None:
-        if not self.binary():
-            self.install(progress)
+        self.ensure_build(progress)
         art = entry["artifacts"]["gguf"]
         hub = self.hub or Hub()
         if art.get("url"):
@@ -707,7 +755,7 @@ class LlamaCppRuntime(Runtime):
         active = self._state().get("active")
         if not active:
             raise RuntimeError("No llama.cpp model is configured; run setup first")
-        proc = _spawn("llama-server", self.command(active))
+        proc = _launch("llama-server", "llama-server", self.command(active))
         _wait_ready(self.running, proc, timeout, "llama-server", str(paths.assistant_dir() / "logs" / "llama-server.log"))
 
     def stop(self) -> None:
@@ -827,7 +875,7 @@ class PrismRuntime(LlamaCppRuntime):
         active = self._state().get("active")
         if not active:
             raise RuntimeError("No Bonsai model is configured; run setup first")
-        proc = _spawn("prism-server", self.command(active))
+        proc = _launch("prism-server", "llama-server", self.command(active))
         _wait_ready(self.running, proc, timeout, "prism llama-server", str(paths.assistant_dir() / "logs" / "prism-server.log"))
 
     def stop(self) -> None:
@@ -852,6 +900,11 @@ class DriverRuntime(LlamaCppRuntime):
         if configured and os.access(configured, os.X_OK):
             return configured
         return super().binary()
+
+    def own_build(self) -> bool:
+        """A binary the owner named in models.driver.binary counts as theirs to keep: nothing is installed over it."""
+        configured = (self.config.get("models.driver.binary") if self.config else "") or ""
+        return bool(configured and os.access(configured, os.X_OK)) or super().own_build()
 
     def command(self, active: dict) -> list[str]:
         cmd = [self.binary() or "llama-server", "-m", active["model"]]
@@ -911,7 +964,7 @@ class JudgeRuntime(LlamaCppRuntime):
         active = self._state().get("active")
         if not active:
             raise RuntimeError("No safety judge model is prepared")
-        proc = _spawn("llama-judge", self.command(active))
+        proc = _launch("llama-judge", "llama-server", self.command(active))
         _wait_ready(self.running, proc, timeout, "the safety judge",
                     str(paths.assistant_dir() / "logs" / "llama-judge.log"))
 
@@ -1148,7 +1201,7 @@ class MLXRuntime(OpenAIRuntime):
         active = self._state().get("active")
         if not active:
             raise RuntimeError("No MLX model is prepared")
-        proc = _spawn("mlx-server", self.command(active))
+        proc = _launch("mlx-server", "python", self.command(active))
         _wait_ready(self.running, proc, timeout, "mlx-lm server", str(paths.assistant_dir() / "logs" / "mlx-server.log"))
 
     def stop(self) -> None:

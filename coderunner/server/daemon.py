@@ -102,6 +102,33 @@ async def notify_desktop(title: str, text: str) -> None:
 
 
 RESTART_AFTER_S = 4         # after setup from the app: time for the app to read the outcome
+SERVER_STOP_S = 2           # what a stopping HTTP server gives requests in flight before it closes them
+
+
+async def _on_own_thread(fn: Callable, *args):
+    """fn(*args) on a thread of its own that a stopping daemon does not wait for. asyncio.to_thread's threads are
+    joined when the loop closes and again when Python exits, so a stop while a model loads (up to ten minutes)
+    would wait for the load. The server it started goes on loading, and a daemon started again in place waits
+    for that one instead of starting a second (runtimes._launch)."""
+    import threading
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def settle(result, error) -> None:
+        if not done.done():
+            done.set_exception(error) if error is not None else done.set_result(result)
+
+    def work() -> None:
+        result, error = None, None
+        try:
+            result = fn(*args)
+        except Exception as exc:
+            error = exc
+        with contextlib.suppress(RuntimeError):     # the loop has closed: nobody waits for it any more
+            loop.call_soon_threadsafe(settle, result, error)
+
+    threading.Thread(target=work, name="model-start", daemon=True).start()
+    return await done
 
 
 class Daemon:
@@ -116,7 +143,20 @@ class Daemon:
         self._stop: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self.restart_requested = False
+        # A 16 GB Mac loads its model when there is room for it, else the low-memory model set up beside it. This
+        # run's choice is kept in memory only (Config.run): everything built below uses it, nothing saves it.
+        from ..models import manager
+        try:
+            self.chat_run, failed = manager.chat_for_start(self.config), ""
+        except Exception as exc:                 # the model set up starts, as it did before
+            self.chat_run, failed = None, str(exc)[:300]
+        manager.use_for_run(self.config, self.chat_run)
         self.svc = self._build()
+        if self.chat_run and self.chat_run["low_memory"]:
+            self.svc.audit.write("model.low_memory", model=self.chat_run["chat"], need_gb=self.chat_run["need_gb"],
+                                 free_gb=self.chat_run["free_gb"])
+        elif failed:
+            self.svc.audit.write("model.low_memory_failed", error=failed)
         from .setup import SetupJob
         self.setup = SetupJob(self.config, self.svc.audit, on_done=self._after_setup)
         from .check import CheckJob
@@ -133,6 +173,83 @@ class Daemon:
         self.restart_requested = True
         if self._loop is not None and self._stop is not None:
             self._loop.call_soon_threadsafe(self._loop.call_later, RESTART_AFTER_S, self._stop.set)
+
+    # ---- the local model's start -------------------------------------------
+
+    # The local chat model's start, for /api/status and for whatever needs the model: "" when there is none for
+    # this daemon to start (not set up, remote mode, an endpoint the owner runs), else "starting", "ready" or
+    # "failed" with _model_error, one line saying why.
+    _model_state = ""
+    _model_error = ""
+    _model_start: asyncio.Task | None = None
+    _model_runtime: Any = None
+
+    def _start_model(self) -> asyncio.Task:
+        """Start the local models in the background (manager.ensure_running), one start at a time."""
+        if self._model_start is None or self._model_start.done():
+            if self._model_runtime is not None:     # said before the first status request can be answered
+                self._model_state, self._model_error = "starting", ""
+            self._model_start = asyncio.get_running_loop().create_task(self._starting())
+            self._tasks.append(self._model_start)
+        return self._model_start
+
+    def start_model_again(self) -> bool:
+        """The app's Try again after a failed start; False when the model is starting, ready or not ours."""
+        if self._model_state != "failed":
+            return False
+        self._start_model()
+        return True
+
+    async def _starting(self) -> None:
+        from ..models import manager
+        rt = self._model_runtime
+        try:
+            await _on_own_thread(manager.ensure_running, self.config)
+        except Exception as exc:
+            self.svc.audit.write("models.start_failed", error=str(exc))
+            # It starts the step judge and the embedding server too: the chat model may be up all the same.
+            if rt is not None and not await asyncio.to_thread(rt.running):
+                self._model_state = "failed"
+                self._model_error = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:200]
+                return
+        # Starting ends when the servers answer, not after the warm-up: a task sent during the warm-up is served
+        # beside it (it reads the instructions itself if they are not read yet), and a warm-up that fails does
+        # not mean the model cannot answer.
+        if rt is not None:
+            self._model_state = "ready"
+        self._tasks.append(asyncio.create_task(self._warm()))
+
+    async def model_ready(self, start_again: bool = True, events=None) -> None:
+        """Returns once the local model answers, at once when there is none to start. A start that failed is
+        made once more (start_again), and ModelNotStarted says why when that fails too. Whatever needs the
+        model waits here: every message and task (handle_message, which tasks, resumed tasks, channels and
+        routines go through), thread names and voice turns. events: a task's event sender, told it waits."""
+        from .tasks import ModelNotStarted
+        if self._model_runtime is None:     # remote mode, the owner's endpoint: the start here is not its model
+            return
+        waited = False
+        for attempt in ("this", "again"):
+            start = self._model_start
+            if attempt == "again" and self._model_state == "failed" and start_again:
+                start = self._start_model()
+            if start is None or start.done():
+                continue
+            if events is not None and not waited:
+                events({"type": "queued", "model": True})
+            waited = True
+            await asyncio.shield(start)     # a task stopped while it waits does not stop the start
+        if waited and events is not None and self._model_state != "failed":
+            events({"type": "resumed"})
+        if self._model_state == "failed":
+            raise ModelNotStarted(self._model_error)
+
+    async def _index_files(self) -> None:
+        """The file index starts once the models have, as before the daemon listened first: its embedding server
+        is started with them, and indexing beside a loading model only slows both."""
+        if self._model_start is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._model_start)
+        await self.svc.files.run_forever()
 
     async def _warm(self) -> None:
         """Let the model read the instructions and tool list now, not when the first task arrives."""
@@ -151,7 +268,7 @@ class Daemon:
         on_demand = mode is True or str(mode).lower() == "true"
         if str(mode).lower() == "auto":
             from ..models import hardware
-            hw = hardware.detect(float(self.config.get("sandbox.memory_gb") or 2))
+            hw = hardware.detect(config=self.config)
             on_demand = (hw.gpu == "apple" and 0 < hw.ram_gb <= 10.0
                          and (self.config.get("browser.mode") or "dedicated") != "computer")
         if on_demand:
@@ -461,8 +578,15 @@ class Daemon:
         """remote: this one message on Claude (the owner's retry of a task the local model did not finish)."""
         conversation = f"{channel}:{chat_id}"
         if not remote and not self.config.get("models.chat") and not getattr(getattr(self, "svc", None), "remote", None):
+            # Search mode has no chat model by design (and no sandbox: installs from before it was recorded as a
+            # mode are told by that); anywhere else setup has not been finished yet.
+            if self.config.get("assistant.mode") != "search" and self.config.get("sandbox.driver") != "none":
+                return "No model is set up yet. Open the app to set one up, or run `coderunner setup`."
             return ("No local chat model is set up (search mode). Use the search tools from your own agent over "
                     "MCP (`coderunner mcp --tools search`), or run `coderunner setup` to add a model.")
+        ready = getattr(self, "model_ready", None)
+        if ready is not None and not remote:
+            await ready(events=events)          # still loading after a login or a restart: it waits
         agent = await self.claude_agent() if remote else self.svc.agent
         speaker = getattr(self, "speaker", None)
         if speaker is not None and not remote:
@@ -570,8 +694,11 @@ class Daemon:
         svc = self.svc
         return {
             "uptime": round(time.time() - self.started),
+            # state: the local model's start ("starting", "ready", or "failed" with error), when it is ours to start.
             "model": {"base_url": svc.llm.base_url, "model": svc.llm.model, "vision": svc.vision,
-                      "embedding": svc.embedding_model},
+                      "embedding": svc.embedding_model,
+                      **({"state": self._model_state} if self._model_state else {}),
+                      **({"error": self._model_error} if self._model_state == "failed" else {})},
             # Remote mode: Claude does the planning, the web pages and the step judging, and the app says so.
             "remote": svc.remote and {**svc.remote, "usage": dict(getattr(svc.llm, "usage", {}) or {}),
                                       "step_s": getattr(svc.llm, "step_seconds", lambda: None)()},
@@ -580,7 +707,9 @@ class Daemon:
                        (self.config.get("models.driver") or {}).get("model") or "",
                        "decision": svc.remote["model"] if svc.remote else self.config.get("models.decision") or "",
                        "embedding": self.config.get("models.embedding") or svc.embedding_model,
-                       "local_chat": self.config.get("models.chat") or ""},
+                       "local_chat": self.config.get("models.chat") or "",
+                       # The low-memory model is the one in use (chat above): the one set up needs more than was free.
+                       "low_memory": bool((getattr(self, "chat_run", None) or {}).get("low_memory"))},
             "sandbox": {"driver": self.driver.name, "url": svc.sandbox.base_url, "healthy": await svc.sandbox.health(),
                         # what its disk takes on the Mac (None where not measured), and the budget it is kept to
                         **self._disk_status()},
@@ -612,7 +741,10 @@ class Daemon:
             host = host_fn()
             error = _bind_error(host, port)
             if error is None:
-                server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on"))
+                # A stop does not wait on the app's open event streams, which never end by themselves: they held
+                # every restart (after setup, a model switch, an update) for the full ten seconds allowed below.
+                server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on",
+                                                timeout_graceful_shutdown=SERVER_STOP_S))
                 self._servers.append(server)
                 try:
                     await server.serve()
@@ -648,14 +780,6 @@ class Daemon:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.add_signal_handler(sig, stop.set)
 
-        from ..models import manager
-        try:
-            await asyncio.to_thread(manager.ensure_running, cfg)
-        except Exception as exc:
-            svc.audit.write("models.start_failed", error=str(exc))
-        self._tasks.append(asyncio.create_task(self._warm()))
-        self._tasks.append(asyncio.create_task(self._start_sandbox()))
-
         from .tasks import EventBus, Tasks
         self.bus = EventBus(svc.store)
         self.tasks = Tasks(self, self.bus)
@@ -664,16 +788,26 @@ class Daemon:
         attach_bus(self.bus, self.speaker)
         self.speaker.start()
         svc.speaker = self.speaker
+        # The window shows the app as soon as the daemon answers, so it listens first; loading the model takes
+        # tens of seconds, and what needs it waits for it (model_ready).
         admin = admin_app(svc, self)
-        self._tasks.append(asyncio.create_task(self._serve_with_retry(
-            admin, lambda: cfg.get("gateway.admin_bind", "127.0.0.1"), int(cfg.get("gateway.admin_port")), "admin")))
-        self._tasks.append(asyncio.create_task(self._serve_with_retry(
-            sandbox_app(svc), self._sandbox_bind, int(cfg.get("gateway.sandbox_port")), "sandbox")))
+        serving = [asyncio.create_task(self._serve_with_retry(
+            admin, lambda: cfg.get("gateway.admin_bind", "127.0.0.1"), int(cfg.get("gateway.admin_port")), "admin")),
+            asyncio.create_task(self._serve_with_retry(
+                sandbox_app(svc), self._sandbox_bind, int(cfg.get("gateway.sandbox_port")), "sandbox"))]
+        self._tasks.extend(serving)
+        from ..models import manager
+        try:
+            self._model_runtime = None if svc.remote else manager.local_chat(cfg)
+        except Exception:               # it is then started all the same, with no state to show
+            self._model_runtime = None
+        self._start_model()
+        self._tasks.append(asyncio.create_task(self._start_sandbox()))
         proxy_servers: list = []
         if cfg.get("sandbox.network") == "proxy":
             self._tasks.append(asyncio.create_task(self._proxy_with_retry(proxy_servers)))
         self._tasks.append(asyncio.create_task(svc.scheduler.run_forever()))
-        self._tasks.append(asyncio.create_task(svc.files.run_forever()))
+        self._tasks.append(asyncio.create_task(self._index_files()))
         self._tasks.append(asyncio.create_task(self.computer.watch_disk()))     # the VM's disk kept small
         if svc.chrome is not None:
             try:
@@ -714,8 +848,9 @@ class Daemon:
             await asyncio.wait(list(self.tasks.running.values()), timeout=10)
         for server in self._servers:
             server.should_exit = True
-        # Let the HTTP servers finish their own shutdown before cancelling the rest.
-        await asyncio.wait(self._tasks[:2], timeout=10)
+        # Let the HTTP servers finish their own shutdown before cancelling the rest. A model still loading is not
+        # waited for: its start is cancelled below and its thread left behind (_on_own_thread).
+        await asyncio.wait(serving, timeout=10)
         for channel in svc.channels.values():
             with contextlib.suppress(Exception):
                 await channel.stop()

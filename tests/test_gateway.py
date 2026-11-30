@@ -249,6 +249,59 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ran, [["open", str(shared / "Lease.pdf")], ["open", "-R", str(shared / "run.command")],
                                ["open", "-R", str(shared / "tool.py")]])
 
+    async def test_the_search_box_asks_for_the_instant_answer_and_the_typing_search(self):
+        asked = []
+
+        class Index:
+            async def search(self, query, kind=None, limit=8, typing=False):
+                asked.append(("search", query, kind, limit, typing))
+                return [{"path": "/d/full.pdf"}]
+
+            async def keywords(self, query, kind=None, limit=8):
+                asked.append(("keywords", query, kind, limit))
+                return [{"path": "/d/quick.pdf"}]
+        self.svc.files = Index()
+        admin = {"Authorization": "Bearer " + ADMIN}
+        async with self.client() as client:
+            get = lambda path: client.get(path, headers=admin)  # noqa: E731
+            quick = await get("/api/files?q=flower%20pho&limit=10&instant=1")
+            self.assertEqual(quick.json(), [{"path": "/d/quick.pdf"}])
+            full = await get("/api/files?q=flower%20pho&limit=10&typing=1")
+            self.assertEqual(full.json(), [{"path": "/d/full.pdf"}])
+            await get("/api/files?q=flower%20&typing=true&kind=image")
+            await get("/api/files?q=flower")                             # the agent's and `coderunner find`'s search
+            await get("/api/files?q=flower&typing=0&instant=no")
+            self.assertEqual((await client.get("/api/files?q=flower&instant=1")).status_code, 401)
+        self.assertEqual(asked, [("keywords", "flower pho", None, 10), ("search", "flower pho", None, 10, True),
+                                 ("search", "flower ", "image", 8, True), ("search", "flower", None, 8, False),
+                                 ("search", "flower", None, 8, False)])
+
+    async def test_a_found_folder_is_only_shown_in_finder_even_one_that_is_an_app(self):
+        import subprocess
+        import tempfile
+        from unittest import mock
+        shared = pathlib.Path(tempfile.mkdtemp()).resolve()
+        outside = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (shared / "Taxes 2025").mkdir()
+        (shared / "Tool.app" / "Contents").mkdir(parents=True)
+        (shared / "Trip.pdf").mkdir()                                    # a folder named like a document
+        self.svc.files = types.SimpleNamespace(folders=types.SimpleNamespace(
+            inside=lambda path: shared in pathlib.Path(path).parents))
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        admin = {"Authorization": "Bearer " + ADMIN}
+        with mock.patch("coderunner.server.gateway.subprocess.run", run), \
+                mock.patch("coderunner.server.gateway.sys.platform", "darwin"):
+            async with self.client() as client:
+                post = lambda path: client.post("/api/files/open", json={"path": str(path)}, headers=admin)  # noqa: E731
+                for name in ("Taxes 2025", "Tool.app", "Trip.pdf"):
+                    self.assertEqual((await post(shared / name)).json(), {"opened": False, "shown": True})
+                self.assertEqual((await post(outside)).status_code, 404)
+        self.assertEqual(ran, [["open", "-R", str(shared / name)] for name in ("Taxes 2025", "Tool.app", "Trip.pdf")])
+
     async def test_the_app_tells_when_the_owner_takes_and_hands_back_the_screen(self):
         class FakeBrowser:
             owner_control = False

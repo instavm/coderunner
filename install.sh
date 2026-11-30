@@ -56,6 +56,8 @@ BUILD_IMAGE=0
 SANDBOX_TAG="0.2.0"
 ASSISTANT=1
 MODEL=""
+TERMINAL_SETUP=0
+OPEN_APP=1
 
 usage() {
     cat <<'EOF'
@@ -75,7 +77,10 @@ Options:
                             (only owner-approved hosts; macOS). Default: default
   --build                   Build the sandbox image from this checkout
   --image NAME              Use a specific sandbox image
-  --model ID                Use this model instead of the hardware-based pick
+  --model ID                Use this model instead of the hardware-based pick (sets it up in this terminal)
+  --terminal-setup          Download and set up the model in this terminal instead of in the app.
+                            The default on a desktop is the app; over SSH or without a display it is the terminal
+  --no-open                 Do not open the app at the end (it prints the command to open it)
   --no-assistant            Install the sandbox and the coderunner CLI only (no model setup or login service)
   --desktop                 Bake the assistant's desktop (Xfce, VNC, Chrome) into a built image even with --no-assistant
   --search                  Search mode: the file index and the search tools for Claude Code, Codex and other
@@ -127,6 +132,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --search)
             SEARCH=1
+            shift
+            ;;
+        --terminal-setup)
+            TERMINAL_SETUP=1
+            shift
+            ;;
+        --no-open)
+            OPEN_APP=0
             shift
             ;;
         --no-assistant)
@@ -712,11 +725,14 @@ install_sandbox_linux() {
 
 # --------------------------------------------------------- host runtime ----
 
-# EmbeddingGemma 2 needs Ollama 0.36.0 and decision models 0.35.0. Homebrew installs are upgraded
-# here; otherwise `coderunner setup` fetches its own pinned copy on macOS (leaving the Ollama app
-# alone) or explains how to update.
+# Where Ollama is the model runtime (Linux, and Macs without Apple silicon), EmbeddingGemma 2 needs Ollama
+# 0.36.0 and decision models 0.35.0. Homebrew installs are upgraded here; otherwise model setup (in the app or
+# `coderunner setup`) fetches its own pinned copy on a Mac (leaving the Ollama app alone) or this explains how to
+# update. On Apple silicon models run on CodeRunner's own llama.cpp with Core ML embeddings, so an installed
+# Ollama is not used.
 MIN_OLLAMA="0.36.0"
 check_ollama_version() {
+    [[ "$OSTYPE" == "darwin"* && "$(uname -m)" == "arm64" ]] && return 0
     command -v ollama &> /dev/null || return 0
     local found
     found=$(ollama --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | tail -1)
@@ -728,7 +744,7 @@ check_ollama_version() {
     if [[ "$OSTYPE" == "darwin"* ]] && command -v brew &> /dev/null && brew list --formula ollama &> /dev/null; then
         brew upgrade ollama || echo "Warning: brew upgrade ollama failed."
     elif [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "coderunner setup will download its own copy of Ollama into $CODERUNNER_HOME/runtime."
+        echo "Model setup downloads its own copy of Ollama into $CODERUNNER_HOME/runtime."
         echo "If the Ollama app is running, update it from its menu (Restart to Update) or quit it first."
     else
         echo "Update it with the official script after reviewing it: curl -fsSL https://ollama.com/install.sh | sh"
@@ -791,6 +807,22 @@ fetch_python() {          # CodeRunner's own Python, under $CODERUNNER_HOME/runt
     [ -x "$dir/python/bin/python3" ] && echo "$dir/python/bin/python3"
 }
 
+# Where the model is set up: "app" (the default) or "terminal". The app's first-run screen shows the plan, the
+# downloads and their progress, so on a desktop the installer leaves the gigabytes to it. A named model, an explicit
+# --terminal-setup, or no screen to open the app on (an SSH session, Linux without X11 or Wayland) keeps the
+# whole setup in this terminal.
+setup_place() {
+    if [ -n "$MODEL" ] || [ "$TERMINAL_SETUP" = "1" ]; then
+        echo terminal
+    elif [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+        echo terminal
+    elif [[ "$OSTYPE" == linux* ]] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        echo terminal
+    else
+        echo app
+    fi
+}
+
 # A dedicated virtualenv holds the host assistant (`coderunner` CLI and
 # daemon) and the Claude Desktop stdio proxy, independent of system Python.
 setup_host_runtime() {
@@ -815,6 +847,19 @@ setup_host_runtime() {
         *":$bin:"*) ;;
         *) echo "Add $bin to your PATH to use the 'coderunner' command (or run $venv_dir/bin/coderunner)." ;;
     esac
+    # What the next steps print, so each command works as typed: the full path when the folder is not on PATH yet.
+    local cr="coderunner"
+    local path_note=""
+    case ":$PATH:" in
+        *":$bin:"*) ;;
+        *)
+            cr="$bin/coderunner"
+            case "${SHELL##*/}" in
+                zsh) path_note="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc   # then open a new terminal, to type just: coderunner" ;;
+                bash) path_note="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc   # then open a new terminal, to type just: coderunner" ;;
+                *) path_note="Add $bin to your PATH (in your shell's startup file), then open a new terminal, to type just: coderunner" ;;
+            esac ;;
+    esac
     [ "$ASSISTANT" = "1" ] || return 0
 
     if [ "$SEARCH" = "1" ]; then
@@ -829,22 +874,32 @@ setup_host_runtime() {
         fi
         echo
         echo "Next steps:"
-        echo "  coderunner files add ~/Documents                  index a folder (more with further adds)"
-        echo "  coderunner files sources add mail                 also messages, notes, calendar"
-        echo "  claude mcp add coderunner-search -- coderunner mcp --tools search"
-        echo "  coderunner find \"the lease for the apartment\"      search from the terminal"
+        [ -n "$path_note" ] && echo "  $path_note"
+        echo "  $cr files add ~/Documents                  index a folder (more with further adds)"
+        echo "  $cr files sources add mail                 also messages, notes, calendar"
+        echo "  claude mcp add coderunner-search -- $cr mcp --tools search"
+        echo "  $cr find \"the lease for the apartment\"      search from the terminal"
         return 0
     fi
 
-    # No Ollama or llama.cpp here is fine: `coderunner setup` fetches its own pinned copy of Ollama into
-    # $CODERUNNER_HOME/runtime (macOS and Linux), checked against its published checksum.
+    # No model runtime installed here is fine: setup, in the app or in the terminal, fetches what it needs, checked
+    # against its published checksum (llama.cpp and Core ML on Apple silicon; its own copy of Ollama elsewhere).
     check_ollama_version
 
-    setup_args=(setup --network "$NETWORK_MODE")
-    [ -n "$MODEL" ] && setup_args+=(--model "$MODEL")
-    if ! "$venv_dir/bin/coderunner" "${setup_args[@]}"; then
-        echo "⚠️  Model setup did not finish. Fix the issue above and run: coderunner setup"
+    local place
+    place=$(setup_place)
+    if [ "$place" = "app" ]; then
+        # Tokens and the network mode only; the app's first run downloads and checks the model.
+        setup_args=(setup --no-models --network "$NETWORK_MODE")
+    else
+        setup_args=(setup --network "$NETWORK_MODE")
+        [ -n "$MODEL" ] && setup_args+=(--model "$MODEL")
     fi
+    if ! "$venv_dir/bin/coderunner" "${setup_args[@]}"; then
+        echo "⚠️  Setup did not finish. Fix the issue above and run: coderunner setup"
+    fi
+    # The service goes in before the app opens: it starts the daemon, and the app's own `coderunner up` waits for
+    # that daemon instead of restarting it.
     if "$venv_dir/bin/coderunner" service install; then
         echo "✅ Assistant daemon installed as a login service."
     else
@@ -852,11 +907,26 @@ setup_host_runtime() {
     fi
     echo
     echo "Next steps:"
-    echo "  coderunner app                      open the app: tasks, the computer's screen, and setup if it did not finish"
-    echo "  coderunner chat                     talk to your assistant (approvals are asked in the terminal)"
-    echo "  coderunner status                   check the sandbox, model and daemon"
-    echo "  coderunner remote enable            reach it privately from your phone over Tailscale"
+    [ -n "$path_note" ] && echo "  $path_note"
+    echo "  $cr app                      open the app: tasks, the computer's screen, and setup if it did not finish"
+    echo "  $cr chat                     talk to your assistant (approvals are asked in the terminal)"
+    echo "  $cr status                   check the sandbox, model and daemon"
+    echo "  $cr remote enable            reach it privately from your phone over Tailscale"
     echo "  See ASSISTANT.md for channels, connectors and the safety model."
+    [ "$place" = "app" ] || return 0
+
+    # A reinstall over a home with a model already set up opens straight to the app, hence "if it shows".
+    echo
+    if [ "$OPEN_APP" = "0" ]; then
+        echo "Open the app with: $cr app"
+        echo "If it shows Set up your assistant, choose Download and set up to finish."
+    elif "$venv_dir/bin/coderunner" app; then
+        echo "The app is open. If it shows Set up your assistant, choose Download and set up to finish."
+    else
+        # The install itself is done; only the window did not open (Electron could not be fetched, say).
+        echo "⚠️  The app did not open. Try again with: $cr app"
+        echo "   Or set up the model in this terminal instead: $cr setup"
+    fi
 }
 
 if [ "$SEARCH" = "1" ]; then

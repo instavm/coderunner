@@ -129,8 +129,8 @@ server.listen(port, "127.0.0.1", () => {
     said.license = await text(); said.licenseAudit = await audit();
     await picture("5-license");
     setup = SETUP.running; await js(`location.reload(); true`); await wait(2500);
-    setup = {configured: true};                  // set up: the next poll brings the reach step
-    await wait(4000);
+    setup = {configured: true};                  // set up: the page loads again and shows the reach step it owes
+    await wait(6000);
     said.reach = await text(); said.reachAudit = await audit();
     await picture("6-reach", true);
     console.log(JSON.stringify(said, null, 1));

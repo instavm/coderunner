@@ -7,7 +7,7 @@ from unittest import mock
 
 from coderunner.core import paths
 from coderunner.core.config import Config
-from coderunner.models import catalog, discover, evidence, manager, runtimes
+from coderunner.models import bench, catalog, discover, evidence, manager, runtimes, tasks
 from test_models import FakeLlama, FakeRuntime, apple, linux, nvidia
 
 GiB = 1e9
@@ -73,6 +73,14 @@ def hub():
             ("UD-Q2_K_XL/Big-UD-Q2_K_XL-00002-of-00002.gguf", 47), ("Big-Q8_0.gguf", 10.9)),
         "models/mlx-community/Agent-27B-4bit/tree": [{"path": "model.safetensors", "size": int(16 * GiB)}],
     })
+
+
+def sample_tasks(model_id, hw, runtime, passed=6, total=6):
+    """Sample-task results for a model on this kind of machine, as `coderunner models bench --tasks` saves them."""
+    tasks.save({"suite": tasks.SUITE, "date": "2026-11-29", "machine": bench.fingerprint(hw), "model": model_id,
+                "runtime": runtime, "runtime_version": "", "build": model_id, "passed": passed, "total": total,
+                "seconds": 600.0, "median_request_s": 5.0, "slowed": False,
+                "tasks": [{"name": t.name, "passed": True, "seconds": 100.0} for t in tasks.TASKS]})
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -144,8 +152,12 @@ class DiscoveryTests(unittest.TestCase):
         evidence.save({"lab/Agent-27B": LIKE_GRANITE_30B})
         order = self.ranked(hw)
         self.assertGreater(order.index("hf-lab-agent-27b"), order.index("qwen3.5-9b"))
-        # Scores above every catalog model: first.
+        # Scores above every catalog model: still behind them until sample tasks have run it on this kind of
+        # machine (untested, Ornith 1.5 35B-A3B became a 32 GB Mac's default), then first.
         evidence.save({"lab/Agent-27B": STRONG})
+        order = self.ranked(hw)
+        self.assertGreater(order.index("hf-lab-agent-27b"), order.index("qwen3.5-4b"))
+        sample_tasks("hf-lab-agent-27b", hw, "ollama")
         self.assertEqual(self.ranked(hw)[0], "hf-lab-agent-27b")
 
     def test_scores_are_read_from_hub_eval_results(self):
@@ -176,6 +188,18 @@ class DiscoveryTests(unittest.TestCase):
                  {**self.models["lab/Agent-27B"], "repo": "lab/Tiny-1B", "params_b": 1.0}]
         path.write_text(json.dumps(stale))
         self.assertEqual({m["repo"] for m in discover.cached()}, set(self.models))
+
+    def test_classifiers_and_detectors_are_not_chat_models(self):
+        # microsoft/sentiment-analysis-7b became an 18 GB Mac's Fast preset.
+        for name in ("sentiment-analysis-7b", "Qwen3-Classifier-8B", "Toxic-Detector-7B", "Llama-NER-8B",
+                     "Content-Moderation-7B", "Intent-Classification-8B"):
+            self.assertFalse(discover.usable({"repo": f"lab/{name}", "params_b": 7.0}), name)
+        for name in ("Qwen3.5-9B-Instruct", "Granite-4.2-30B-A3B-instruct", "Phi-5-mini-reasoning", "Inkling-2-Mini",
+                     "Nemotron-Nano-3-30B", "Ornith-1.5-35B-A3B", "Mistral-Small-4.1-Instruct"):
+            self.assertTrue(discover.usable({"repo": f"lab/{name}", "params_b": 9.0}), name)
+        catalog_names = {(e.get("license") or {}).get("base_repo", "").split("/")[-1]
+                         for e in catalog.models() if "chat" in e["roles"]}
+        self.assertFalse([n for n in catalog_names if n and discover.NOT_CHAT.search(n)])
 
     def test_builds_come_from_the_hubs_list_of_a_models_quantized_builds(self):
         # One request a model instead of up to eleven guessed names: a first run spent Hugging Face's 500
@@ -241,6 +265,7 @@ class DiscoveryTests(unittest.TestCase):
         evidence.save({"lab/Big-300B-A30B": STRONG, "lab/Agent-27B": LIKE_QWEN38_27B})
         cfg = Config({"models": {"discover": True}}, path=pathlib.Path(self.tmp.name) / "c3.json")
         studio = apple(512, "Apple M3 Ultra", sandbox=1)
+        sample_tasks("hf-lab-big-300b-a30b", studio, "llama.cpp")        # it leads only once tested here
         with mock.patch.object(discover, "cached", return_value=list(self.models.values())), \
                 mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
                 mock.patch.object(manager, "_prism", return_value=None):
@@ -276,11 +301,19 @@ class DiscoveryTests(unittest.TestCase):
                                              "harborframework/terminal-bench-2.1:terminalbench_2_1": 98.0,
                                              "hkust-nlp/Toolathlon:toolathlon_verified": 95.0}})
         cfg = Config({"models": {"discover": True}}, path=pathlib.Path(self.tmp.name) / "c4.json")
+        mac = apple(128, "Apple M4 Max", sandbox=1)
         with mock.patch.object(discover, "cached", return_value=list(self.models.values())), \
                 mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
                 mock.patch.object(manager, "_prism", return_value=None), \
                 mock.patch.object(manager, "_llama", return_value=FakeLlama()):
-            result = manager.plan(cfg, hw=apple(128, "Apple M4 Max", sandbox=1))
+            # A model nobody has run here is not worth a sudo command.
+            self.assertIsNone(manager.plan(cfg, hw=mac)["wired_limit_hint"])
+        sample_tasks("hf-lab-big-300b-a30b", mac, "llama.cpp")
+        with mock.patch.object(discover, "cached", return_value=list(self.models.values())), \
+                mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
+                mock.patch.object(manager, "_prism", return_value=None), \
+                mock.patch.object(manager, "_llama", return_value=FakeLlama()):
+            result = manager.plan(cfg, hw=mac)
         self.assertNotEqual(result["model"]["id"], "hf-lab-big-300b-a30b")       # 97 GB does not fit 96
         notes = " ".join(result["notes"])
         self.assertIn("Raising the GPU memory limit allows hf-lab-big-300b-a30b", notes)
@@ -296,6 +329,15 @@ class DiscoveryTests(unittest.TestCase):
         with mock.patch.object(discover, "cached", return_value=list(self.models.values())), \
                 mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
                 mock.patch.object(manager, "_prism", return_value=None):
+            # Untested here, it is offered after every catalog model that fits, and is no preset.
+            result = manager.plan(cfg, hw=nvidia(24))
+            ids = [result["model"]["id"]] + [c["id"] for c in result["alternatives"]]
+            self.assertNotIn("hf-lab-agent-27b", ids)
+            menu = [c["id"] for c in manager.choices(cfg, nvidia(24))]
+            self.assertGreater(menu.index("hf-lab-agent-27b"), menu.index("qwen3.5-4b"))
+            self.assertNotIn("hf-lab-agent-27b", [p["model"] for p in result["presets"]])
+            # Once sample tasks have run it on this kind of machine, it ranks among them.
+            sample_tasks("hf-lab-agent-27b", nvidia(24), "ollama")
             result = manager.plan(cfg, hw=nvidia(24))
             ids = [result["model"]["id"]] + [c["id"] for c in result["alternatives"]]
             self.assertIn("hf-lab-agent-27b", ids)

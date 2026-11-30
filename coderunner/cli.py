@@ -58,7 +58,7 @@ def cmd_setup(args, config: Config) -> int:
         config.set("sandbox.network", args.network)
     config.save()
     if args.no_models:
-        print("Skipped model setup. Run `coderunner models setup` later.")
+        print("Skipped model setup. Finish it in the app (`coderunner app`), or here with `coderunner setup`.")
         return 0
     from .models import manager
     if args.search:
@@ -109,8 +109,13 @@ def cmd_up(args, config: Config) -> int:
     # Start the daemon first so the desktop app opens in ~1s while ComputerKeeper brings the sandbox VM up
     # asynchronously in the background, instead of blocking the splash screen for 15–30s on VM boot.
     from .server import service
-    if service.status().get("installed"):
-        service.restart()
+    info = service.status()
+    if info.get("installed"):
+        # A daemon the login service is starting (just installed by the installer, at login, or starting again in
+        # place with a new model) is given time to answer rather than restarted: the app runs `coderunner up` as
+        # soon as it finds no daemon, and that restarted the one the service had just started.
+        if not (info.get("running") and _answers_within(config, SERVICE_START_S)):
+            service.restart()
     else:
         log = open(paths.assistant_dir() / "logs" / "daemon.log", "ab")
         process = subprocess.Popen([sys.executable, "-m", "coderunner", "daemon"], stdout=log, stderr=log,
@@ -124,6 +129,18 @@ def cmd_up(args, config: Config) -> int:
         time.sleep(0.4)
     print(f"❌ The daemon did not start; see {paths.assistant_dir() / 'logs' / 'daemon.log'}")
     return 1
+
+
+SERVICE_START_S = 30
+
+
+def _answers_within(config: Config, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if _daemon_up(config):
+            return True
+        time.sleep(0.4)
+    return False
 
 
 def _stopped_mark():
@@ -236,6 +253,10 @@ def cmd_sandbox(args, config: Config) -> int:
 def cmd_app(args, config: Config) -> int:
     """Open the desktop app (it starts the daemon itself when that is not running)."""
     from . import appshell
+    # The app may be the first thing opened on this home (the installer's default path, or a checkout where
+    # `coderunner setup` never ran): its tokens are made now, so the app's first request to the daemon carries one.
+    paths.api_token()
+    paths.admin_token()
     process = appshell.launch(progress=print)
     print(f"Opened the CodeRunner app (process {process.pid}); its log is {paths.assistant_dir() / 'logs' / 'app.log'}.")
     return 0
@@ -250,11 +271,15 @@ def cmd_daemon(args, config: Config) -> int:
 def cmd_status(args, config: Config) -> int:
     if _daemon_up(config):
         _print(_admin(config, "GET", "/api/status"))
+        if _no_model(config):
+            print(NO_MODEL)
         return 0
     from .sandbox import driver_for
     driver = driver_for(config)
     _print({"daemon": "stopped", "sandbox": {"driver": driver.name, "state": driver.status()},
             "model": {"runtime": config.get("models.runtime"), "chat": config.get("models.chat")}})
+    if _no_model(config):
+        print(NO_MODEL)
     return 1
 
 
@@ -504,7 +529,21 @@ def _voice_chat(config: Config, conversation: str) -> int:
         _speak_aloud(voice, reply)
 
 
+NO_MODEL = "No model is set up yet. Set one up in the app (`coderunner app`), or here with `coderunner setup`."
+
+
+def _no_model(config: Config) -> bool:
+    """Nothing to answer with yet: no model set up here and remote mode off. Search mode has no chat model by
+    design and says so itself."""
+    from .models import remote
+    search = config.get("assistant.mode") == "search" or config.get("sandbox.driver") == "none"
+    return not search and not remote.ready(config)
+
+
 def cmd_chat(args, config: Config) -> int:
+    if _no_model(config):
+        print(NO_MODEL)
+        return 1
     if not _daemon_up(config):
         print("The daemon is not running. Start it with `coderunner up`.")
         return 1
@@ -600,7 +639,7 @@ def cmd_models(args, config: Config) -> int:
         return 0 if result.get("ok") else 1
     elif args.action == "discover":
         from .models import discover, evidence, hardware
-        hw = hardware.detect(float(config.get("sandbox.memory_gb") or 1))
+        hw = hardware.detect(config=config)
         models = discover.cached(progress=print, refresh=True, guess_mlx=hw.gpu == "apple")
         rows = []
         for model in models:
@@ -654,7 +693,7 @@ def cmd_models(args, config: Config) -> int:
     elif args.action == "bench" and args.tasks and args.candidates:
         from .models import tasks
         result = manager.bench_candidates(config, count=args.candidates, progress=print)
-        machine = tasks.fingerprint(tasks.hardware.detect(float(config.get("sandbox.memory_gb") or 1)))
+        machine = tasks.fingerprint(tasks.hardware.detect(config=config))
         print(tasks.report([r for r in tasks.load() if r["machine"] == machine and r["suite"] == tasks.SUITE]))
         print(f"Assistant model: {(result['model'] or {}).get('id', 'none')}")
         return 0
@@ -1170,6 +1209,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     paths.ensure_dirs()
     config = Config.load()
+    if args.command in ("models", "status"):
+        # A 16 GB Mac short of memory runs its low-memory model: commands that talk to the model or show it use
+        # what the server has, not the model set up (manager.chat_for_start).
+        from .models import manager
+        manager.use_for_run(config, manager.chat_in_use(config))
     needs_name = {"secrets": ("set", "delete"), "channels": ("enable", "disable", "pair"),
                   "connectors": ("enable", "disable", "test")}
     if args.command in needs_name and args.action in needs_name[args.command] and not args.name:
