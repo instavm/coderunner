@@ -494,7 +494,7 @@ class TaskView {
         break;
       case "interim": this.showInterim(e.text, e.answer); break;
       case "done": case "failed": case "cancelled": this.finish(e); break;
-      case "queued": this.setNow("Waiting its turn"); break;
+      case "queued": this.setNow(e.model ? "Waiting for the model" : "Waiting its turn"); break;
       case "paused": this.setNow(e.text || "Paused while you have control"); break;
       case "resumed": this.setNow("Thinking"); break;
       case "files": this.showProduced(e.files); break;
@@ -2224,6 +2224,7 @@ async function loadModels() {
   try {
     const status = await api("/api/status");
     state.status = status;
+    showModelState(status);
     scheduleDeck();
     $("mic").hidden = !(status.voice || []).length;      // dictation only where a voice engine is set up
     const omni = status.voice_omni || {};
@@ -2284,6 +2285,40 @@ async function loadModels() {
     loadRemote();
     loadMacBrowser();
   } catch { /* shown once the daemon answers */ }
+}
+
+// The local model loading after a login or a restart (the app opens before it is in): one quiet line over the task
+// box, read again every 2 s until the model answers. A task sent meanwhile waits for it. If it did not start: one
+// way to try again, and why on hover.
+const modelWait = {timer: null};
+function showModelState(status) {
+  const box = $("modelState"), model = status?.model || {};
+  clearTimeout(modelWait.timer);
+  box.replaceChildren();
+  box.title = "";
+  box.hidden = !["starting", "failed"].includes(model.state);
+  if (model.state === "starting") {
+    const name = modelName(status.models?.chat || model.model);
+    box.append(el("span", "offline-dot"), el("span", "", name ? `Loading ${name}…` : "Loading the model…"));
+    modelWait.timer = setTimeout(watchModel, 2000);
+  } else if (model.state === "failed") {
+    const again = el("button", "linkish small", "Try again");
+    again.type = "button";
+    again.onclick = async () => {
+      again.disabled = true;
+      await api("/api/model/start", {method: "POST", body: "{}"}).catch((err) => notice(err.message));
+      watchModel();
+    };
+    box.title = model.error || "";
+    box.append(el("span", "", "The model did not start."), again);
+  }
+}
+
+// Only the status while it loads; everything that shows the model is drawn again once it has.
+async function watchModel() {
+  const status = await api("/api/status").catch(() => null);
+  if (status?.model?.state === "starting") showModelState(status);
+  else loadModels();
 }
 
 // Remote mode, under the models: on with its warning and the way back, or the offer to turn it on with a key.

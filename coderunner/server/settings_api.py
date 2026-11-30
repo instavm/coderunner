@@ -242,6 +242,13 @@ def settings_routes(svc, daemon) -> list[Route]:
         daemon.restart_soon()
         return JSONResponse({"ok": True, "restarting": True})
 
+    async def model_start(request: Request):
+        """The model did not start: once more, in the background (/api/status says how it goes). Not a restart
+        of the daemon, which would take the app offline for a moment to no purpose."""
+        if daemon is None or not hasattr(daemon, "start_model_again"):
+            return JSONResponse({"error": "starting the model is not available"}, status_code=503)
+        return JSONResponse({"ok": True, "starting": daemon.start_model_again()})
+
     async def login_service_toggle(request: Request):
         from . import service as login_service
         body = await request.json()
@@ -649,6 +656,7 @@ def settings_routes(svc, daemon) -> list[Route]:
     return [
         Route("/api/settings", settings_view, methods=["GET", "PATCH"]),
         Route("/api/restart", restart_daemon, methods=["POST"]),
+        Route("/api/model/start", model_start, methods=["POST"]),
         Route("/api/service", login_service_toggle, methods=["POST"]),
         Route("/api/models", models_hub, methods=["GET", "POST"]),
         Route("/api/bench", bench_api, methods=["GET", "POST"]),

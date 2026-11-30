@@ -325,6 +325,9 @@ a.att-file:hover { border-color: var(--accent); }
 .ask.closed { border-color: var(--line); border-left-color: var(--line-strong); background: var(--surface-2); box-shadow: none; }
 
 .composer-shell { position: relative; width: min(740px, calc(100% - 36px)); margin: 0 auto 14px; }
+/* The model still loading after a login or a restart, or not started: one quiet line over the task box. */
+.model-state { display: flex; align-items: center; gap: 8px; padding: 0 6px 8px; }
+.model-state[hidden] { display: none; }
 #composer { display: flex; flex-direction: column; width: 100%; margin: 0; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 16px; padding: 0; box-shadow: var(--shadow-card); transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
 #composer:focus-within { border-color: color-mix(in srgb, var(--text) 28%, transparent); box-shadow: var(--shadow-card), 0 0 0 3px var(--focus-ring); }
 #composer[hidden] { display: none; }

@@ -295,6 +295,174 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             daemon._computer_mode()
             self.assertEqual(daemon.svc.browser.restart, daemon._restart_vm_browser)
 
+    # ---- the window first: the daemon answers while the model loads ------------
+
+    def slow_start(self, outcomes):
+        """manager.ensure_running stood in for: each call blocks until its event is set, then does what its outcome
+        says (None: started; an exception: raised). The local chat runtime answers once a start has succeeded."""
+        import threading
+        from coderunner.models import manager
+        calls, up = [], {"running": False}
+        gates = [threading.Event() for _ in outcomes]
+
+        def ensure_running(config):
+            n = len(calls)
+            calls.append(n)
+            gates[n].wait(30)
+            if outcomes[n] is not None:
+                raise outcomes[n]
+            up["running"] = True
+
+        runtime = mock.Mock(running=lambda: up["running"])
+        patches = [mock.patch.object(manager, "ensure_running", ensure_running),
+                   mock.patch.object(manager, "local_chat", lambda config: runtime)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(lambda: [gate.set() for gate in gates])     # no thread is left waiting
+        return calls, gates
+
+    async def started(self, daemon):
+        task = asyncio.create_task(daemon.run())
+        async with httpx.AsyncClient(timeout=10) as client:
+            for _ in range(100):
+                try:
+                    await client.get(f"http://127.0.0.1:{self.admin_port}/health")
+                    break
+                except httpx.HTTPError:
+                    await asyncio.sleep(0.05)
+        return task
+
+    async def status(self):
+        from coderunner.core import paths
+        async with httpx.AsyncClient(timeout=10) as client:
+            return (await client.get(f"http://127.0.0.1:{self.admin_port}/api/status",
+                                     headers={"Authorization": f"Bearer {paths.admin_token()}"})).json()
+
+    async def until(self, check, seconds=10):
+        for _ in range(int(seconds / 0.05)):
+            if await check():
+                return
+            await asyncio.sleep(0.05)
+        self.fail("not reached in time")
+
+    async def test_the_app_is_served_while_the_model_loads_and_a_task_waits_for_it(self):
+        calls, gates = self.slow_start([None])
+        with FakeOpenAI() as fake:
+            daemon = self.make_daemon(fake)
+            task = await self.started(daemon)
+            status = await self.status()
+            self.assertEqual(status["model"]["state"], "starting")      # the model is still loading
+            self.assertNotIn("error", status["model"])
+            self.assertEqual(calls, [0])
+            # A task sent now waits for the model and says so; it does not fail.
+            fake.script = [{"role": "assistant", "content": "Here it is."}]
+            asked = daemon.tasks.start("app:early", "What is on my desk?", "owner")
+            await asyncio.sleep(0.3)
+            self.assertEqual(daemon.tasks.get(asked["id"])["status"], "running")
+            self.assertEqual(fake.requests, [])
+            waits = [(e["type"], e.get("model")) for e in daemon.bus.since(-1, "app:early")
+                     if e["type"] in ("queued", "resumed")]
+            self.assertEqual(waits, [("queued", True)])
+            gates[0].set()
+            ended = await asyncio.wait_for(daemon.tasks.wait(asked["id"]), 15)
+            self.assertEqual((ended["status"], ended["reply"]), ("done", "Here it is."))
+            self.assertEqual((await self.status())["model"]["state"], "ready")
+            self.assertIn("resumed", [e["type"] for e in daemon.bus.since(-1, "app:early")])
+            daemon.stop()
+            await asyncio.wait_for(task, 15)
+        self.assertEqual(calls, [0])                    # started once
+
+    async def test_a_failed_start_is_said_and_tried_again_for_a_new_task(self):
+        calls, gates = self.slow_start([RuntimeError("llama-server exited with code 1; see llama-server.log\nmore"),
+                                        RuntimeError("llama-server exited with code 1; see llama-server.log"),
+                                        None])
+        for gate in gates:
+            gate.set()
+        with FakeOpenAI() as fake:
+            daemon = self.make_daemon(fake)
+            task = await self.started(daemon)
+
+            async def failed():
+                return (await self.status())["model"].get("state") == "failed"
+            await self.until(failed)
+            model = (await self.status())["model"]
+            self.assertEqual(model["error"], "llama-server exited with code 1; see llama-server.log")
+            # A task asks for one more start; when that fails too, it says why, plainly.
+            asked = daemon.tasks.start("app:late", "Plan my week", "owner")
+            ended = await asyncio.wait_for(daemon.tasks.wait(asked["id"]), 15)
+            self.assertEqual(ended["status"], "failed")
+            self.assertEqual(ended["reply"], "The model did not start (llama-server exited with code 1; see "
+                                             "llama-server.log). You can ask again.")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(fake.requests, [])
+            # Try again in the app starts it once more, in the background.
+            from coderunner.core import paths
+            async with httpx.AsyncClient(timeout=10) as client:
+                again = await client.post(f"http://127.0.0.1:{self.admin_port}/api/model/start", json={},
+                                          headers={"Authorization": f"Bearer {paths.admin_token()}",
+                                                   "X-CodeRunner": "1"})
+            self.assertEqual(again.json(), {"ok": True, "starting": True})
+
+            async def ready():
+                return (await self.status())["model"].get("state") == "ready"
+            await self.until(ready)
+            self.assertEqual(len(calls), 3)
+            daemon.stop()
+            await asyncio.wait_for(task, 15)
+
+    async def test_a_stop_while_the_model_loads_returns_at_once(self):
+        calls, gates = self.slow_start([None])          # never let through until the test ends
+        with FakeOpenAI() as fake:
+            daemon = self.make_daemon(fake)
+            task = await self.started(daemon)
+            self.assertEqual((await self.status())["model"]["state"], "starting")
+            began = time.monotonic()
+            daemon.stop()
+            await asyncio.wait_for(task, 15)
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertFalse(gates[0].is_set())
+        self.assertEqual(calls, [0])
+
+    async def test_no_model_state_when_the_model_is_not_ours_to_start(self):
+        # The owner's own endpoint (this config's openai runtime): nothing for the daemon to load, nothing to say.
+        with FakeOpenAI() as fake:
+            daemon = self.make_daemon(fake)
+            task = await self.started(daemon)
+            self.assertNotIn("state", (await self.status())["model"])
+            await daemon.model_ready()                   # at once
+            daemon.stop()
+            await asyncio.wait_for(task, 15)
+
+
+class RestartInPlaceTests(unittest.TestCase):
+    def test_a_server_still_loading_from_before_is_waited_for_not_started_twice(self):
+        import subprocess
+        from coderunner.core import paths
+        from coderunner.models import runtimes
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODERUNNER_HOME": home}):
+            paths.ensure_dirs()
+            # A server the daemon before this one started on port 8081, still loading when it went.
+            earlier = subprocess.Popen(["sh", "-c", "sleep 30; :", "server", "--port", "8081"], start_new_session=True)
+            self.addCleanup(earlier.kill)
+            runtimes._pidfile("llama-server").write_text(str(earlier.pid))
+            command = ["llama-server", "-m", "model.gguf", "--port", "8081"]
+            with mock.patch.object(runtimes, "_spawn") as spawn:
+                found = runtimes._launch("llama-server", "sh", command)
+                spawn.assert_not_called()
+                self.assertEqual(found.pid, earlier.pid)
+                self.assertIsNone(found.poll())
+                # A process of the same kind on another port (a pid used again after a reboot) is not taken.
+                runtimes._launch("llama-server", "sh", ["llama-server", "--port", "9090"])
+                spawn.assert_called_once()
+            earlier.kill()
+            earlier.wait()
+            self.assertIsNotNone(found.poll())          # its end is seen, as a new one's would be
+            # Gone: a new one is started.
+            with mock.patch.object(runtimes, "_spawn", return_value="new") as spawn:
+                self.assertEqual(runtimes._launch("llama-server", "sh", command), "new")
+            spawn.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

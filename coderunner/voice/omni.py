@@ -359,6 +359,12 @@ class VoiceTurns:
             await asyncio.to_thread(self.runtime.ensure)
             yield self
             return
+        ready = getattr(self.daemon, "model_ready", None)
+        if ready is not None:
+            # The assistant's model still loading (after a login or a restart) answers nothing yet, so it would not
+            # be unloaded and both would be in memory: it finishes loading first.
+            with contextlib.suppress(Exception):
+                await ready(start_again=False)
         async with self._lock:
             if self.yielding.is_set() or (self.users == 0 and self.assistant_busy()):
                 raise VoiceBusy("The assistant is working. Voice is back when it is done.")

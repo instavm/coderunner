@@ -43,6 +43,11 @@ RESUMED = "Resumed after a restart"
 GAVE_UP = ("I couldn't finish this: the assistant restarted several times while working on it. Anything said above "
            "still stands. You can ask again.")
 LAST_MINUTE_S = 60          # a task with a time limit resumed past it still has this long to write its answer
+NOT_STARTED = "The model did not start ({}). You can ask again."
+
+
+class ModelNotStarted(RuntimeError):
+    """The local model could not be started (Daemon.model_ready); the message is the reason, in one line."""
 
 
 def shots_dir():
@@ -486,6 +491,9 @@ class Tasks:
             # Stopped by the owner or at a caller's time limit: it answers at once with what it had found. The
             # daemon stopping is not an end: the task goes on from its journal when it starts again.
             status, reply = (None, "") if emit.shutdown else ("cancelled", stopped_reply(getattr(emit, "run", None)))
+        except ModelNotStarted as exc:      # it never began: the reason is all there is to say
+            self.daemon.svc.audit.write("task.failed", task=task_id, error=f"model not started: {exc}"[:400])
+            status, reply = "failed", NOT_STARTED.format(str(exc) or "no reason given")
         except Exception as exc:        # the app shows the failure instead of waiting for ever
             # Said as a person would say it. What went wrong is in the audit trail for whoever looks.
             self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
@@ -603,6 +611,14 @@ class Tasks:
         return None
 
     async def _name_untitled(self) -> None:
+        # A model still loading (the app opens before it is in) is waited for: a name asked of it now would fail
+        # and leave the name made from the request for good. One that did not start is not started for a name.
+        ready = getattr(self.daemon, "model_ready", None)
+        if ready is not None:
+            try:
+                await ready(start_again=False)
+            except ModelNotStarted:
+                return
         while self._untitled and self._model_free():
             conversation = self._untitled.pop()             # the newest first
             await self._name(conversation)

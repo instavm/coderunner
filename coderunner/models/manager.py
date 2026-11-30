@@ -1378,6 +1378,16 @@ def endpoint(config) -> Endpoint:
                     vision=bool(config.get("models.vision")), embedding_model=config.get("models.embedding") or "")
 
 
+def local_chat(config) -> Runtime | None:
+    """The runtime ensure_running starts for the chat model, or None when there is none for it to start: no chat
+    model set up, remote mode, or an endpoint the owner runs themselves."""
+    from . import remote
+    if not config.get("models.chat") or remote.active(config) is not None:
+        return None
+    rt = choose_runtime(config)
+    return rt if _is_managed_local(rt) and rt.base_url.rstrip("/") == endpoint(config).base_url else None
+
+
 def restart(config) -> bool:
     """Restart the configured local runtime (it crashed or cannot compute); False for external endpoints."""
     rt = choose_runtime(config)
