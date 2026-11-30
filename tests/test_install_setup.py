@@ -1,0 +1,179 @@
+"""Where the model is set up after ./install.sh: in the app on a desktop, in the terminal with a named model,
+--terminal-setup or no screen (install.sh's setup_place), and what the CLI does for a home set up that way.
+The installer is never run: its functions are taken from the file and run in bash with shims."""
+
+import argparse
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from coderunner import cli
+from coderunner.core import paths
+from coderunner.core.config import Config
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+INSTALL = (ROOT / "install.sh").read_text()
+
+
+def function(name: str) -> str:
+    start = INSTALL.index(f"{name}() {{")
+    return INSTALL[start:INSTALL.index("\n}\n", start) + 3]
+
+
+# The defaults and the option loop, as the installer runs them before anything is installed.
+OPTIONS = INSTALL[INSTALL.index('CPUS="${CODERUNNER_CPUS:-4}"'):INSTALL.index("\ndone\n", INSTALL.index('while [ "$#" -gt 0 ]')) + 6]
+
+
+def bash(script: str, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    base = {"PATH": "/usr/bin:/bin", "HOME": tempfile.mkdtemp()}
+    return subprocess.run(["bash", "-c", "set -u\n" + script, "install.sh", *args], capture_output=True, text=True,
+                          env={**base, **(env or {})})
+
+
+class PlaceTests(unittest.TestCase):
+    def place(self, *args: str, ostype: str = "darwin25", **env: str) -> str:
+        script = f'{OPTIONS}\n{function("setup_place")}\nOSTYPE={ostype}\necho "$(setup_place) $OPEN_APP"'
+        done = bash(script, *args, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_a_desktop_sets_up_in_the_app(self):
+        self.assertEqual(self.place(), "app 1")
+        self.assertEqual(self.place("--no-open"), "app 0")
+        self.assertEqual(self.place("--network", "proxy", "--cpus", "2"), "app 1")
+        self.assertEqual(self.place(ostype="linux-gnu", DISPLAY=":0"), "app 1")
+        self.assertEqual(self.place(ostype="linux-gnu", WAYLAND_DISPLAY="wayland-0"), "app 1")
+
+    def test_a_named_model_the_flag_or_no_screen_keep_it_in_the_terminal(self):
+        self.assertEqual(self.place("--model", "qwen3.6:27b"), "terminal 1")
+        self.assertEqual(self.place("--terminal-setup"), "terminal 1")
+        self.assertEqual(self.place("--terminal-setup", "--no-open"), "terminal 0")
+        self.assertEqual(self.place(SSH_CONNECTION="10.0.0.2 52000 10.0.0.1 22"), "terminal 1")
+        self.assertEqual(self.place(SSH_TTY="/dev/ttys004"), "terminal 1")
+        self.assertEqual(self.place(ostype="linux-gnu"), "terminal 1")             # a server: no X11, no Wayland
+        self.assertEqual(self.place(ostype="linux-gnu", DISPLAY=":0", SSH_TTY="/dev/pts/1"), "terminal 1")
+
+    def test_unknown_options_are_still_refused_and_the_help_names_the_new_ones(self):
+        done = bash(f"{OPTIONS}\necho parsed", "--terminal-setup", "--open-later")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("unknown option '--open-later'", done.stderr)
+        usage = function("usage")
+        self.assertIn("--terminal-setup", usage)
+        self.assertIn("--no-open", usage)
+
+
+class HostRuntimeTests(unittest.TestCase):
+    """setup_host_runtime with a fake venv: the coderunner it calls logs its arguments."""
+
+    def run_it(self, *args: str, fail_app: bool = False, **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+        home = pathlib.Path(tempfile.mkdtemp())
+        crhome = home / ".coderunner"
+        venv = crhome / "venv" / "bin"
+        venv.mkdir(parents=True)
+        log = home / "calls"
+        for name in ("python", "pip"):
+            (venv / name).write_text("#!/bin/sh\nexit 0\n")
+        (venv / "coderunner").write_text(
+            f'#!/bin/sh\necho "$*" >> {log}\n'
+            f'if [ "$1" = app ] && [ "{int(fail_app)}" = 1 ]; then echo "Error: offline"; exit 1; fi\nexit 0\n')
+        for name in ("python", "pip", "coderunner"):
+            (venv / name).chmod(0o755)
+        names = ("setup_place", "check_ollama_version", "find_python", "setup_host_runtime")
+        script = (f'{OPTIONS}\nSCRIPT_DIR={ROOT}\nSEARCH=0\nCODERUNNER_HOME={crhome}\nOSTYPE=darwin25\n'
+                  + "\n".join(function(n) for n in names) + "\nsetup_host_runtime\necho \"exit $?\"")
+        done = bash(script, *args, env={"HOME": str(home), "PATH": f"{home}/.local/bin:/usr/bin:/bin", **env})
+        calls = log.read_text().splitlines() if log.exists() else []
+        return done, calls
+
+    def test_the_default_path_sets_up_tokens_installs_the_service_then_opens_the_app(self):
+        done, calls = self.run_it()
+        self.assertEqual(calls, ["setup --no-models --network default", "service install", "app"])
+        self.assertIn("choose Download and set up", done.stdout)
+        self.assertTrue(done.stdout.strip().endswith("choose Download and set up to finish.\nexit 0"), done.stdout)
+
+    def test_no_open_prints_the_command_instead(self):
+        done, calls = self.run_it("--no-open", "--network", "none")
+        self.assertEqual(calls, ["setup --no-models --network none", "service install"])
+        self.assertIn("Open the app with: coderunner app", done.stdout)
+
+    def test_an_app_that_does_not_open_leaves_the_install_done(self):
+        done, calls = self.run_it(fail_app=True)
+        self.assertEqual(calls[-1], "app")
+        self.assertIn("exit 0", done.stdout)
+        self.assertIn("The app did not open. Try again with: coderunner app", done.stdout)
+        self.assertIn("in this terminal instead: coderunner setup", done.stdout)
+
+    def test_the_terminal_path_is_what_it_was(self):
+        done, calls = self.run_it("--model", "qwen3.6:27b")
+        self.assertEqual(calls, ["setup --network default --model qwen3.6:27b", "service install"])
+        self.assertNotIn("Download and set up", done.stdout)
+        done, calls = self.run_it(SSH_CONNECTION="10.0.0.2 52000 10.0.0.1 22")
+        self.assertEqual(calls, ["setup --network default", "service install"])
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        env = mock.patch.dict(os.environ, {"CODERUNNER_HOME": self.home})
+        env.start()
+        self.addCleanup(env.stop)
+        paths.ensure_dirs()
+
+    def test_the_app_opened_first_on_a_home_makes_its_tokens(self):
+        with mock.patch("coderunner.appshell.launch", return_value=mock.Mock(pid=7)), mock.patch("builtins.print"):
+            self.assertEqual(cli.cmd_app(argparse.Namespace(), Config.load()), 0)
+        self.assertTrue(paths.admin_token_path().is_file())
+        self.assertTrue(paths.api_token_path().is_file())
+
+    def test_up_waits_for_the_daemon_the_service_is_starting_instead_of_restarting_it(self):
+        answers = iter([False, False, True, True])
+        with mock.patch.object(cli, "_daemon_up", side_effect=lambda config: next(answers)), \
+                mock.patch("coderunner.sandbox.driver_for"), mock.patch.object(cli.time, "sleep"), \
+                mock.patch("coderunner.server.service.status", return_value={"installed": True, "running": True}), \
+                mock.patch("coderunner.server.service.restart") as restart, mock.patch("builtins.print"):
+            self.assertEqual(cli.cmd_up(argparse.Namespace(), Config.load()), 0)
+        restart.assert_not_called()
+
+    def test_up_restarts_an_installed_service_that_is_not_running(self):
+        answers = iter([False, True])
+        with mock.patch.object(cli, "_daemon_up", side_effect=lambda config: next(answers)), \
+                mock.patch("coderunner.sandbox.driver_for"), mock.patch.object(cli.time, "sleep"), \
+                mock.patch("coderunner.server.service.status", return_value={"installed": True, "running": False}), \
+                mock.patch("coderunner.server.service.restart") as restart, mock.patch("builtins.print"):
+            self.assertEqual(cli.cmd_up(argparse.Namespace(), Config.load()), 0)
+        restart.assert_called_once()
+
+    def test_chat_and_status_say_plainly_that_no_model_is_set_up(self):
+        config = Config.load()
+        with mock.patch.object(cli, "_daemon_up", return_value=True) as up, \
+                mock.patch("builtins.print") as said:
+            self.assertEqual(cli.cmd_chat(argparse.Namespace(voice=False, message=["hi"], conversation="cli"),
+                                          config), 1)
+        up.assert_not_called()
+        self.assertEqual(said.call_args.args[0], cli.NO_MODEL)
+        self.assertIn("coderunner app", cli.NO_MODEL)
+        with mock.patch.object(cli, "_daemon_up", return_value=False), mock.patch("coderunner.sandbox.driver_for"), \
+                mock.patch("builtins.print") as said:
+            cli.cmd_status(argparse.Namespace(), config)
+        self.assertEqual(said.call_args.args[0], cli.NO_MODEL)
+        config.set("assistant.mode", "search")                   # no chat model by design
+        self.assertFalse(cli._no_model(config))
+        config.set("assistant.mode", "")
+        config.set("models.chat", "qwen3.6:27b")
+        self.assertFalse(cli._no_model(config))
+
+    def test_setup_without_models_points_to_the_app(self):
+        args = argparse.Namespace(name=None, network="proxy", no_models=True)
+        config = Config.load()
+        with mock.patch("builtins.print") as said:
+            self.assertEqual(cli.cmd_setup(args, config), 0)
+        self.assertIn("coderunner app", said.call_args.args[0])
+        self.assertEqual(Config.load().get("sandbox.network"), "proxy")
+        self.assertTrue(paths.admin_token_path().is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

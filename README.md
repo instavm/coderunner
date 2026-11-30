@@ -20,12 +20,11 @@ CodeRunner runs tasks inside a VM-isolated Linux sandbox you can watch and take 
 ```bash
 git clone https://github.com/instavm/coderunner.git && cd coderunner
 ./install.sh            # add --build to build the sandbox image locally
-coderunner app
 ```
 
 You do not need to install a model runtime. On macOS, setup probes your chip, memory and Neural Engine, fetches `llama.cpp` and Core ML embeddings, checks free disk space before downloading weights, and smoke-tests tool calls and vision. On Linux it fetches its own copy of Ollama.
 
-The installer asks for your admin password once, to install Apple's container tool. The full desktop needs macOS 26. Model setup runs in the terminal during the install; `coderunner app` opens the desktop app and finishes setup there if it was interrupted. If `coderunner` is not found, add `~/.local/bin` to your PATH.
+The installer asks for your admin password once, to install Apple's container tool. The full desktop needs macOS 26. At the end it opens the app, where you choose **Download and set up** to get the model; `coderunner app` opens it again later. To set up the model in the terminal instead, pass `--terminal-setup` (it is the default over SSH and on Linux without a display) or run `coderunner setup`. If `coderunner` is not found, add `~/.local/bin` to your PATH.
 
 ### On-device search only (for Claude Code, Codex, or Claude Desktop)
 
