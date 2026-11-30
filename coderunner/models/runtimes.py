@@ -232,17 +232,21 @@ def extract_safely(tar, into) -> None:
 
     def inside(path: str) -> bool:
         return path == root or path.startswith(root + os.sep)
+    vetted = []
     for member in tar.getmembers():
         target = os.path.realpath(os.path.join(root, member.name))
-        if os.path.isabs(member.name) or not inside(target):
+        if os.path.isabs(member.name) or ".." in pathlib.PurePosixPath(member.name).parts or not inside(target):
             raise tarfile.TarError(f"{member.name} would be unpacked outside its folder")
         if member.issym() or member.islnk():
             start = os.path.dirname(target) if member.issym() else root
             if os.path.isabs(member.linkname) or not inside(os.path.realpath(os.path.join(start, member.linkname))):
                 raise tarfile.TarError(f"{member.name} links outside its folder")
-        elif not (member.isfile() or member.isdir()):
+        elif member.isfile() or member.isdir():
+            member.mode &= 0o755            # as the filter does: no set-user-ID bits, not writable by others
+        else:
             raise tarfile.TarError(f"{member.name} is not a file or a folder")
-    tar.extractall(into)
+        vetted.append(member)
+    tar.extractall(into, members=vetted)    # only what was checked above
 
 
 SAFE_FILTER = True      # off in tests, to check the hand-made refusals on a Python that has the filter
