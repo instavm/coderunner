@@ -911,9 +911,10 @@ nothing is tried. Attempts repeat after 5, 15, 45 and 120 seconds, then rest (5 
 the VM and its disk are never deleted. The desktop Chrome's profile, its Downloads and `/workspace` live on the
 `coderunner-data` volume (`/data`), which outlives a VM created again for an image upgrade; `coderunner sandbox
 reset` of a VM from before the volume copies them out first and puts them back into the new one. `./install.sh`
-replaces a VM made with other settings, or one made by an installer without profiles when the assistant is
-installed, after copying what it keeps only inside itself (`/app/uploads`, and the profile, Downloads and
-`/workspace` where they are not on the volume) to `$CODERUNNER_HOME/sandbox-files-<time>.tar`. The app's files are served with `Cache-Control: no-cache`, so a
+asks before replacing a VM made with other settings, or one made by an installer without profiles when the
+assistant is installed (`--replace-sandbox` agrees in advance; without a terminal it changes nothing), and first
+copies `/app/uploads`, and the profile, Downloads and `/workspace` where they are not on the volume, to
+`$CODERUNNER_HOME/sandbox-files-<time>.tar`. The app's files are served with `Cache-Control: no-cache`, so a
 browser does not pair an old page with a new script.
 
 Where no model is set up yet, the app opens on a setup screen instead of tasks, with the window to itself (no

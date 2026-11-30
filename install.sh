@@ -58,6 +58,7 @@ ASSISTANT=1
 MODEL=""
 TERMINAL_SETUP=0
 OPEN_APP=1
+REPLACE_SANDBOX=0
 
 usage() {
     cat <<'EOF'
@@ -83,6 +84,8 @@ Options:
   --no-open                 Do not open the app at the end (it prints the command to open it)
   --no-assistant            Install the sandbox and the coderunner CLI only (no model setup or login service)
   --desktop                 Bake the assistant's desktop (Xfce, VNC, Chrome) into a built image even with --no-assistant
+  --replace-sandbox         Replace an existing sandbox whose settings differ without asking (its uploads,
+                            browser profile, Downloads and /workspace are copied out first)
   --search                  Search mode: the file index and the search tools for Claude Code, Codex and other
                             agents over MCP. No sandbox VM, no chat model (about 1.5 GB, a few minutes).
   -y, --yes                 Accepted for older scripts: the installer no longer asks before fetching a model runtime
@@ -148,6 +151,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --desktop)
             DESKTOP_IMAGE=1
+            shift
+            ;;
+        --replace-sandbox)
+            REPLACE_SANDBOX=1
             shift
             ;;
         -y|--yes)
@@ -435,30 +442,44 @@ exec tar -cf - --one-file-system --exclude='*/Cache' --exclude='*/Code Cache' --
     --exclude='*/Singleton*' "$@"
 SH
 
-# The sandbox cannot be kept for what was asked: what it keeps only on its own disk is copied to the host, then it
-# is deleted, so the caller creates it again. Nothing is deleted without that copy. Host folders, the assets and
-# the data volume are outside it and stay as they are.
+# The sandbox cannot be kept for what was asked: with the owner's agreement (asked at a terminal, or
+# --replace-sandbox), what it keeps only on its own disk is copied to the host, then it is deleted, so the caller
+# creates it again. Nothing is deleted without that copy. Host folders, the assets and the data volume are outside
+# it and stay as they are; packages installed in it and files in other folders go with it, which is why it asks.
 replace_sandbox() {         # replace_sandbox container|docker <why>
-    local tool="$1" copy
+    local tool="$1" copy answer
     copy="$CODERUNNER_HOME/sandbox-files-$(date +%Y%m%d-%H%M%S).tar"
     echo "The existing sandbox has to be replaced: $2."
-    echo "Copying the files it keeps only inside itself to $copy ..."
+    echo "Its uploads, browser profile, Downloads and /workspace are copied to $copy first (or kept on the data volume)."
+    echo "Anything else inside it (packages installed there, files in other folders) is not kept."
+    if [ "$REPLACE_SANDBOX" != "1" ]; then
+        if [ -t 0 ] && [ -t 1 ]; then
+            read -r -p "Replace it now? [y/N] " answer || answer=""
+            case "$answer" in
+                y|Y|yes|Yes|YES) ;;
+                *) echo "Nothing was changed."; return 1 ;;
+            esac
+        else
+            echo "Nothing was changed. To go ahead, run ./install.sh again with the same options and --replace-sandbox."
+            return 1
+        fi
+    fi
+    echo "Copying them out ..."
     "$tool" start coderunner >/dev/null 2>&1 || true     # its files are read through exec, which needs it running
     if ! "$tool" exec -i coderunner sh -c "$GUEST_FILES" < /dev/null > "$copy"; then
         rm -f "$copy"
-        echo "❌ Its files could not be copied out, so nothing was deleted. Check it with: $tool logs coderunner"
+        echo "❌ Those folders could not be copied out, so nothing was deleted. Check it with: $tool logs coderunner"
         echo "   Then run ./install.sh again with the same options."
         return 1
     fi
     "$tool" stop coderunner >/dev/null 2>&1 || true
     if [ "$tool" = docker ]; then docker rm --force coderunner >/dev/null; else container delete --force coderunner >/dev/null; fi \
-        || { echo "❌ The old sandbox could not be deleted. Its files are saved in $copy"; return 1; }
+        || { echo "❌ The old sandbox could not be deleted. The copy is in $copy"; return 1; }
     if [ -s "$copy" ]; then
-        echo "Deleted it. Its files are saved in $copy; the new sandbox starts without them."
-        echo "List them with: tar -tvf $copy"
+        echo "Deleted it. The copy is in $copy (list it with: tar -tvf $copy)."
     else
         rm -f "$copy"
-        echo "Deleted it; it kept no files of its own."
+        echo "Deleted it; those folders held nothing outside the data volume."
     fi
 }
 

@@ -1,10 +1,13 @@
 """What ./install.sh does with a sandbox that is already there: kept when it serves what was asked, else replaced
-only after what it keeps on its own disk is copied to the host. The installer is never run against a real VM: its
+when the owner agrees (at a terminal, or with --replace-sandbox), and only after what it keeps on its own disk is
+copied to the host. The installer is never run against a real VM: its
 top level (options, token, functions) is taken from the file and the sandbox step runs in bash with fake
 `container` / `docker` commands whose `exec` runs inside a folder standing in for the VM's filesystem."""
 
 import os
 import pathlib
+import pty
+import select
 import subprocess
 import tarfile
 import tempfile
@@ -97,8 +100,36 @@ class Sandbox:
         return subprocess.run(["bash", "-c", f"{TOP}\n{function}\necho \"exit $?\"", "install.sh", *args],
                               capture_output=True, text=True, env=env, cwd=ROOT)
 
+    def run_at_terminal(self, function: str, *args: str, answer: str) -> tuple[int, str]:
+        """The same with stdin and stdout on a pseudo-terminal, answering the installer's question."""
+        env = {"HOME": str(self.home), "CODERUNNER_HOME": str(self.crhome), "PATH": self.path, "LOG": str(self.log),
+               "STATE": str(self.state), "VMROOT": str(self.vm)}
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(["bash", "-c", f"{TOP}\n{function}", "install.sh", *args], stdin=slave, stdout=slave,
+                                stderr=slave, env=env, cwd=ROOT)
+        os.close(slave)
+        out, asked = b"", False
+        while select.select([master], [], [], 20)[0]:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:             # the other end closed: the installer is done
+                break
+            if not chunk:
+                break
+            out += chunk
+            if not asked and b"[y/N]" in out:
+                os.write(master, answer.encode() + b"\n")
+                asked = True
+        os.close(master)
+        return proc.wait(timeout=30), out.decode(errors="replace")
+
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def touched(self) -> list[str]:
+        """Calls that would start, copy from, stop or delete the sandbox, or create one."""
+        return [c for c in self.calls() if c.split(" ")[0] in ("start", "exec", "stop", "delete", "rm", "run")
+                and not c.startswith("system")]
 
     def index(self, prefix: str) -> int:
         return next(i for i, call in enumerate(self.calls()) if call.startswith(prefix))
@@ -136,7 +167,7 @@ class MacUpgradeTests(unittest.TestCase):
     def test_an_old_sandbox_is_replaced_for_the_assistant_after_its_files_are_copied_out(self):
         box = Sandbox()
         box.existing("cpus=8\nmemory=4g", **OLD_VM)
-        done = box.run("install_sandbox_macos")
+        done = box.run("install_sandbox_macos", "--replace-sandbox")
         out = done.stdout + done.stderr
         self.assertEqual(done.returncode, 0, out)
         self.assertNotIn("container delete coderunner &&", out)
@@ -155,7 +186,7 @@ class MacUpgradeTests(unittest.TestCase):
     def test_other_settings_name_what_differs_and_keep_the_files(self):
         box = Sandbox()
         box.existing("cpus=4\nmemory=2g\nprofile=lite", **{"app/uploads/work/main/out.txt": "x"})
-        done = box.run("install_sandbox_macos", "--cpus", "6")
+        done = box.run("install_sandbox_macos", "--cpus", "6", "--replace-sandbox")
         out = done.stdout + done.stderr
         self.assertEqual(done.returncode, 0, out)
         self.assertIn("cpus 4, asked 6", out)
@@ -173,12 +204,40 @@ class MacUpgradeTests(unittest.TestCase):
         box = Sandbox()
         box.existing("cpus=8\nmemory=4g", **OLD_VM)
         (box.state / "noexec").touch()
-        done = box.run("install_sandbox_macos")
+        done = box.run("install_sandbox_macos", "--replace-sandbox")
         out = done.stdout + done.stderr
         self.assertEqual(done.returncode, 1, out)
         self.assertFalse([c for c in box.calls() if c.startswith(("delete", "run"))], box.calls())
         self.assertIn("nothing was deleted", out)
         self.assertEqual(box.copies(), [])
+
+
+    def test_without_agreement_and_without_a_terminal_nothing_is_changed(self):
+        box = Sandbox()
+        box.existing("cpus=8\nmemory=4g", **OLD_VM)
+        done = box.run("install_sandbox_macos")
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 1, out)
+        self.assertEqual(box.touched(), [])
+        self.assertEqual(box.copies(), [])
+        self.assertIn("is not kept", out)
+        self.assertIn("Nothing was changed. To go ahead, run ./install.sh again with the same options and "
+                      "--replace-sandbox.", out)
+        self.assertEqual((box.crhome / "container-config").read_text(), "cpus=8\nmemory=4g")
+
+    def test_at_a_terminal_it_asks_first(self):
+        box = Sandbox()
+        box.existing("cpus=8\nmemory=4g", **OLD_VM)
+        code, out = box.run_at_terminal("install_sandbox_macos", answer="n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Replace it now? [y/N]", out)
+        self.assertIn("Nothing was changed.", out)
+        self.assertEqual(box.touched(), [])
+        code, out = box.run_at_terminal("install_sandbox_macos", answer="y")
+        self.assertEqual(code, 0, out)
+        self.assertLess(box.index("exec"), box.index("delete"))
+        self.assertLess(box.index("delete"), box.index("run"))
+        self.assertEqual(len(box.copies()), 1)
 
 
 class LinuxSettingsTests(unittest.TestCase):
@@ -198,7 +257,7 @@ class LinuxSettingsTests(unittest.TestCase):
         (box.vm / "data/workspace").mkdir(parents=True)         # on the data volume, which outlives the container
         (box.vm / "data/workspace/kept.txt").write_text("kept")
         (box.vm / "workspace").symlink_to(box.vm / "data/workspace")
-        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj:ro")
+        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj:ro", "--replace-sandbox")
         out = done.stdout + done.stderr
         runs = [c for c in box.calls() if c.startswith("run ")]
         self.assertEqual(done.returncode, 0, out)
@@ -211,6 +270,20 @@ class LinuxSettingsTests(unittest.TestCase):
             names = {name.rstrip("/") for name in kept.getnames()}
         self.assertIn("app/uploads/work/main/out.txt", names)
         self.assertFalse({n for n in names if n.startswith(("workspace", "data"))}, names)
+
+    def test_without_agreement_a_read_only_mount_is_reported_as_not_applied(self):
+        box = Sandbox()
+        source = os.path.realpath(tempfile.mkdtemp())
+        self.existing(box, f"{source}:/workspace/proj:rw")
+        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj:ro")
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 1, out)
+        self.assertEqual(box.touched(), [])
+        self.assertEqual(box.copies(), [])
+        self.assertIn(f"mounts {source}:/workspace/proj:rw, asked {source}:/workspace/proj:ro", out)
+        self.assertIn("Nothing was changed. To go ahead, run ./install.sh again with the same options and "
+                      "--replace-sandbox.", out)
+        self.assertNotIn("Sandbox ready", out)
 
     def test_the_same_settings_resume_the_container(self):
         box = Sandbox()
@@ -225,7 +298,7 @@ class LinuxSettingsTests(unittest.TestCase):
         box = Sandbox()
         source = os.path.realpath(tempfile.mkdtemp())
         self.existing(box, f"{source}:/workspace/proj:ro")
-        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj", "--image", "mine:1")
+        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj", "--image", "mine:1", "--replace-sandbox")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("image instavm/coderunner:0.2.0, asked mine:1", done.stdout)
         self.assertTrue([c for c in box.calls() if c.startswith("run ") and c.endswith(" mine:1")], box.calls())
