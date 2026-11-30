@@ -106,7 +106,9 @@ def audible(wav: bytes, floor_db: float = SILENCE_DB) -> bool:
         samples.byteswap()
     if not samples:
         return False
-    rms = math.sqrt(math.sumprod(samples, samples) / len(samples))
+    # math.sumprod arrived in Python 3.12; before it this raised, and no sound was indexed on 3.10 or 3.11.
+    squares = math.sumprod(samples, samples) if hasattr(math, "sumprod") else sum(x * x for x in samples)
+    rms = math.sqrt(squares / len(samples))
     return rms > 32768 * 10 ** (floor_db / 20)
 
 

@@ -42,9 +42,19 @@ def pack(vector: Sequence[float]) -> bytes:
     return struct.pack(f"<{len(vector)}e", *vector)
 
 
+try:
+    memoryview(b"\0\0").cast("e")
+
+    def _halves(data: bytes) -> Sequence[float]:
+        return memoryview(data).cast("e")
+except ValueError:                            # Python 3.10 and 3.11: a memoryview cannot be read as half floats
+    def _halves(data: bytes) -> Sequence[float]:
+        return struct.unpack(f"<{len(data) // 2}e", data)
+
+
 def unpack(value: Any) -> Sequence[float]:
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return memoryview(bytes(value)).cast("e")
+        return _halves(bytes(value))
     return json.loads(value)                  # rows written before half-precision storage
 
 

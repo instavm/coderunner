@@ -1059,7 +1059,8 @@ class InteractionPolicyTests(BrokerTestCase):
                                                  "resourceType": "Document"}, "S-P1")
         for _ in range(20):
             await asyncio.sleep(0.01)
-        self.assertEqual([p["requestId"] for p in browser.sent("Fetch.failRequest")], ["0", "2", "3", "4"])
+        # Each request is judged on its own (two of them after a name lookup), so the order they fail in is not fixed.
+        self.assertEqual(sorted(p["requestId"] for p in browser.sent("Fetch.failRequest")), ["0", "2", "3", "4"])
         self.assertEqual([p["requestId"] for p in browser.sent("Fetch.continueRequest")], ["1"])
 
     async def test_startup_hardening(self):
