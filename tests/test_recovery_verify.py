@@ -86,7 +86,7 @@ class RecoveryUnitTests(unittest.TestCase):
         # Plan stagnation after 6 turns with >= 2 troubles
         mon2 = recovery.RunMonitor()
         plan = [{"step": "Find SF condos", "status": "doing"}, {"step": "Compare", "status": "todo"}]
-        for i in range(5):
+        for _ in range(5):
             mon2.plan_step_troubles = 3
             self.assertEqual(mon2.update_plan_progress(plan), "")
         hint = mon2.update_plan_progress(plan)

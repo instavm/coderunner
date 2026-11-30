@@ -25,7 +25,7 @@ def product(n: int, name: str, price: str, rating: str, weight: str, chars: int 
             source: str = "browser_open", url: str = "") -> str:
     lines = ['[menu "Main" with 84 links and buttons (Deals, Service, …); browser_find searches it]',
              f"# {name} Wireless Noise Cancelling Headphones", f"{rating} out of 5 stars", '[12] link "12,408 ratings"',
-             "-21%", price, "M.R.P.: ₹34,990", f"FREE delivery Friday, 28 November", f"Item Weight {weight}",
+             "-21%", price, "M.R.P.: ₹34,990", "FREE delivery Friday, 28 November", f"Item Weight {weight}",
              '[51] button "Add to Cart"']
     r = 60
     while sum(len(line) + 1 for line in lines) < chars:

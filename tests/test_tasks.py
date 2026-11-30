@@ -133,7 +133,7 @@ class ShoppingAndSupport(unittest.TestCase):
         for wrong in (f"{winner} ₹{offers[winner][0]}", f"{winner} ₹{total}1",
                       f"{winner} ₹{total}.50", f"{winner} ₹49", f"{winner} ₹54"):
             self.assertFalse(tasks.check_groceries(wrong, self.site)[0], wrong)
-        for name, (item, fee, available) in offers.items():
+        for name, (item, fee, _available) in offers.items():
             if name != winner:
                 self.assertFalse(tasks.check_groceries(f"{name} ₹{item + fee}", self.site)[0])
         for formatted in (answer + ".", f"{winner}, {total} rupees", f"{winner} Rs. {total}.00"):
@@ -453,7 +453,7 @@ class TimeLimitTests(unittest.IsolatedAsyncioTestCase):
                 before = (events.deadline, events.stop_at, ctx.deadline, ctx.stop_at)
                 ctx.pause(0.5)
                 seen["moved"] = [after - was for after, was in
-                                 zip((events.deadline, events.stop_at, ctx.deadline, ctx.stop_at), before)]
+                                 zip((events.deadline, events.stop_at, ctx.deadline, ctx.stop_at), before, strict=True)]
                 await asyncio.sleep(60)
             daemon.handle_message = handle
             began = time.monotonic()

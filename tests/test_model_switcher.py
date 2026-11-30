@@ -8,7 +8,7 @@ import unittest
 import httpx
 
 from coderunner.core.config import Config
-from coderunner.core.llm import LLM, hosted_payload
+from coderunner.core.llm import hosted_payload
 from coderunner.models import manager, profiles, remote
 from coderunner.safety.decision import ActionCheck, DecisionModel, describe
 from coderunner.server.setup import SetupJob

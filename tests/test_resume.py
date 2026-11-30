@@ -201,7 +201,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_task_that_keeps_restarting_ends_as_failed(self):
         self.llm.script = [NEVER] * 4
         task = self.tasks.start("app:d", "Plan the trip", "admin-token")
-        for times in range(3):
+        for _ in range(3):
             await asyncio.wait_for(self.llm.waiting.wait(), 5)
             await self.restart()
             self.assertEqual(self.tasks.resume(), [task["id"]])

@@ -2,7 +2,6 @@
 when idle, once a day and with room to spare; Chrome's cache capped; caches cleared at each start (entrypoint.sh);
 build leftovers removed (install.sh); and the measurements the budget rests on (sandbox/drivers.py)."""
 
-import asyncio
 import json
 import os
 import pathlib

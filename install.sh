@@ -580,6 +580,7 @@ print(networks[0]["network"] if networks else "default")
         # After an install or upgrade the builder image is downloaded on first use; inside
         # `container build` that download can outlast the API timeout, so start the builder first.
         container builder start >/dev/null 2>&1 || true
+        # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
         if ! container build $(build_args) -t "$IMAGE" "$SCRIPT_DIR"; then
             remove_builder
             echo "❌ Image build failed."
@@ -599,6 +600,7 @@ print(networks[0]["network"] if networks else "default")
             IMAGE="coderunner-local:latest"
             check_build_space
             container builder start >/dev/null 2>&1 || true
+            # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
             container build $(build_args) -t "$IMAGE" "$SCRIPT_DIR" || { remove_builder; echo "❌ Image build failed."; exit 1; }
             remove_build_leftovers
         fi
@@ -685,6 +687,7 @@ install_sandbox_linux() {
     if [ "$BUILD_IMAGE" = "1" ]; then
         IMAGE="${IMAGE:-coderunner-local:latest}"
         echo "Building the sandbox image $IMAGE from $SCRIPT_DIR (this takes a while)..."
+        # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
         docker build $(build_args) -t "$IMAGE" "$SCRIPT_DIR" || { echo "❌ Image build failed."; exit 1; }
         docker image prune -f >/dev/null 2>&1 || true      # dangling layers from earlier builds; tagged images stay
     else
@@ -696,6 +699,7 @@ install_sandbox_linux() {
             fi
             echo "The $SANDBOX_TAG sandbox image is not published yet; building it from this checkout instead."
             IMAGE="coderunner-local:latest"
+            # shellcheck disable=SC2046  # build_args prints one argument a line: split on purpose
             docker build $(build_args) -t "$IMAGE" "$SCRIPT_DIR" || { echo "❌ Image build failed."; exit 1; }
             docker image prune -f >/dev/null 2>&1 || true
         fi

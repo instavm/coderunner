@@ -275,7 +275,7 @@ class BrowserIdentityTests(unittest.IsolatedAsyncioTestCase):
     def test_startup_splash_hides_internal_address_and_keeper_detects_local_network_block(self):
         import pathlib
         import sys
-        from coderunner.sandbox.keeper import FAILED, LOCAL_NETWORK_BLOCKED, Keeper
+        from coderunner.sandbox.keeper import Keeper
 
         root = pathlib.Path(__file__).resolve().parents[1]
         main_js = (root / "app" / "main.js").read_text()

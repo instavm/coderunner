@@ -206,7 +206,7 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(asked["tool_choice"], "none")
             self.assertEqual(asked["messages"][-1]["content"], loop_module.TIME_NUDGE.format(minutes="2 minutes"))
             # It carries on in the same conversation: every request extends the one before, nothing is edited.
-            for before, after in zip(fake.requests, fake.requests[1:]):
+            for before, after in zip(fake.requests, fake.requests[1:], strict=False):
                 self.assertEqual(after["messages"][:len(before["messages"])], before["messages"])
             carried = fake.requests[3]["messages"]
             self.assertEqual([m["content"] for m in carried[-2:]], [so_far, loop_module.CARRY_ON])
@@ -1078,7 +1078,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.requests[-1]["messages"][-1]["content"], loop_module.OUT_OF_STEPS)
             self.assertEqual(fake.requests[-1]["tool_choice"], "none")    # tools kept, so the prompt prefix holds
             self.assertEqual(fake.requests[-1]["tools"], fake.requests[0]["tools"])
-            for before, after in zip(fake.requests, fake.requests[1:]):
+            for before, after in zip(fake.requests, fake.requests[1:], strict=False):
                 self.assertEqual(after["messages"][:len(before["messages"])], before["messages"])
             self.assertTrue(ctx.incomplete)
             # Done within the second budget: one interim answer, then the whole answer.

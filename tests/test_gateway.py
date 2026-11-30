@@ -218,7 +218,6 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_linked_file_opens_only_from_the_shared_folders_and_what_could_run_is_only_shown(self):
         import os
         import subprocess
-        import sys
         import tempfile
         from unittest import mock
         shared = pathlib.Path(tempfile.mkdtemp()).resolve()

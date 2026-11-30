@@ -211,7 +211,7 @@ class BridgeTests(HomeCase):
         self.assertEqual(launcher.find_browser(Config({})), "/Applications/Google Chrome.app/x")
         nothing = MacLauncher(self.bridge, fallback=mock.Mock(find_browser=lambda config: None))
         self.assertFalse(nothing.available(Config({})))
-        with self.assertRaises(Exception):
+        with self.assertRaises(app_browser.CDPError):
             await AppLauncher(self.bridge, wait=0.1).launch("coderunner-app", self.tmp)
 
     async def test_mac_broker_switches_back_to_built_in_app_once_it_reconnects(self):
