@@ -494,11 +494,14 @@ class Daemon:
 
         from ..files import Embedder, FileIndex
         from ..models.runtimes import idle_seconds
-        # Multimodal embeddings (text, images, audio) come from Ollama's native embed API.
+        # Multimodal embeddings (text, images, audio) come from Ollama's native embed API, which the Core ML server
+        # speaks too; text from OpenAI's API on CodeRunner's llama.cpp embedding server (manager.embedding_api).
+        from ..models import manager as models_manager
         file_model = self.config.get("files.embedding") or svc.embedding_model
         ollama = self.config.get("models.runtime") in ("ollama", "auto") or bool(self.config.get("models.embedding_url"))
         # Ollama frees the model after the idle time like every runtime; a negative time (idle unload off) keeps it.
-        file_embedder = Embedder(embedding_url, file_model, keep_alive=f"{idle_seconds(self.config) or -60}s") \
+        file_embedder = Embedder(embedding_url, file_model, keep_alive=f"{idle_seconds(self.config) or -60}s",
+                                 **models_manager.embedding_api(self.config, embedding_url)) \
             if file_model and ollama else None
         if file_embedder is not None and embed_llm is not svc.llm:
             file_embedder.recover = self._restart_embedding

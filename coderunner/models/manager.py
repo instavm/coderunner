@@ -19,6 +19,8 @@ from ..core.llm import LLM
 from . import bench, catalog, fit, hardware, licenses, smoketest
 from .hub import Hub, HubError
 from .runtimes import (
+    GPU_NAMES,
+    EmbedRuntime,
     JudgeRuntime,
     LlamaCppRuntime,
     MLXRuntime,
@@ -28,6 +30,7 @@ from .runtimes import (
     VoiceRuntime,
     choose_runtime,
     cuda_given_up as runtimes_cuda_given_up,
+    LLAMA_BUILDS,
     install_hint,
     models_dir,
 )
@@ -58,9 +61,9 @@ def _pinned(config) -> str | None:
 
 
 def _main_runtime(config, hw, runtime: str | Runtime | None) -> Runtime | None:
-    """The given or pinned runtime. Else, on Apple silicon, CodeRunner's own llama.cpp server (_chat_on_llama):
-    one runtime for every model there, as in Ori, with embeddings on Core ML and no Ollama. Elsewhere the one
-    CodeRunner would pick (Ollama, else llama.cpp), else the one setup picked last time, else Ollama where
+    """The given or pinned runtime. Else CodeRunner's own llama.cpp server (_chat_on_llama): one runtime for every
+    model, as in Ori, with embeddings on Core ML on Apple silicon and on a llama.cpp server of their own elsewhere.
+    Where llama.cpp publishes no build, the one CodeRunner would pick (Ollama, else llama.cpp), else Ollama where
     setup can install its own copy (_own_ollama)."""
     if runtime is not None:
         return _runtime(config, hw, runtime)
@@ -128,15 +131,16 @@ def pretty(model_id: str) -> str:
 
 
 def _driver_note(hw) -> str | None:
-    """On a Linux PC whose NVIDIA driver is too old for llama.cpp's CUDA build (Ollama still runs on the card), what
-    a newer one would allow: the card class's own default, where it has one that only llama.cpp serves
-    (hardware.NVIDIA_TIERS)."""
-    if hw.gpu != "nvidia" or not hardware.discrete(hw) or hw.cuda_failed or hw.cuda >= hardware.CUDA_FOR_LLAMA \
-            or hw.arch not in ("x86_64", "amd64") or hw.os != "linux" or hardware.no_local(hw):
+    """On a Linux PC whose NVIDIA driver is too old for llama.cpp's CUDA build (its Vulkan build serves the card),
+    what a newer one would allow: the card class's own default (hardware.NVIDIA_TIERS), where only the CUDA build runs
+    it (its GGUF says cuda_only). The Vulkan build at b12776 runs every default there is: their quantizations (Q2_0,
+    IQ2_S, Q4_K, Q6_K, Q8_0) and Qwen3.5's gated delta net are all in ggml-vulkan's supports_op, and the memory they
+    take is the same. So no class says this today."""
+    if hw.gpu != "nvidia" or not hardware.discrete(hw) or hw.os != "linux" or hardware.llama_build(hw) != "vulkan" \
+            or hardware._arch(hw) != "x86_64" or hardware.no_local(hw):
         return None
     default = hardware.vram_tier(hw.vram_gb).get("default_chat") or ()
-    # Only a default Ollama has no build of: Ollama runs the others on this driver already (24 GB: Qwen3.8 27B).
-    if not default or "ollama" in catalog.get(default[0])["artifacts"]:
+    if not default or not (catalog.get(default[0])["artifacts"].get("gguf") or {}).get("cuda_only"):
         return None
     return f"Updating the NVIDIA driver to 570 or later lets this card run {pretty(default[0])}."
 
@@ -201,18 +205,19 @@ def downloads(config, planned: dict, hw: hardware.Hardware | None = None) -> lis
     ollama = OllamaRuntime(config)
     name = (planned.get("model") or {}).get("runtime") or ""
     judge_on = (planned.get("decision") or {}).get("runtime") or ""
+    embed_on = ((planned.get("embedding") or {}).get("runtime") or "ollama") if planned.get("embedding") else ""
     # Only what setup runs on Ollama: on 24 GB+ Macs the decision model is a llama.cpp judge (_setup_decision),
     # and the first screen listed an Ollama download that setup never made.
-    uses_ollama = name == "ollama" or planned.get("embedding") or judge_on == "ollama"
+    uses_ollama = name == "ollama" or embed_on == "ollama" or judge_on == "ollama"
     if uses_ollama and (ollama.binary() is None or ollama.outdated()) and ollama.can_install():
         found.append({"what": f"Ollama {ollama.RELEASE}", "gb": RUNTIME_GB.get(ollama.build()[0])})
     mlx = MLXRuntime(config)
     llama = LlamaCppRuntime(config, hw=hw)
     local = {"ollama": ollama, "llama.cpp": llama, "prism": PrismRuntime(config, hw=hw),
-             **({"mlx": mlx} if mlx.managed() else {})}
+             "embed": EmbedRuntime(config, hw=hw), **({"mlx": mlx} if mlx.managed() else {})}
     # Setup installs llama.cpp's pinned build wherever CodeRunner has none of its own (LlamaCppRuntime.ensure_build),
-    # even with a llama-server on PATH; the judge runs on that build too.
-    if (name == "llama.cpp" or judge_on == "llama.cpp") and not llama.own_build() \
+    # even with a llama-server on PATH; the judge and the embedding server run on that build too.
+    if ("llama.cpp" in (name, judge_on) or embed_on == "embed") and not llama.own_build() \
             and (llama.can_install() or llama.binary() is None):
         found.append({"what": "llama.cpp" + (" for NVIDIA graphics cards" if llama.cuda_files() else ""),
                       "gb": llama.build_gb()})
@@ -221,10 +226,12 @@ def downloads(config, planned: dict, hw: hardware.Hardware | None = None) -> lis
     elif name == "mlx" and mlx.managed() and mlx.python() is None:
         found.append({"what": "MLX runtime (mlx-lm)", "gb": RUNTIME_GB["mlx"]})
     for role, key in (("assistant model", "model"), ("low-memory model", "low_memory"),
-                      ("embedding model (Ollama)", "embedding"), ("decision model", "decision")):
+                      ("embedding model", "embedding"), ("decision model", "decision")):
         cand = planned.get(key)
         if not cand:
             continue
+        if key == "embedding" and embed_on == "ollama":
+            role = "embedding model (Ollama)"
         rt = local.get(cand.get("runtime") or "ollama", ollama)
         if key == "decision" and rt.name == "llama.cpp":
             rt = JudgeRuntime(config)               # its own state file (judge.json), as _setup_decision uses
@@ -275,13 +282,24 @@ def _prism(config, hw: hardware.Hardware, rt: Runtime | None) -> PrismRuntime | 
 
 
 def _chat_on_llama(hw) -> bool:
-    """On Apple silicon every model runs on CodeRunner's own llama.cpp server, and embeddings on Core ML; Ollama
-    is used only when the owner names it (--runtime ollama). Ollama's server keeps up to 8 GB of earlier prompts
-    in memory, with no setting for it (2.4 GB in one sample-task run on an 18 GB Mac, which then wrote 0.06
-    tokens/s), where CodeRunner's keeps none and sleeps when idle; and a first run fetched Ollama (0.17 GB) and
-    a second copy of the embedding model through it (1.33 GB) that Core ML does not need. Elsewhere llama.cpp's
-    official build runs on the CPU only, so Ollama serves the models."""
-    return hw is not None and hw.gpu == "apple" and hw.arch == "arm64"
+    """Every model runs on CodeRunner's own llama.cpp server wherever llama.cpp publishes a build (macOS and Linux):
+    on Apple silicon with Metal and embeddings on Core ML; on a Linux PC's NVIDIA card with its CUDA or Vulkan build
+    (hardware.llama_build) and embeddings on a llama.cpp server of their own. Ollama is used only when the owner
+    names it (--runtime ollama), or where a home was set up with it. Ollama's server keeps up to 8 GB of earlier
+    prompts in memory, with no setting for it (2.4 GB in one sample-task run on an 18 GB Mac, which then wrote 0.06
+    tokens/s), where CodeRunner's keeps none and sleeps when idle; and a first run fetched Ollama (0.17 GB on a Mac,
+    1.4 GB on Linux) and a second copy of the embedding model through it (1.33 GB)."""
+    if hw is None:
+        return False
+    arch = hardware._arch(hw).replace("aarch64", "arm64" if hw.os == "darwin" else "aarch64")
+    return (hw.os, arch) in LLAMA_BUILDS
+
+
+def _embeds_on_llama(hw, rt: Runtime | None) -> bool:
+    """Whether the file index and memory embed on CodeRunner's own llama.cpp embedding server (EmbedRuntime): where
+    llama.cpp serves the assistant's model and Core ML does not serve embeddings (any machine but Apple silicon)."""
+    return hw is not None and hw.gpu != "apple" and rt is not None and rt.name == "llama.cpp" \
+        and not isinstance(rt, PrismRuntime)
 
 
 def _llama(config, rt: Runtime | None, hw=None) -> Runtime | None:
@@ -556,13 +574,16 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         chosen_rt = llama
     low = _low_memory(hw, viable, chosen, chosen_rt)
     # Setup embeds and judges through Ollama only when the main runtime is Ollama (see setup's embedder and
-    # judge_rt); an Ollama that merely happens to be installed planned a download setup never made.
+    # judge_rt); an Ollama that merely happens to be installed planned a download setup never made. Beside
+    # CodeRunner's llama.cpp, embeddings run on its llama.cpp embedding server (Core ML's on Apple silicon).
     ollama = art == "ollama"
     embedder = next(iter(fit.recommend(hw, config, "embedding", "ollama")), None) if ollama else None
+    if embedder is None and chosen is not None and _embeds_on_llama(hw, chosen_rt):
+        embedder = embedding_pick(hw, config, chosen["need_gb"])
+    beside = 0.0 if embedder is None or embedder.get("cpu") else embedder.get("need_gb", 0.0)
     judge_rt = "ollama" if ollama else ("llama.cpp" if chosen_rt and chosen_rt.name in ("llama.cpp", "prism") else None)
-    judge = decision_pick(hw, config, chosen["need_gb"] + (embedder or {}).get("need_gb", 0.0), runtime=judge_rt) \
-        if judge_rt and chosen else None
-    driver = driver_pick(hw, config, chosen["need_gb"] + (embedder or {}).get("need_gb", 0.0)) if chosen else None
+    judge = decision_pick(hw, config, chosen["need_gb"] + beside, runtime=judge_rt) if judge_rt and chosen else None
+    driver = driver_pick(hw, config, chosen["need_gb"] + beside) if chosen else None
     return {
         "hardware": hw.to_dict(),
         "tier": hardware.ram_tier(hw.ram_gb) if hw.gpu == "apple" and hw.ram_gb else None,
@@ -637,6 +658,71 @@ def _setup_embedding(config, rt: Runtime, hw, progress) -> str:
     return ""
 
 
+def embedding_pick(hw: hardware.Hardware, config, used_gb: float) -> dict | None:
+    """The embedding model for CodeRunner's llama.cpp embedding server (EmbedRuntime): the best with a GGUF build
+    (EmbeddingGemma 2), on the GPU where it fits well beside the models using `used_gb`, else on the processor
+    ("cpu": True), where it takes system memory instead of the card's."""
+    left = dataclasses.replace(hw, budget_gb=max(0.0, hw.budget_gb - used_gb))
+    pick = next((c for c in fit.recommend(left, config, "embedding", "embed")
+                 if c["fit"] == "good" and c["license"] == "allow"), None)
+    if pick is not None and hardware.llama_gpu(hw):
+        return pick
+    pick = next((c for c in fit.recommend(hardware.on_cpu(hw), config, "embedding", "embed")
+                 if c["license"] == "allow"), None)
+    return pick and {**pick, "cpu": True}
+
+
+def embedding_api(config, url: str | None = None) -> dict:
+    """How the file index talks to the embedding server at `url` (models.embedding_url by default): OpenAI's API
+    and the weights' SHA-256 for CodeRunner's llama.cpp embedding server; {} for Ollama and Core ML."""
+    rt = EmbedRuntime(config)
+    if (url if url is not None else config.get("models.embedding_url") or "").rstrip("/") != rt.base_url:
+        return {}
+    return {"api": "openai", "digest": rt.digest()}
+
+
+def _setup_llama_embedding(config, hw, used_gb: float, progress, gpu: bool = True) -> str:
+    """Set up the embedding model on CodeRunner's llama.cpp embedding server (embedding_pick) and point
+    models.embedding and models.embedding_url at it. Returns its name, or "" (file search then finds files by name
+    and memory by words). With gpu off (search mode), on the processor with llama.cpp's build for it."""
+    pick = embedding_pick(hw, config, used_gb)
+    config.set("models.embedding", "")
+    config.set("models.embedding_url", "")
+    if pick is None:
+        progress("no embedding model fits here; file search finds files by their names")
+        return ""
+    entry = catalog.get(pick["id"])
+    on_gpu = gpu and not pick.get("cpu") and hardware.llama_gpu(hw)
+    rt = EmbedRuntime(config, hw=hw, gpu=gpu)
+    try:
+        if not rt.installed(entry):
+            short = _no_room(config, _download_gb(entry, pick, rt))
+            if short:
+                raise RuntimeError(short)
+            rt.pull(entry, progress)
+        elif not rt.available():
+            rt.ensure_build(progress)
+        alias = rt.prepare(entry, min(EmbedRuntime.CTX, int(entry.get("ctx_max") or EmbedRuntime.CTX)), gpu=on_gpu)
+        rt.start()
+
+        async def probe():
+            llm = LLM(rt.base_url, alias)
+            try:
+                return await llm.embed(["coderunner"])
+            finally:
+                await llm.aclose()
+        if not _run_async(probe())[0]:
+            raise RuntimeError("it returned no vector")
+    except Exception as exc:
+        progress(f"embedding model {entry['id']} unavailable: {exc}")
+        rt.stop()
+        return ""
+    config.set("models.embedding", alias)
+    config.set("models.embedding_url", rt.base_url)
+    progress(f"embedding model: {pretty(entry['id'])} on llama.cpp, on the {'GPU' if on_gpu else 'processor'}")
+    return alias
+
+
 def setup_coreml_embedding(config, hw: hardware.Hardware | None = None, progress: Callable[[str], None] = print,
                            remeasure: bool = False, rt=None, measure=None, warm=None) -> str:
     """On Apple silicon the embedding model runs on the Neural Engine (coreml.py) unless this machine's GPU
@@ -708,20 +794,31 @@ def setup_coreml_embedding(config, hw: hardware.Hardware | None = None, progress
     return "gpu"
 
 
-def setup_search(config, hw: hardware.Hardware | None = None, progress: Callable[[str], None] = print) -> dict:
+def setup_search(config, hw: hardware.Hardware | None = None, progress: Callable[[str], None] = print,
+                 runtime: str | None = None) -> dict:
     """Search mode: only the embedding model, for the file index and the search tools over MCP. On Apple silicon
-    EmbeddingGemma 2 runs on the Neural Engine (Core ML); elsewhere Ollama serves it. No chat model, no sandbox."""
+    EmbeddingGemma 2 runs on the Neural Engine (Core ML); elsewhere on a llama.cpp server with its build for the
+    processor, or in Ollama where the owner names it (runtime "ollama"). No chat model, no sandbox."""
     from . import coreml
     config.set("models.chat", "")
     config.set("sandbox.driver", "none")
     config.set("assistant.mode", "search")
-    if coreml.supported():
+    if coreml.supported() and runtime != "ollama":
         config.set("models.embedding_runtime", config.get("models.embedding_runtime") or "coreml")
         where = setup_coreml_embedding(config, hw, progress)
         if where == "coreml":
             config.save()
             return {"ok": True, "mode": "search", "embedding": config.get("models.embedding"),
                     "embedding_url": config.get("models.embedding_url"), "runtime": "coreml"}
+    if runtime != "ollama" and EmbedRuntime(config).can_install():
+        machine = _hardware(config, hw)
+        alias = _setup_llama_embedding(config, hardware.on_cpu(machine), 0.0, progress, gpu=False)
+        if not alias:
+            return {"ok": False, "error": "The embedding model could not be set up. Fix the issue above and run "
+                                          "`coderunner setup --search` again."}
+        config.save()
+        return {"ok": True, "mode": "search", "embedding": alias, "embedding_url": config.get("models.embedding_url"),
+                "runtime": "llama.cpp"}
     rt = _runtime(config, _hardware(config, hw), "ollama")
     error = _own_ollama(rt, _hardware(config, hw), progress)
     if error or not rt.available():
@@ -807,7 +904,10 @@ def _cuda_fell_back(rt: Runtime, progress) -> bool:
     error = rt.gpu_error()
     if not error:
         return False
-    progress(f"llama.cpp's CUDA build could not use the graphics card ({error}); using its build for the processor")
+    kind = GPU_NAMES.get(rt.gpu_build() or "", "GPU")
+    hint = " (install the Vulkan loader, e.g. `sudo apt install libvulkan1`)" if "libvulkan" in error else ""
+    progress(f"llama.cpp's {kind} build could not use the graphics card ({error}){hint}; using its build for the "
+             "processor")
     rt.stop()
     rt.give_up_cuda(error)
     rt.ensure_build(progress)
@@ -1127,7 +1227,10 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
         config.set("models.context", cand["ctx"])
         config.set("models.low_memory", {"for": entry["id"], "id": pair["id"], "chat": rt.model_id(low_entry),
                                          "context": pair["ctx"], "vision": low_vision} if pair else {})
-        if embedding:
+        if embedding and _embeds_on_llama(hw, rt):
+            # Beside CodeRunner's llama.cpp (Linux, a Mac without Apple silicon): its own embedding server.
+            _setup_llama_embedding(config, hw, cand["need_gb"], progress)
+        elif embedding:
             # Prism's build serves only the chat model; embeddings come from Ollama beside it.
             embedder = main if rt is not main and main is not None and main.name == "ollama" else rt
             if embedder is not rt and not embedder.running():
@@ -1182,6 +1285,17 @@ def _measure(measure, rt: Runtime, model: str, progress) -> dict | None:
 
 
 def _embedding_need(config, hw) -> float:
+    """Memory the embedding model takes beside the assistant's: in Ollama, or on CodeRunner's llama.cpp embedding
+    server when it runs on the GPU (on the processor it takes none of the card's)."""
+    served = EmbedRuntime(config)
+    if (config.get("models.embedding_url") or "").rstrip("/") == served.base_url:
+        active = served._state().get("active") or {}
+        if not active.get("gpu") or not active.get("id"):
+            return 0.0
+        try:
+            return fit.estimate(catalog.get(active["id"]), hw, int(active.get("ctx") or EmbedRuntime.CTX), "embed")["need_gb"]
+        except KeyError:
+            return 0.0
     tag = config.get("models.embedding_media") or config.get("models.embedding") or ""
     for cand in fit.recommend(hw, config, "embedding", "ollama"):
         if catalog.get(cand["id"])["artifacts"]["ollama"]["tag"] == tag:
@@ -1590,11 +1704,13 @@ def restart_decision(config) -> bool:
 
 
 def restart_embedding(config) -> bool:
-    """Start the Core ML embedding server again when it is down (it was found killed, likely under memory
-    pressure, and file indexing then failed for a day); False for runtimes CodeRunner does not run itself."""
+    """Start the Core ML or llama.cpp embedding server again when it is down (the Core ML one was found killed,
+    likely under memory pressure, and file indexing then failed for a day); False for runtimes CodeRunner does not
+    run itself."""
     from .coreml import CoreMLRuntime
-    rt = CoreMLRuntime(config)
-    if (config.get("models.embedding_url") or "").rstrip("/") != rt.base_url:
+    url = (config.get("models.embedding_url") or "").rstrip("/")
+    rt = next((found for found in (CoreMLRuntime(config), EmbedRuntime(config)) if found.base_url == url), None)
+    if rt is None:
         return False
     if not rt.running():
         rt.start()
@@ -1633,6 +1749,12 @@ def ensure_running(config) -> Endpoint:
     embedder = CoreMLRuntime(config)
     if (config.get("models.embedding_url") or "").rstrip("/") == embedder.base_url and not embedder.running():
         embedder.start()            # it loads the model on the first request and releases it when idle
+    embedder = EmbedRuntime(config)
+    if (config.get("models.embedding_url") or "").rstrip("/") == embedder.base_url and not embedder.running():
+        try:
+            embedder.start()        # it sleeps when idle and loads the model again on the next request
+        except Exception:
+            pass                    # the file index starts it again when it is needed (restart_embedding)
     return ep
 
 

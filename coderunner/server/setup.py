@@ -350,11 +350,15 @@ class SetupJob(Job):
         sizes = {item["what"].split(": ", 1)[-1]: item["gb"] for item in items if ": " in item["what"]}
         roles: list[dict] = []
         model = planned.get("model")
-        where = {"llama.cpp": "llama.cpp, on the GPU", "prism": "Prism's llama.cpp, on the GPU",
-                 "ollama": "Ollama", "mlx": "MLX", "openai": "a server you run"}
+        from ..models.runtimes import GPU_NAMES
+        build = GPU_NAMES.get((planned.get("runtime") or {}).get("build") or "")
+        where = {"llama.cpp": f"llama.cpp{' with ' + build if build else ''}, on the GPU",
+                 "prism": "Prism's llama.cpp, on the GPU", "ollama": "Ollama", "mlx": "MLX", "openai": "a server you run"}
+        on_cpu = {key: value.replace(", on the GPU", ", on the processor").replace(f" with {build}", "")
+                  for key, value in where.items()}
         if planned["hardware"].get("gpu") == "none" or (model or {}).get("cpu"):
-            # No GPU, or llama.cpp's build for the processor where its CUDA build cannot run (fit.where).
-            where = {key: value.replace(", on the GPU", ", on the processor") for key, value in where.items()}
+            # No GPU, or llama.cpp's build for the processor where its GPU build cannot run (fit.where).
+            where = on_cpu
         if model:
             roles.append({"key": "planner", "short": "Planning", "job": "Plans each task and carries it out",
                           "model": manager.pretty(model["id"]), "on": where.get(model.get("runtime") or "", "this computer"),
@@ -372,8 +376,10 @@ class SetupJob(Job):
                               "download_gb": round(sum(i["gb"] or 0 for i in items if "Core ML" in i["what"]), 2)})
         elif planned.get("embedding"):
             pick = planned["embedding"]
+            on = "Ollama" if (pick.get("runtime") or "ollama") == "ollama" else \
+                (on_cpu if pick.get("cpu") else where)["llama.cpp"]
             roles.append({"key": "search", "short": "File search", "job": "Finds things in your files, by what they are about",
-                          "model": manager.pretty(pick["id"]), "on": "Ollama", "download_gb": sizes.get(pick["id"], 0)})
+                          "model": manager.pretty(pick["id"]), "on": on, "download_gb": sizes.get(pick["id"], 0)})
         if self.voice:
             roles.append(self._voice(items))
         pick = planned.get("decision")

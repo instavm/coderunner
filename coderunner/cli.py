@@ -57,6 +57,11 @@ def cmd_setup(args, config: Config) -> int:
     if args.network:
         config.set("sandbox.network", args.network)
     config.save()
+    if getattr(args, "runtime", None) and args.no_models and not args.search:
+        # The runtime the owner named (--runtime ollama) is what the app's setup and every later plan use.
+        config.set("models.runtime", args.runtime)
+        config.set("models.runtime_pinned", True)
+        config.save()
     if args.no_models:
         print("Skipped model setup. Finish it in the app (`coderunner app`), or here with `coderunner setup`.")
         return 0
@@ -64,7 +69,7 @@ def cmd_setup(args, config: Config) -> int:
         return 0
     from .models import manager
     if args.search:
-        result = manager.setup_search(config, progress=print)
+        result = manager.setup_search(config, progress=print, runtime=args.runtime)
         _print(result)
         if not result.get("ok"):
             return 1
@@ -963,9 +968,9 @@ async def _find_here(config: Config, query: str, kind: str | None, limit: int) -
     from .core.store import Store
     model = config.get("files.embedding") or config.get("models.embedding")
     url = config.get("models.embedding_url") or "http://127.0.0.1:11434"
-    embedder = Embedder(url, model) if model else None
+    from .models import manager
+    embedder = Embedder(url, model, **manager.embedding_api(config, url)) if model else None
     if embedder is not None:
-        from .models import manager
 
         async def recover() -> bool:             # the Core ML server exits when idle; start it again
             return await asyncio.to_thread(manager.restart_embedding, config)

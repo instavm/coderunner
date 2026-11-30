@@ -39,10 +39,31 @@ NVIDIA_BANDWIDTH = {
 }
 # NVIDIA systems whose GPU shares the system's memory (nvidia-smi reports no dedicated VRAM).
 NVIDIA_UNIFIED = ("GB10", "Thor", "Orin")
-# llama.cpp's CUDA build for Linux x64 is built with CUDA 12.8 (runtimes.LLAMA_CUDA), which needs an NVIDIA driver
-# of 570.26 or later; an older driver cannot run it, and its PTX for older GPUs cannot be compiled either.
+# Which of llama.cpp's builds (runtimes.LLAMA_GPU) serves a Linux PC's NVIDIA card (llama_build):
+#  x64: the CUDA 12.8 build, which needs a driver of 570.26 or later ("CUDA 12.8 GA >=570.26", Table 4 of NVIDIA's
+#    CUDA Toolkit release notes); an older driver cannot run it, and its PTX for older GPUs cannot be compiled either.
+#  arm64 (DGX Spark / GB10, Jetson, Grace): the CUDA 13.5 build. A driver of the R580 branch runs it under CUDA's minor
+#    version compatibility ("Existing CUDA 13.x applications run on drivers >=580", Table 3 of the 13.5 release notes)
+#    on a card the build has kernels for (CUDA135_KERNELS); anything else needs its PTX compiled by the driver, which
+#    takes the driver of CUDA 13.5 itself ("CUDA 13.5 | R620", same notes).
+#  Elsewhere, an older driver: the Vulkan build, which uses the driver's own Vulkan and needs no CUDA libraries.
+#    ggml-vulkan refuses anything older than Vulkan 1.2 ("Vulkan 1.2 required", ggml-vulkan.cpp, b12776), which
+#    NVIDIA's Linux drivers have from 440.48.02 (developer.nvidia.com/vulkan-driver: "Vulkan 1.2 passing
+#    vulkan-cts-1.2.1.0 conformance"). Below that the card gets no local model (no_local: "old_driver").
 CUDA_FOR_LLAMA = 12.8
-CUDA_DRIVERS = ((570.26, 12.8), (525.60, 12.0), (0.0, 11.0))     # driver version -> newest CUDA it runs
+CUDA13_DRIVER = 580.0
+CUDA135_DRIVER = 620.0
+# Compute capabilities the CUDA 13.5 build has kernels for (86-real 89-real 103-real 120a-real 121a-real in
+# ggml/src/ggml-cuda/CMakeLists.txt at b12776; the rest is PTX for 7.5, 8.0 and 9.0).
+CUDA135_KERNELS = (8.6, 8.9, 10.3, 12.0, 12.1)
+VULKAN_DRIVER = 440.48
+CUDA_DRIVERS = ((620.0, 13.5), (580.0, 13.0), (570.26, 12.8), (525.60, 12.0), (0.0, 11.0))   # driver -> newest CUDA
+# llama.cpp's Vulkan build against its CUDA build on the same NVIDIA card, (writing, reading): pairs from llama.cpp's
+# "Performance of llama.cpp with Vulkan" discussion (github.com/ggml-org/llama.cpp/discussions/10879, 2025-2026, Llama
+# 7B Q4_0, the same card and comment). Turing and newer write at 0.91-0.98 of CUDA's speed (RTX 3060, 3070, A4000,
+# 4050 Laptop, 5070 Ti) and read prompts at 0.71-0.90 (prompt reading uses CUDA's tensor cores better); Pascal and
+# Maxwell write as fast (GTX 1070 Ti: 1.20) but read at about 0.42, with no fast integer or half-precision path.
+VULKAN_SPEED = {"turing": (0.9, 0.8), "older": (1.0, 0.45)}
 DEFAULT_BANDWIDTH = {"apple": 100, "nvidia": 300, "amd": 300, "none": 50}
 # Prompt reading is bound by compute, not bandwidth. Until this machine is measured, reading speed is
 # guessed as (factor x bandwidth) / active parameters in billions. Apple: measured on an M3 Pro, where
@@ -192,7 +213,7 @@ NVIDIA_TIERS: tuple[dict, ...] = (
 )
 SMALL_GPU_GB = 4.5          # a card of 4 GB or less holds no useful model next to its desktop
 # llama.cpp's CUDA 12.8 build is compiled for compute capability 5.0 (Maxwell) and up: PTX for 5.0, 6.1, 7.0, 7.5,
-# 8.0 and 9.0, kernels for 8.6, 8.9 and 12.0 (ggml/src/ggml-cuda/CMakeLists.txt, b12776). Ollama's starts at 5.0 too.
+# 8.0 and 9.0, kernels for 8.6, 8.9 and 12.0 (ggml/src/ggml-cuda/CMakeLists.txt, b12776).
 MIN_COMPUTE_CAP = 5.0
 
 
@@ -202,16 +223,20 @@ NO_LOCAL = {
     "no_gpu": "This computer has no graphics card that can run a local model.",
     "small": "The graphics card is too small for a local model: it needs more than 4 GB.",
     "old_card": "The graphics card is too old for a local model: it needs CUDA compute capability 5.0 or later.",
+    "old_driver": "The NVIDIA driver is too old for a local model: it needs version 440.48 or later.",
 }
 
 
 def no_local(hw) -> str:
-    """Why this machine gets no local model ("no_gpu", "small", "old_card"), or "" when it does: a Linux PC without
-    an NVIDIA card (AMD and processor-only included), with one of 4 GB or less, or one older than llama.cpp's CUDA
-    build and Ollama support. A driver too old for llama.cpp's CUDA build is no reason: Ollama runs on it, and
-    llama.cpp's models are timed on the processor there (llama_gpu). Apple silicon, DGX Spark and Jetson, which
-    share their memory with the GPU, are not affected; Linux arm64 cards are taken as they are."""
-    if hw.os != "linux" or hw.unified:
+    """Why this machine gets no local model ("no_gpu", "small", "old_card", "old_driver"), or "" when it does: a
+    Linux PC without an NVIDIA card (AMD and processor-only included), with one of 4 GB or less, one older than
+    compute capability 5.0, or a driver without Vulkan 1.2, which every build of llama.cpp for the card needs
+    (llama_build). DGX Spark and Jetson, which share their memory with the GPU, are not sized like cards."""
+    if hw.os != "linux":
+        return ""
+    if hw.gpu == "nvidia" and 0 < hw.driver < VULKAN_DRIVER:
+        return "old_driver"
+    if hw.unified:
         return ""
     if hw.gpu != "nvidia":
         return "no_gpu"
@@ -220,6 +245,34 @@ def no_local(hw) -> str:
     if 0 < hw.compute_cap < MIN_COMPUTE_CAP:
         return "old_card"
     return ""
+
+
+def _arch(hw) -> str:
+    return (hw.arch or "").lower().replace("amd64", "x86_64").replace("arm64", "aarch64")
+
+
+def llama_build(hw) -> str:
+    """Which of llama.cpp's builds serves models here: "metal" (Apple silicon), "cuda-12.8" (Linux x64 with an NVIDIA
+    driver of 570.26 or later), "cuda-13.5" (Linux arm64 with a driver that runs it, CUDA135_KERNELS), "vulkan"
+    (another NVIDIA card on Linux with Vulkan 1.2) or "cpu" (everywhere else, and where a GPU build failed here:
+    cuda_failed). A driver whose version was not read counts as having Vulkan: the start falls back to "cpu" if not."""
+    if hw.os == "darwin":
+        return "metal" if hw.gpu == "apple" else "cpu"
+    if hw.os != "linux" or hw.gpu != "nvidia" or hw.cuda_failed or 0 < hw.compute_cap < MIN_COMPUTE_CAP:
+        return "cpu"
+    arch, cap = _arch(hw), round(hw.compute_cap, 1)
+    if arch == "x86_64" and hw.cuda >= CUDA_FOR_LLAMA:
+        return "cuda-12.8"
+    if arch == "aarch64" and (hw.driver >= CUDA135_DRIVER or (hw.driver >= CUDA13_DRIVER and cap in CUDA135_KERNELS)):
+        return "cuda-13.5"
+    if arch in ("x86_64", "aarch64") and not 0 < hw.driver < VULKAN_DRIVER:
+        return "vulkan"
+    return "cpu"
+
+
+def vulkan_speed(hw) -> tuple[float, float]:
+    """(writing, reading) speed of llama.cpp's Vulkan build against its CUDA build on this card (VULKAN_SPEED)."""
+    return VULKAN_SPEED["turing" if hw.compute_cap == 0 or hw.compute_cap >= 7.5 else "older"]
 
 
 def vram_tier(vram_gb: float) -> dict:
@@ -447,13 +500,9 @@ def discrete(hw) -> bool:
 
 
 def llama_gpu(hw) -> bool:
-    """Whether llama.cpp runs a model's GPU part on the GPU here. On Linux x64 with a discrete NVIDIA card that
-    takes llama.cpp's CUDA build, so a driver new enough for it (CUDA_FOR_LLAMA) that has not failed with it; the
-    CPU build serves everywhere else on Linux. Apple silicon (Metal), DGX Spark, Jetson and AMD are taken as on
-    their GPU, as before; without a GPU nothing is."""
-    if hw.gpu == "nvidia" and not hw.unified and hw.arch in ("x86_64", "amd64"):
-        return hw.cuda >= CUDA_FOR_LLAMA and not hw.cuda_failed
-    return hw.gpu != "none"
+    """Whether llama.cpp runs a model's GPU part on the GPU here: Apple silicon (Metal), and an NVIDIA card on Linux
+    with one of llama.cpp's GPU builds (llama_build). The build for the processor serves everywhere else."""
+    return llama_build(hw) != "cpu"
 
 
 def on_cpu(hw: Hardware) -> Hardware:

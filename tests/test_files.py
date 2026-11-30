@@ -1048,3 +1048,58 @@ class EmbedderRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(httpx.ConnectError):
             await embedder.embed(["again"])
         await embedder.aclose()
+
+
+def fake_llama_embed_server():
+    """llama-server's /v1/embeddings (--embeddings): text only, one vector per input, by index."""
+    requests = []
+
+    def handler(request: httpx.Request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body))
+        rows = []
+        for i, item in enumerate(body["input"]):
+            vector = [0.01] * len(CONCEPTS)
+            for j, word in enumerate(CONCEPTS):
+                vector[j] += item.lower().count(word)
+            rows.append({"object": "embedding", "index": i, "embedding": vector})
+        return httpx.Response(200, json={"object": "list", "data": list(reversed(rows))})
+    transport = httpx.MockTransport(handler)
+    transport.requests = requests
+    return transport
+
+
+class LlamaEmbedderTests(unittest.IsolatedAsyncioTestCase):
+    """The file index on CodeRunner's llama.cpp embedding server (Linux, Macs without Apple silicon)."""
+    asyncSetUp, asyncTearDown = FileIndexTests.asyncSetUp, FileIndexTests.asyncTearDown
+    index, embedder = FileIndexTests.index, FileIndexTests.embedder
+
+    async def test_it_speaks_openai_and_names_its_weights_by_their_checksum(self):
+        transport = fake_llama_embed_server()
+        embedder = Embedder("http://127.0.0.1:8088/v1", "coderunner-embeddinggemma-2", transport=transport,
+                            api="openai", digest="6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc")
+        vectors = await embedder.embed(["invoice", "dentist dentist"])
+        self.assertEqual(transport.requests[0], ("/v1/embeddings", {"model": "coderunner-embeddinggemma-2",
+                                                                    "input": ["invoice", "dentist dentist"]}))
+        self.assertEqual([max(range(5), key=v.__getitem__) for v in vectors], [0, 1])     # in order, by index
+        self.assertTrue(all(abs(sum(x * x for x in v) - 1) < 1e-9 for v in vectors))      # unit length
+        self.assertEqual(await embedder.fingerprint(), "coderunner-embeddinggemma-2@6f1bd4ac6c5d")
+        self.assertEqual(await embedder.capabilities(), {"embedding"})                    # pictures go by name
+        with self.assertRaises(ValueError):
+            await embedder.embed([{"image": "aGk="}])
+        await embedder.aclose()
+
+    async def test_an_index_built_through_ollama_is_built_again_not_mixed(self):
+        ollama, _, _ = self.embedder()
+        await self.index(ollama).index_once()
+        before = self.store.get_kv("files.fingerprint")
+        self.assertTrue(before.startswith("embeddinggemma-2@"))
+        self.assertTrue(self.store.one("SELECT 1 AS x FROM file_chunks WHERE embedding IS NOT NULL LIMIT 1"))
+        llama = Embedder("http://127.0.0.1:8088/v1", "coderunner-embeddinggemma-2", transport=fake_llama_embed_server(),
+                         api="openai", digest="6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc")
+        index = self.index(llama)
+        await index._check_model()
+        self.assertIsNone(self.store.one("SELECT 1 AS x FROM files LIMIT 1"))           # every vector goes
+        self.assertEqual(self.store.get_kv("files.fingerprint").split("/")[0], "coderunner-embeddinggemma-2@6f1bd4ac6c5d")
+        await index.index_once()
+        self.assertEqual(self.store.one("SELECT COUNT(*) AS n FROM files WHERE kind != 'folder'")["n"], 3)

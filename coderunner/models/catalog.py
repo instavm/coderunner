@@ -10,7 +10,7 @@ from ..core import paths
 
 PATH = pathlib.Path(__file__).with_name("catalog.json")
 ARTIFACT = {"ollama": "ollama", "llama.cpp": "gguf", "mlx": "mlx", "prism": "prism",
-            "driver": "gguf", "judge": "gguf", "voice": "gguf"}  # runtime -> artifact key
+            "driver": "gguf", "judge": "gguf", "voice": "gguf", "embed": "gguf"}  # runtime -> artifact key
 
 
 @functools.lru_cache(maxsize=1)

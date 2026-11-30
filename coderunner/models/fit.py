@@ -39,13 +39,13 @@ SLOW_COST = 0.25
 VISION_BONUS = 0.1
 UNKNOWN_ABILITY = -3.0          # no published scores: after every model that has some
 EMBED_CTX = 8192
-LLAMA_RUNTIMES = ("llama.cpp", "judge", "driver", "voice")     # what runs on llama.cpp's own build
+LLAMA_RUNTIMES = ("llama.cpp", "judge", "driver", "voice", "embed")     # what runs on llama.cpp's own build
 
 
 def where(hw: Hardware, runtime: str | None) -> Hardware:
     """The machine as a model on this runtime has it: llama.cpp's build runs on the processor where it cannot use
-    the GPU (hardware.llama_gpu: a Linux PC whose NVIDIA driver is too old for its CUDA build), so its models are
-    sized and timed for system memory there, GPU part included."""
+    the GPU (hardware.llama_gpu: a GPU build that failed here, an AMD card), so its models are sized and timed for
+    system memory there, GPU part included."""
     return hardware.on_cpu(hw) if runtime in LLAMA_RUNTIMES and hw.gpu != "none" and not hardware.llama_gpu(hw) else hw
 
 
@@ -72,6 +72,9 @@ def _good_ceiling(budget_gb: float) -> float:
 
 def estimate(entry: dict, hw: Hardware, ctx: int = 32768, runtime: str | None = None) -> dict:
     cpu = where(hw, runtime) is not hw
+    # llama.cpp's Vulkan build writes and reads slower than its CUDA build, which the speeds below are for.
+    write_k, read_k_vk = hardware.vulkan_speed(hw) if runtime in LLAMA_RUNTIMES and not cpu \
+        and hardware.llama_build(hw) == "vulkan" else (1.0, 1.0)
     hw = where(hw, runtime)
     art = catalog.artifact(entry, runtime) or {}
     weights = art.get("size_gb", 0.0)
@@ -101,6 +104,9 @@ def estimate(entry: dict, hw: Hardware, ctx: int = 32768, runtime: str | None = 
             read_tok_s /= 2          # experts are copied to the GPU for each batch of prompt tokens
             result = {"need_gb": round(gpu_need, 2), "ram_gb": round(ram_need, 2), "fit": fit,
                       "tok_s": round(tok_s, 1), "ctx": ctx, "offload": True}
+    if write_k != 1.0 or read_k_vk != 1.0:
+        tok_s, read_tok_s = tok_s * write_k, read_tok_s * read_k_vk
+        result.update(tok_s=round(tok_s, 1), vulkan=True)
     result["read_tok_s"] = round(read_tok_s, 1)
     result["step_s"] = round(step_seconds(read_tok_s, tok_s), 1)
     if cpu:
@@ -175,7 +181,9 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
                        f"{budget:.1f} GB at {est['ctx'] // 1024}K context")
         if est.get("cpu"):
             reasons.append("on the processor: " + ("llama.cpp's GPU build did not work here" if hw.cuda_failed
-                                                   else "the NVIDIA driver is too old for llama.cpp's GPU build"))
+                                                   else "llama.cpp has no GPU build for this graphics card"))
+        elif est.get("vulkan"):
+            reasons.append("llama.cpp's Vulkan build: the NVIDIA driver is older than its CUDA build needs")
         if est.get("offload"):
             reasons.append(f"experts in system RAM ({est['ram_gb']:.0f} GB)")
     reasons.append(f"~{est['tok_s']:.0f} tok/s, reads ~{est['read_tok_s']:.0f} tok/s, "
@@ -188,6 +196,10 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
     ok = est["fit"] != "no" and decision != "block" and catalog.artifact(entry, runtime) is not None
     if runtime and catalog.artifact(entry, runtime) is None:
         reasons.insert(0, f"no {runtime} build")
+    if (catalog.artifact(entry, runtime) or {}).get("cuda_only") and runtime in LLAMA_RUNTIMES \
+            and not est.get("cpu") and hardware.llama_build(hw) == "vulkan":
+        ok = False
+        reasons.insert(0, "needs llama.cpp's CUDA build")
     only = (catalog.artifact(entry, runtime) or {}).get("gpu")
     if only and hw.gpu not in only:
         # A build measured on some accelerators only (Bonsai 2 27B's Q2_0 packing on Apple silicon) is not

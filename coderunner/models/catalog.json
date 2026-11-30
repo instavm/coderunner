@@ -1418,6 +1418,18 @@
           "size_gb": 1.33,
           "mmproj_gb": 0
         },
+        "gguf": {
+          "repo": "unsloth/embeddinggemma-2-GGUF",
+          "quant": "Q8_0",
+          "file": "embeddinggemma-2-Q8_0.gguf",
+          "sha256": "6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc",
+          "bytes": 309855520,
+          "size_gb": 0.31,
+          "mmproj_gb": 0,
+          "modalities": [
+            "text"
+          ]
+        },
         "coreml": {
           "repo": "FluidInference/embeddinggemma-2-coreml",
           "revision": "3f978ddf92cac9aa07eb2dcf6eb36cf450f3dba4",
@@ -1446,7 +1458,7 @@
           "text_weights": "75b97ab036ca"
         }
       },
-      "notes": "Text, images and audio in one 768-d space (video as frames plus sound); one model for memory and files",
+      "notes": "Text, images and audio in one 768-d space (video as frames plus sound); one model for memory and files; on llama.cpp its text encoder alone, at Q8_0 (the model card warns against float16)",
       "verified": "2026-10-11"
     },
     {

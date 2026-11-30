@@ -275,9 +275,10 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(result["runtime"]["name"], "llama.cpp")
             self.assertEqual(found["hf-lab-big-300b-a30b"]["runtime"], "llama.cpp")
             self.assertTrue(manager._chat_on_llama(studio))
-            self.assertFalse(manager._chat_on_llama(nvidia(32, name="NVIDIA GeForce RTX 5090")))
-            # Where Ollama is the main runtime (anything but Apple silicon), a model it cannot serve goes to
-            # llama.cpp beside it, and is worth installing llama.cpp for when that is missing.
+            self.assertTrue(manager._chat_on_llama(nvidia(32, name="NVIDIA GeForce RTX 5090")))    # Linux too
+            self.assertFalse(manager._chat_on_llama(None))
+            # Where Ollama is the main runtime (named by the owner), a model it cannot serve goes to llama.cpp
+            # beside it, and is worth installing llama.cpp for when that is missing.
             elsewhere = mock.patch.object(manager, "_chat_on_llama", return_value=False)
             elsewhere.start()
             self.addCleanup(elsewhere.stop)
@@ -328,7 +329,8 @@ class DiscoveryTests(unittest.TestCase):
         cfg = Config({"models": {"discover": True}}, path=pathlib.Path(self.tmp.name) / "c2.json")
         with mock.patch.object(discover, "cached", return_value=list(self.models.values())), \
                 mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
-                mock.patch.object(manager, "_prism", return_value=None):
+                mock.patch.object(manager, "_prism", return_value=None), \
+                mock.patch.object(manager, "_chat_on_llama", return_value=False):        # Ollama, as named
             # Untested here, it is offered after every catalog model that fits, and is no preset.
             result = manager.plan(cfg, hw=nvidia(24))
             ids = [result["model"]["id"]] + [c["id"] for c in result["alternatives"]]
