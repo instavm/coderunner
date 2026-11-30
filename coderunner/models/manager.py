@@ -31,6 +31,7 @@ from .runtimes import (
     choose_runtime,
     cuda_given_up as runtimes_cuda_given_up,
     LLAMA_BUILDS,
+    llama_runs_here,
     install_hint,
     models_dir,
 )
@@ -292,7 +293,8 @@ def _chat_on_llama(hw) -> bool:
     if hw is None:
         return False
     arch = hardware._arch(hw).replace("aarch64", "arm64" if hw.os == "darwin" else "aarch64")
-    return (hw.os, arch) in LLAMA_BUILDS
+    # A Linux C library too old for llama.cpp's builds (Ubuntu 22.04): Ollama, as `--runtime ollama` would pick.
+    return (hw.os, arch) in LLAMA_BUILDS and (hw.os != "linux" or llama_runs_here())
 
 
 def _embeds_on_llama(hw, rt: Runtime | None) -> bool:

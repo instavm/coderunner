@@ -2045,6 +2045,34 @@ class CudaTests(TempHome):
             planned = manager.plan(config, hw=hw)
             return planned, manager.downloads(config, planned, hw)
 
+    def test_a_linux_c_library_too_old_for_llama_cpp_plans_on_ollama(self):
+        # Ubuntu 22.04 (glibc 2.35): llama.cpp's builds would not start ("GLIBC_2.38 not found") after a 9 GB
+        # download, and the model offered instead was planned on llama.cpp too.
+        with mock.patch.object(runtimes.os, "confstr", return_value="glibc 2.35", create=True), \
+                mock.patch.object(runtimes.sys, "platform", "linux"):
+            self.assertEqual(runtimes.glibc_version(), (2, 35))
+            self.assertFalse(runtimes.llama_runs_here())
+            self.assertIsNone(runtimes.llama_build_for_host())
+            self.assertFalse(runtimes.LlamaCppRuntime(self.config()).can_install())
+        with mock.patch.object(runtimes.os, "confstr", return_value="glibc 2.39", create=True), \
+                mock.patch.object(runtimes.sys, "platform", "linux"):
+            self.assertTrue(runtimes.llama_runs_here())
+        hw = nvidia(12, ram_gb=32)
+        with mock.patch.object(manager, "_chat_on_llama", side_effect=REAL_CHAT_ON_LLAMA), \
+                mock.patch.object(manager, "llama_runs_here", return_value=False), \
+                mock.patch.object(runtimes, "llama_runs_here", return_value=False), \
+                mock.patch.object(runtimes.OllamaRuntime, "can_install", return_value=True), \
+                mock.patch.object(runtimes.OllamaRuntime, "available", return_value=False), \
+                mock.patch.object(runtimes.OllamaRuntime, "binary", return_value=None), \
+                mock.patch.object(runtimes.OllamaRuntime, "installed", return_value=False), \
+                mock.patch.object(runtimes.LlamaCppRuntime, "available", return_value=False), \
+                mock.patch.object(runtimes, "_ok", return_value=False):
+            self.assertFalse(manager._chat_on_llama(hw))
+            planned = manager.plan(self.config(), hw=hw)
+        self.assertEqual(planned["runtime"]["name"], "ollama")      # setup fetches its own copy
+        for cand in (planned["model"], *planned.get("alternatives", [])):
+            self.assertEqual(cand.get("runtime"), "ollama", cand["id"])
+
     def test_every_linux_plan_runs_on_llama_cpp_with_the_build_its_driver_takes(self):
         defaults = {6: "bonsai-2-9b", 8: "bonsai-2-9b", 12: "inkling-2-mini-2bit", 16: "inkling-2-mini-2bit",
                     24: "qwen3.8-27b", 32: "qwen3.8-27b-q6", 48: "qwen3.8-27b-q8"}

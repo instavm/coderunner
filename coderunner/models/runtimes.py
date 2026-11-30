@@ -663,7 +663,32 @@ def install_llama_cuda(progress: Progress | None = None, *, files: list, target:
     return dest
 
 
+# llama.cpp's Linux release builds are made on Ubuntu 24.04 and need its C library: on Ubuntu 22.04 (glibc 2.35) a
+# 9 GB model was downloaded and then llama-server would not start ("GLIBC_2.38 not found"). Ollama runs there.
+LLAMA_GLIBC = (2, 38)
+
+
+def glibc_version() -> tuple[int, int] | None:
+    """The GNU C library's version on Linux ("glibc 2.35" -> (2, 35)); None where it cannot be read."""
+    try:
+        found = re.search(r"(\d+)\.(\d+)", os.confstr("CS_GNU_LIBC_VERSION") or "")
+    except (ValueError, OSError, AttributeError):
+        return None
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+def llama_runs_here() -> bool:
+    """Whether llama.cpp's published builds can run on this machine (a Linux C library older than LLAMA_GLIBC: no).
+    A version that cannot be read counts as new enough."""
+    if not sys.platform.startswith("linux"):
+        return True
+    found = glibc_version()
+    return found is None or found >= LLAMA_GLIBC
+
+
 def llama_build_for_host() -> tuple[str, str] | None:
+    if not llama_runs_here():
+        return None
     arch = platform.machine().lower().replace("amd64", "x86_64").replace("arm64e", "arm64")
     if sys.platform == "linux" and arch == "arm64":
         arch = "aarch64"
