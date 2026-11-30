@@ -2523,7 +2523,10 @@ function setupCard(title, lead) {
   state.setup = true;
   const card = el("section", "setup"), logo = el("span", "logo setup-logo");
   logo.setAttribute("aria-hidden", "true");
-  card.append(logo, el("div", "setup-brand", "CodeRunner by InstaVM"), el("h1", "", title));
+  const mark = el("div", "setup-mark"), words = el("div", "setup-words");
+  words.append(el("div", "setup-name", "CodeRunner"), el("div", "setup-by", "by InstaVM"));
+  mark.append(logo, words);
+  card.append(mark, el("h1", "", title));
   if (lead) card.appendChild(el("p", "setup-lead", lead));
   $("thread").replaceChildren(card);
   $("composer").hidden = true;
@@ -3026,8 +3029,8 @@ function showStages(box, job) {
     r.amount.textContent = counted ? `${stage.percent}%` + (stage.of_gb ? ` of ${gb(stage.of_gb)}` : "") : "";
     r.left.textContent = left;
     r.meta.hidden = !counted;
-    r.bar.hidden = !running;
-    r.bar.classList.toggle("busy", running && !counted);
+    r.bar.hidden = !counted;                        // a step with no percentage has its spinner: a bar there
+                                                    // looked like progress that had stopped
     r.fill.style.width = counted ? `${stage.percent}%` : "";
     r.detail.hidden = true;                         // setup's own last line is under Details, not here
   }
@@ -3200,12 +3203,16 @@ function renderProgress(job) {
   details.hidden = !job.lines.length;
   log.append(...job.lines.map((line) => el("div", "", line)));
   details.append(el("summary", "", "Details"), log);
-  card.appendChild(stages);
   if (running) {
-    card.append(showcase(), details);
+    // The steps, done and still to come, beside the app in small: how far along it is, and what it is for.
+    const cols = el("div", "setup-cols");
+    cols.append(stages, showcase());
+    card.classList.add("setup-wide");
+    card.append(cols, details);
     progressView = {card, stages, details, log};
     return;
   }
+  card.appendChild(stages);
   progressView = null;
   if (job.state === "failed") {
     // What went wrong, once, and the ways on: the same again, the next choice where setup named one, or back.

@@ -45,6 +45,9 @@ RULES = tuple((stage, re.compile(pattern), within, doing) for stage, pattern, wi
 ORDER = ("engine", "planner", "check", "speed", "search", "checker", "voice")
 DONE = {"engine": "Model engine ready", "planner": "Planning model ready", "check": "Tools and vision work",
         "speed": "Speed measured", "search": "File search ready", "checker": "Safety check ready", "voice": "Voice ready"}
+# A stage that has not started yet, as the list of what is still to come names it.
+TO_COME = {"engine": "Model engine", "planner": "Planning model", "check": "Tools and vision", "speed": "Speed",
+           "search": "File search", "checker": "Safety check", "voice": "Voice"}
 PERCENT = re.compile(r"(\d+)% of ([\d.]+) GB")
 MEASURED = re.compile(r"measured ([\d.]+) tok/s reading, ([\d.]+) tok/s writing: ([\d.]+) s per agent step")
 PARAKEET_GB = 0.63          # what FluidAudio loads for Parakeet Ultra (voice/parakeet.py)
@@ -177,14 +180,39 @@ class SetupJob(Job):
         if "vision check failed" in line and "check" in self._seen:
             self._seen["check"]["done"] = "Tools work (text only on this computer)"
 
+    def _expected(self) -> set[str]:
+        """The stages this setup will have, from the plan the owner was shown: which of them a setup has depends
+        on the machine (an engine to fetch, a model of its own for the safety check, voice). None when no plan
+        was made here."""
+        plan = self.planned or {}
+        roles = {role["key"]: role for role in plan.get("roles") or [] if role}
+        if not roles:
+            return set()
+        expected = {"planner", "check", "speed"}
+        if any(str(item.get("label") or "").startswith("Model engine") for item in plan.get("downloads") or []):
+            expected.add("engine")
+        if "search" in roles:
+            expected.add("search")
+        if "checker" in roles and not roles["checker"].get("shared"):
+            expected.add("checker")
+        if "voice" in roles:
+            expected.add("voice")
+        return expected
+
     def stages(self) -> list[dict]:
-        """The stages reached so far, in order: each says what it is doing while it runs (with a percentage
-        while something downloads) and what came of it once it is done. Stages not reached yet are not listed,
-        as which of them a setup has depends on the machine."""
+        """The stages in order: each one reached says what it is doing while it runs (with a percentage while
+        something downloads) and what came of it once it is done. While setup runs, the stages the plan says are
+        still to come follow as "pending", so the owner sees how far along it is; a setup started without a plan
+        lists only what it has reached."""
         out = []
-        for key in ORDER:
+        expected = self._expected() if self.state == "running" else set()
+        reached = ORDER.index(self._stage) if self._stage else -1
+        for place, key in enumerate(ORDER):
             seen = self._seen.get(key)
             if seen is None:
+                if key in expected and place > reached:
+                    out.append({"key": key, "label": TO_COME[key], "state": "pending", "percent": None,
+                                "of_gb": None, "detail": ""})
                 continue
             current = key == self._stage
             state = "done" if not current or self.state == "done" else "failed" if self.state == "failed" else "running"

@@ -67,8 +67,9 @@ button { font: inherit; color: inherit; cursor: pointer; transition: background 
 .side-head button { -webkit-app-region: no-drag; }
 .side-head-actions { display: flex; align-items: center; gap: 2px; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 560; font-size: 13px; letter-spacing: -0.01em; min-width: 0; }
-.setup-brand { font-size: 12.5px; color: var(--muted); margin-top: 12px; }
-.setup-brand + h1 { margin-top: 4px; }
+.setup-mark { display: inline-flex; align-items: center; gap: 10px; text-align: left; }
+.setup-name { font-size: 15px; font-weight: 620; letter-spacing: -0.012em; line-height: 1.2; }
+.setup-by { font-size: 11.5px; color: var(--faint); line-height: 1.35; }
 .logo { flex: none; width: 20px; height: 20px; border-radius: 6px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 8l4 4-4 4M13 16h4'/%3E%3C/svg%3E") center / 74% no-repeat, var(--fill); }
 .side-nav { display: flex; flex-direction: column; gap: 1px; padding: 8px 8px 4px; }
 .nav-item { display: flex; align-items: center; gap: 9px; width: 100%; height: 31px; padding: 0 9px; border: 0; border-radius: 8px;
@@ -812,9 +813,9 @@ button.b-item:disabled { color: var(--muted); cursor: default; }
 @media (prefers-reduced-motion: reduce) { .ft { animation: none; } .float-layer { transition: none; transform: none !important; } }
 @media (max-width: 940px) { .float-bg { display: none; } }
 .setup { margin: auto !important; width: 100%; max-width: 612px !important; text-align: center; }
-.setup-logo { display: inline-block; width: 44px; height: 44px; border-radius: 11px; }
-.setup h1 { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; margin: 14px 0 4px; }
-.setup-lead { color: var(--muted); margin: 0; }
+.setup-logo { display: inline-block; width: 36px; height: 36px; border-radius: 9px; }
+.setup h1 { font-size: 27px; font-weight: 620; letter-spacing: -0.024em; line-height: 1.16; margin: 20px 0 6px; }
+.setup-lead { color: var(--muted); margin: 0 auto; max-width: 64ch; text-wrap: balance; }
 .setup .server-form { display: flex; flex-direction: column; gap: 8px; margin-top: 22px; }
 .setup-label { font-size: 12.5px; font-weight: 600; color: var(--muted); text-align: left; margin: 20px 2px 7px; }
 .setup-note { color: var(--warn); background: var(--warn-soft); border-radius: 10px; padding: 8px 12px; margin: 12px 0 0; font-size: 13px; text-align: left; }
@@ -895,8 +896,8 @@ button.setup-other:hover { color: var(--accent); }
 /* The app's own window opens 720 high: the one button must be on screen without scrolling, also on a Mac that
    shows the memory note above it. */
 @media (max-height: 760px) {
-  .setup-logo { width: 34px; height: 34px; border-radius: 9px; } .setup-brand { margin-top: 6px; }
-  .setup h1 { font-size: 23px; margin-top: 8px; }
+  .setup-logo { width: 32px; height: 32px; border-radius: 8px; }
+  .setup h1 { font-size: 24px; margin-top: 14px; }
   .tiles { margin-top: 12px; } .tile { padding: 8px 10px 7px; }
   .preset-grid { margin-top: 8px; } .preset-card { padding: 8px 13px; gap: 2px; }
   .setup-label { margin-top: 10px; margin-bottom: 6px; } .role { padding: 4px 0; } .disk { margin-top: 10px; }
@@ -924,6 +925,8 @@ button.setup-other:hover { color: var(--accent); }
 .stage.failed .stage-mark { color: var(--danger); font-weight: 700; }
 .stage.running .stage-mark { border: 2px solid var(--accent-soft); border-top-color: var(--accent); border-radius: 50%; animation: spin .9s linear infinite; }
 .stage.done .stage-label { color: var(--muted); }
+.stage.pending .stage-label { color: var(--faint); }
+.stage.pending .stage-mark { width: 12px; height: 12px; margin: 4px 2px 0; border: 1.5px solid var(--line-strong); border-radius: 50%; }
 .stage.running .stage-label { font-weight: 600; }
 .stage-meta { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .stage-meta[hidden] { display: none; }
@@ -935,7 +938,17 @@ button.setup-other:hover { color: var(--accent); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes bar-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(320%); } }
 
-/* While setup runs: the app in small, playing a few requests as a task's thread would show them. */
+/* While setup runs: the steps in a card on the left, the app in small on the right; one under the other where
+   the window is narrow. */
+.setup.setup-wide { max-width: 800px !important; }
+.setup-cols { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 20px; align-items: start; margin-top: 24px; }
+.setup-cols .stages { margin: 0; max-width: none; gap: 0; border: 1px solid var(--line); background: var(--surface);
+  border-radius: 12px; padding: 4px 14px; }
+.setup-cols .stage { padding: 9px 0; }
+.setup-cols .stage + .stage { border-top: 1px solid var(--line); }
+.setup-cols .showcase { margin: 0; max-width: none; }
+@media (max-width: 820px) { .setup-cols { grid-template-columns: 1fr; } }
+/* The app in small, playing a few requests as a task's thread would show them. */
 .showcase { margin: 16px auto 0; max-width: 470px; }
 .demo { border: 1px solid var(--line); background: var(--surface); border-radius: 12px; overflow: hidden; text-align: left; font-size: 12.5px; line-height: 1.45;
   box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 14px 30px -22px rgb(0 0 0 / 35%); }
@@ -943,7 +956,7 @@ button.setup-other:hover { color: var(--accent); }
 .demo-label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11.5px; transition: opacity .3s; }
 .demo-label .ico { width: 13px; height: 13px; }
 .demo-stage { position: relative; height: 172px; overflow: hidden; }
-.demo-panel { position: absolute; inset: 0; padding: 0 14px 2px; display: flex; flex-direction: column; justify-content: flex-end; gap: 7px;
+.demo-panel { position: absolute; inset: 0; padding: 12px 14px 2px; display: flex; flex-direction: column; justify-content: flex-start; gap: 7px;
   transition: transform .6s cubic-bezier(.2, .8, .2, 1), opacity .45s; }
 .demo-panel.enter { transform: translateX(104%); }
 .demo-panel.leave { transform: translateX(-104%); opacity: 0; }
@@ -978,6 +991,7 @@ button.setup-other:hover { color: var(--accent); }
 .demo-composer { display: flex; align-items: center; gap: 7px; margin: 8px 10px 10px; min-height: 34px; padding: 5px 6px 5px 11px;
   border: 1px solid var(--line); border-radius: 11px; background: var(--bg); }
 .demo-typed { white-space: nowrap; overflow: hidden; }
+.demo-typed:empty::before { content: "Describe a task…"; color: var(--faint); }
 .demo-caret { width: 1.5px; height: 15px; margin-left: -6px; background: var(--accent); animation: demo-blink 1.05s steps(2, jump-none) infinite; }
 .demo-send { margin-left: auto; flex: none; width: 23px; height: 23px; border-radius: 8px; display: grid; place-items: center; font-size: 12px;
   background: var(--fill); color: #fff; transition: transform .15s, box-shadow .15s; }

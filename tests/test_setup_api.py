@@ -305,6 +305,28 @@ class StageTests(unittest.TestCase):
         stage = self.job(upto).public()["stages"][-1]
         return stage["key"], stage["label"], stage["percent"], stage["of_gb"]
 
+    def test_the_stages_still_to_come_are_listed_while_setup_runs(self):
+        # From the plan the owner was shown: an engine to fetch, file search and voice, the safety check on the
+        # planning model (so no stage of its own).
+        planned = {"roles": [{"key": "planner"}, {"key": "eyes", "shared": True}, {"key": "search"}, {"key": "voice"},
+                             {"key": "checker", "shared": True}],
+                   "downloads": [{"label": "Model engine", "gb": 0.03}, {"label": "Planning model", "gb": 7.6}]}
+        job = self.job(4)                                       # downloading the planning model
+        job.planned = planned
+        self.assertEqual([(s["key"], s["state"], s["label"]) for s in job.public()["stages"]],
+                         [("engine", "done", "Model engine ready"),
+                          ("planner", "running", "Downloading the planning model"),
+                          ("check", "pending", "Tools and vision"), ("speed", "pending", "Speed"),
+                          ("search", "pending", "File search"), ("voice", "pending", "Voice")])
+        job.planned = {**planned, "roles": planned["roles"][:2] + [{"key": "checker", "shared": False}], "downloads": []}
+        self.assertEqual([s["key"] for s in job.public()["stages"] if s["state"] == "pending"],
+                         ["check", "speed", "checker"])
+        job.state = "failed"                                    # ended: only what was reached
+        self.assertEqual([s["key"] for s in job.public()["stages"]], ["engine", "planner"])
+        job = self.job(4)                                       # started without a plan: as before
+        job.planned = None
+        self.assertEqual([s["key"] for s in job.public()["stages"]], ["engine", "planner"])
+
     def test_each_stage_says_what_is_being_fetched_or_done_and_names_no_file(self):
         self.assertEqual(self.latest(1), ("engine", "Downloading the model engine", None, None))
         self.assertEqual(self.latest(4), ("planner", "Downloading the planning model", 61, 7.63))
