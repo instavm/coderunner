@@ -216,7 +216,10 @@ class SetupJob(Job):
                 continue
             current = key == self._stage
             state = "done" if not current or self.state == "done" else "failed" if self.state == "failed" else "running"
-            label = seen.get("done") or DONE[key] if state == "done" else seen["label"]
+            if seen.get("failed") and state == "done":      # an optional stage that did not work (voice)
+                state = "failed"
+            label = seen.get("failed") or seen["label"] if state == "failed" else \
+                seen.get("done") or DONE[key] if state == "done" else seen["label"]
             out.append({"key": key, "label": label, "state": state, "percent": seen["percent"],
                         "of_gb": seen["of_gb"], "detail": seen["detail"]})
         return out
@@ -456,13 +459,21 @@ class SetupJob(Job):
             result = {"ok": False, "error": "Setup stopped on an error it did not expect. Details has the last lines."}
         if result.get("ok") and self.voice:
             self._say("setting up speech to text")
+            heard = False
             try:
                 import asyncio
 
                 from ..voice import Voice
-                asyncio.run(Voice(self.config).setup(progress=self._say))
+                heard = bool(asyncio.run(Voice(self.config).setup(progress=self._say)).get("ok"))
+                if not heard:
+                    self._say("voice setup failed (no speech-to-text engine is ready); retry later with "
+                              "`coderunner voice setup`")
             except Exception as exc:    # voice is optional, as in `coderunner setup`
                 self._say(f"voice setup failed ({exc}); retry later with `coderunner voice setup`")
+            if not heard:               # setup goes on without it, but never says "Voice ready"
+                with self._lock:
+                    if "voice" in self._seen:
+                        self._seen["voice"]["failed"] = "Voice not set up"
         keep = ("ok", "entry", "model", "runtime", "ctx", "vision", "error", "needs_license", "skipped_for_disk",
                 "memory_short", "disk_short", "next")
         if isinstance(result.get("next"), dict):

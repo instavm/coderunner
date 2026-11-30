@@ -39,6 +39,30 @@ class SetupJobTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def test_voice_that_did_not_set_up_is_never_shown_as_ready(self):
+        # The speech model's download failed its checksum, and setup still ticked "Voice ready".
+        from coderunner.voice import Voice
+
+        def setup(config, **kwargs):
+            kwargs["progress"]("downloading planner.gguf: 100% of 6.5 GB")
+            return {"ok": True, "model": "qwen3.5-9b"}
+
+        for outcome in (RuntimeError("Qwen3-ASR-1.7B-Q8_0.gguf: sha256 mismatch"), {"ok": False}, {"ok": True}):
+            async def voice_setup(self, progress=None, outcome=outcome, **kwargs):
+                progress("downloading Qwen3-ASR-1.7B-Q8_0.gguf: 40% of 2.2 GB")
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            job = SetupJob(self.svc.config, setup=setup)
+            with mock.patch.object(Voice, "setup", voice_setup):
+                job._run(None, False)
+            job._finish({"ok": True})
+            voice = next(stage for stage in job.stages() if stage["key"] == "voice")
+            with self.subTest(outcome=outcome):
+                ready = outcome == {"ok": True}
+                self.assertEqual((voice["state"], voice["label"]),
+                                 ("done", "Voice ready") if ready else ("failed", "Voice not set up"))
+
     def test_off_a_mac_the_speech_model_voice_setup_downloads_is_in_the_plan_and_its_total(self):
         # A Linux PC's setup said "9.3 GB to download", then fetched Qwen3-ASR too and filled the disk.
         import tempfile

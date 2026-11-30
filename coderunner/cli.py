@@ -993,7 +993,11 @@ def cmd_voice(args, config: Config) -> int:
         config.save()
     voice = Voice(config)
     if args.action == "setup":
-        result = asyncio.run(voice.setup(progress=print, engine=args.engine))
+        try:
+            result = asyncio.run(voice.setup(progress=print, engine=args.engine))
+        except Exception as exc:        # a download that failed its check, no network: said, not a traceback
+            print(f"Voice setup failed: {exc}", file=sys.stderr)
+            return 1
         _print(result)
         return 0 if result.get("ok") else 1
     if args.action == "omni":

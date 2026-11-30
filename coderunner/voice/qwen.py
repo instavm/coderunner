@@ -20,17 +20,20 @@ import wave
 
 from ..core import paths
 from ..core.process import run
-from ..models.runtimes import LLAMA_BUILDS, LLAMA_RELEASE, install_llama_release, models_dir
+from ..models.runtimes import LLAMA_BUILDS, LLAMA_RELEASE, install_llama_release, llama_runs_here, models_dir
 from .common import STT_HINT, Progress, Segment, VoiceUnavailable
 # Open ASR Leaderboard (09-10-2026), average English WER: 1.7B 5.75, 0.6B 6.60. Files: (name, sha256); gb is
-# both files together, for setup's download total.
+# both files together, for setup's download total. Each is fetched from the commit its hashes belong to: both repos
+# were uploaded again on 2026-11-21, and fetched from main every install deleted its download as damaged.
 MODELS = {
-    "qwen3-asr-1.7b": {"repo": "ggml-org/Qwen3-ASR-1.7B-GGUF", "gb": 2.52, "files": (
-        ("Qwen3-ASR-1.7B-Q8_0.gguf", "58e22d0532d4eacaf034cfac17a6fed159f37c41390c710186783be439d1fc57"),
-        ("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", "46c1d533af3f354ceb37ce855dbceff7da7fa7cf1e6a523df3b13440bd164c0d"))},
-    "qwen3-asr-0.6b": {"repo": "ggml-org/Qwen3-ASR-0.6B-GGUF", "gb": 1.02, "files": (
-        ("Qwen3-ASR-0.6B-Q8_0.gguf", "bca259818b50ca7c4c05e9bdb35a5dc04fa039653a6d6f3f0f331f96f6aa1971"),
-        ("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "41a342b5e4c514e968cb756de6cd1b7be39eff43c44c57a2ef5fc6522e36603d"))},
+    "qwen3-asr-1.7b": {"repo": "ggml-org/Qwen3-ASR-1.7B-GGUF", "revision": "3b2c29585c2180452ccb14d3b6b58127f352400d",
+                       "gb": 2.52, "files": (
+        ("Qwen3-ASR-1.7B-Q8_0.gguf", "cd5f5ce9d7c9c03ff47d54d7f2726e63a39e61e3001640c5d08b6e4d3aed1e6d"),
+        ("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", "24eaf9a96fa94fe36ed0c1de68d44cccdb3f2229ee614e5b1b5bab951bc37883"))},
+    "qwen3-asr-0.6b": {"repo": "ggml-org/Qwen3-ASR-0.6B-GGUF", "revision": "b98bf4381df3b400b929dcaff0dc83b6dafe221b",
+                       "gb": 1.02, "files": (
+        ("Qwen3-ASR-0.6B-Q8_0.gguf", "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d"),
+        ("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d"))},
 }
 SMALL_MACHINE_GB = 8.5       # the 0.6B model at or below this much memory
 ASR_PREFIX = "<asr_text>"    # Qwen3-ASR writes "language English<asr_text>the transcript"
@@ -115,12 +118,13 @@ class QwenASR:
         arch = platform.machine().lower().replace("amd64", "x86_64").replace("arm64e", "arm64")
         if sys.platform == "linux" and arch == "arm64":
             arch = "aarch64"
-        return LLAMA_BUILDS.get((sys.platform, arch))
+        return LLAMA_BUILDS.get((sys.platform, arch)) if llama_runs_here() else None
 
     def install_llama(self, progress: Progress | None = None) -> str:
         build = self.build_for_host()
         if build is None:
-            raise VoiceUnavailable("llama.cpp publishes no build for this platform")
+            raise VoiceUnavailable("llama.cpp publishes no build for this platform" if llama_runs_here() else
+                                   "llama.cpp's builds need a newer Linux (glibc 2.38, as in Ubuntu 24.04)")
         install_llama_release(progress, release=LLAMA_RELEASE, build=build, target=self.llama_dir())
         cli = self.cli()
         if not cli:
@@ -131,7 +135,8 @@ class QwenASR:
         from ..models.hub import Hub
         spec = MODELS[self.model]
         hub = hub or Hub()
-        return [hub.download(spec["repo"], name, self.models_dir() / name, sha256=sha256, progress=progress)
+        return [hub.download(spec["repo"], name, self.models_dir() / name, revision=spec["revision"], sha256=sha256,
+                             progress=progress)
                 for name, sha256 in spec["files"]]
 
     def install(self, progress: Progress | None = None, hub=None) -> None:
