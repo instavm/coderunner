@@ -569,6 +569,62 @@ class HubTests(TempHome):
         self.assertFalse(fit.candidate(entry, nvidia(24), self.config(), "chat", "llama.cpp")["ok"])
         self.assertTrue(fit.candidate(entry, apple(24, "Apple M4 Pro", sandbox=1), self.config(), "chat", "llama.cpp")["ok"])
 
+    def test_inkling_2_mini_at_2_bits_is_pinned_and_runs_wholly_on_a_12_gb_card(self):
+        entry = catalog.get("inkling-2-mini-2bit")
+        art = entry["artifacts"]["gguf"]
+        # Exactly this file and projector, checked against the SHA-256 the Hub lists for them.
+        self.assertEqual((art["repo"], art["file"], art["bytes"], art["mmproj_repo"], art["mmproj"]),
+                         ("ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF", "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf", 8975863424,
+                          "ggml-org/Inkling-2-Mini-GGUF", "mmproj-Inkling-2-Mini-Q8_0.gguf"))
+        self.assertRegex(art["sha256"] + art["mmproj_sha256"], r"^[0-9a-f]{128}$")
+        self.assertEqual((art["server_args"], art["kv_bytes"]), (["-ctk", "q8_0", "-ctv", "q8_0", "-ngl", "99"], 1))
+        cfg, rtx = self.config(), nvidia(12, name="NVIDIA GeForce RTX 4070")
+        two = fit.candidate(entry, rtx, cfg, "chat", "llama.cpp")
+        four = fit.candidate(catalog.get("inkling-2-mini"), rtx, cfg, "chat", "llama.cpp")
+        # Its ability is the full model's less the share of its scores the build was measured to lose (94.3%
+        # kept), not the 4-bit build's.
+        full = evidence.abilities()["thinkingmachines/Inkling-2-Mini"]
+        self.assertAlmostEqual(two["ability"], round(full - evidence.RETENTION_LOSS * (1 - 0.943), 3))
+        self.assertLess(two["ability"], four["ability"])
+        # On a 12 GB card it runs wholly on the GPU, vision and 32K of context included (an 8-bit KV cache),
+        # where the 4-bit build does not fit at all without its experts in RAM.
+        self.assertEqual((two["ok"], two.get("offload"), two["vision"], two["ctx"], two["fit"]),
+                         (True, None, True, 32768, "tight"))
+        self.assertTrue(four.get("offload"))
+        # An 8 GB card with 16 GB of RAM runs it with its experts in RAM, and the plan picks it there.
+        eight = linux(16, {"nvidia-smi": "NVIDIA GeForce RTX 4060, 8188, 7680\n"})
+        with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
+                mock.patch.object(manager, "_prism", return_value=None), \
+                mock.patch.object(manager, "_llama", return_value=FakeLlama()):
+            picked = manager.plan(cfg, hw=eight)["model"]
+        self.assertEqual((picked["id"], picked["runtime"], picked["offload"]), ("inkling-2-mini-2bit", "llama.cpp", True))
+        # Offered on NVIDIA cards only: on a 24 GB M4 Mac it would tie with Bonsai 2.5 27B and take its place.
+        self.assertFalse(fit.candidate(entry, apple(24, "Apple M4"), cfg, "chat", "llama.cpp")["ok"])
+        fetched = []
+
+        class Hub:
+            def download(self, repo, file, dest, revision="main", sha256=None, size=None, progress=None):
+                fetched.append((repo, file, sha256, size))
+                pathlib.Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(dest).write_bytes(b"gguf")
+                return pathlib.Path(dest)
+
+            def resolve_license(self, repo, depth=3):
+                return ApacheHub().resolve_license(repo)
+
+        rt = runtimes.LlamaCppRuntime(cfg, hub=Hub())
+        with mock.patch.object(rt, "binary", return_value="/usr/bin/true"), \
+                mock.patch.object(rt, "start"), mock.patch.object(rt, "stop"):
+            result = manager.setup(cfg, model_id="inkling-2-mini-2bit", runtime=rt, hw=rtx, hub=Hub(),
+                                   progress=lambda m: None, embedding=False, decision=False, smoke=fake_smoke({}),
+                                   measure=False)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(fetched, [(art["repo"], art["file"], art["sha256"], art["bytes"]),
+                                   (art["mmproj_repo"], art["mmproj"], art["mmproj_sha256"], None)])
+        command = rt.command(rt._state()["active"])
+        self.assertEqual(command[-len(art["server_args"]):], art["server_args"])
+        self.assertNotIn("--cpu-moe", command)
+
     def test_a_server_that_does_not_start_keeps_the_download(self):
         class WillNotStart(FakeLlama):
             def start(self, timeout=60):

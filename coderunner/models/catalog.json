@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-11-26",
+  "updated": "2026-11-30",
   "notes": "rank: 1 is best. Sizes are decimal GB of the artifact (weights; mmproj = vision projector). arch numbers describe KV-cache layers: full-attention layers grow with context, swa_* layers are capped at swa_window tokens; Qwen3.5-family linear-attention layers keep a small fixed state and are not listed. Chat models are ordered by ability from published benchmark scores (evidence.py); rank only breaks ties and orders other roles. evidence points at the repo whose scores apply (build: true when they were measured on this exact build).",
   "models": [
     {
@@ -332,6 +332,67 @@
       },
       "notes": "Fast looped MoE (5.4B active) for 32-64 GB Macs; leads BrowseComp and SWE-bench at ~5s/step; needs llama.cpp b12776+.",
       "verified": "2026-11-26"
+    },
+    {
+      "id": "inkling-2-mini-2bit",
+      "family": "inkling2_loop",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 1.9,
+      "params_b": 26.4,
+      "active_params_b": 5.4,
+      "arch": {
+        "full_attn_layers": 8,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "swa_layers": 40,
+        "swa_kv_heads": 8,
+        "swa_head_dim": 128,
+        "swa_window": 1024
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "apache-2.0",
+        "base_repo": "thinkingmachines/Inkling-2-Mini",
+        "link": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+          "quant": "GSQ-RCO-IQ2_S",
+          "file": "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+          "sha256": "3a94bfe6e8f2741a438c0356fdc6a96ced55d453c3215e7b10a7bedcc470bd26",
+          "bytes": 8975863424,
+          "size_gb": 8.98,
+          "mmproj_repo": "ggml-org/Inkling-2-Mini-GGUF",
+          "mmproj": "mmproj-Inkling-2-Mini-Q8_0.gguf",
+          "mmproj_sha256": "233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb",
+          "mmproj_gb": 0.35,
+          "bits": 2.75,
+          "kv_bytes": 1,
+          "server_args": [
+            "-ctk",
+            "q8_0",
+            "-ctv",
+            "q8_0",
+            "-ngl",
+            "99"
+          ],
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Inkling 2 Mini at 2.75 bits a weight (GSQ-RCO IQ2_S, 8.98 GB) for 8-12 GB NVIDIA cards; its quantizers measured 94.3% of the full model's AIME25, GPQA-Diamond and LiveCodeBench v6 average. llama.cpp keeps its 0.93 GB token embedding in system RAM. Vision projector from ggml-org. Needs llama.cpp b12611+.",
+      "verified": "2026-11-30",
+      "evidence": {
+        "repo": "thinkingmachines/Inkling-2-Mini",
+        "retained": 0.943,
+        "source": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF"
+      }
     },
     {
       "id": "qwen3.8-27b",
