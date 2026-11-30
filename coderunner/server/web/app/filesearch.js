@@ -30,6 +30,10 @@ export function describeMatch(item, home) {
   const name = path.slice(cut + 1) || path;
   let folder = cut > 0 ? path.slice(0, cut) : "/";
   if (home && (folder === home || folder.startsWith(home + "/"))) folder = "~" + folder.slice(home.length);
+  // The sidebar is narrow and cuts a long line at its end, which is the part that tells folders apart: a deep
+  // folder is shown by its last two names (the whole path is in the tooltip).
+  const parts = folder.split("/").filter(Boolean);
+  if (folder.length > 34 && parts.length > 2) folder = "…/" + parts.slice(-2).join("/");
   const where = item.page != null ? `page ${item.page}` : item.line != null ? `line ${item.line}`
               : item.at != null ? timeAt(item.at) : "";
   const snippet = String(item.snippet || "").trim();

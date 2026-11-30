@@ -120,6 +120,7 @@ class CliTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"CODERUNNER_HOME": self.home})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("CODERUNNER_API_TOKEN", None)    # an operator's own token (or another test's) makes no file
         paths.ensure_dirs()
 
     def test_the_app_opened_first_on_a_home_makes_its_tokens(self):
