@@ -199,8 +199,9 @@ class ParakeetSpeech:
                         handle.write(chunk)
             if digest.hexdigest() != FLUIDAUDIO["sha256"]:
                 raise RuntimeError(f"FluidAudio {FLUIDAUDIO['version']} does not match its pinned checksum")
+            from ..models.runtimes import extract_safely
             with tarfile.open(archive) as tar:
-                tar.extractall(work, filter="data")     # refuses absolute paths, links out, devices
+                extract_safely(tar, work)
             source = f"FluidAudio-{FLUIDAUDIO['version']}"
             (work / "Package.swift").write_text(PACKAGE.replace("@SRC@", source))
             (work / "Helper").mkdir()

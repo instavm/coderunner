@@ -219,6 +219,35 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups()) if match else None   # type: ignore[return-value]
 
 
+def extract_safely(tar, into) -> None:
+    """Unpack an open tar archive with every member kept inside `into`: no absolute paths, no way up, no links
+    that lead out, no devices. Python does this itself with filter="data" from 3.12 (and 3.11.4, 3.10.12); the
+    last Python 3.10 with a macOS installer is 3.10.11, where the argument is refused, so the same is checked by
+    hand there."""
+    import tarfile
+    if hasattr(tarfile, "data_filter") and SAFE_FILTER:
+        tar.extractall(into, filter="data")
+        return
+    root = os.path.realpath(into)
+
+    def inside(path: str) -> bool:
+        return path == root or path.startswith(root + os.sep)
+    for member in tar.getmembers():
+        target = os.path.realpath(os.path.join(root, member.name))
+        if os.path.isabs(member.name) or not inside(target):
+            raise tarfile.TarError(f"{member.name} would be unpacked outside its folder")
+        if member.issym() or member.islnk():
+            start = os.path.dirname(target) if member.issym() else root
+            if os.path.isabs(member.linkname) or not inside(os.path.realpath(os.path.join(start, member.linkname))):
+                raise tarfile.TarError(f"{member.name} links outside its folder")
+        elif not (member.isfile() or member.isdir()):
+            raise tarfile.TarError(f"{member.name} is not a file or a folder")
+    tar.extractall(into)
+
+
+SAFE_FILTER = True      # off in tests, to check the hand-made refusals on a Python that has the filter
+
+
 def _unpack(archive: pathlib.Path, into: pathlib.Path) -> None:
     """Unpack a release archive whose checksum was checked. Python reads .tar.zst itself from 3.14; before that
     the zstandard package does (installed with CodeRunner on Linux), and failing that the system's tar, which
@@ -226,7 +255,7 @@ def _unpack(archive: pathlib.Path, into: pathlib.Path) -> None:
     import tarfile
     try:
         with tarfile.open(archive) as tar:
-            tar.extractall(into, filter="data")     # refuses absolute paths, links out, devices
+            extract_safely(tar, into)
         return
     except tarfile.ReadError:
         if not archive.name.endswith(".zst"):
@@ -239,7 +268,7 @@ def _unpack(archive: pathlib.Path, into: pathlib.Path) -> None:
         try:
             with open(archive, "rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as stream, \
                     tarfile.open(fileobj=stream, mode="r|") as tar:
-                tar.extractall(into, filter="data")
+                extract_safely(tar, into)
             return
         except (zstandard.ZstdError, tarfile.ReadError) as exc:
             raise RuntimeError(f"{archive.name} could not be unpacked: {exc}") from exc
@@ -541,7 +570,7 @@ def install_llama_release(progress: Progress | None = None, *, release: str | No
         archive.unlink()
         raise RuntimeError(f"{name} does not match its published checksum")
     with tarfile.open(archive) as tar:
-        tar.extractall(dest, filter="data")     # refuses absolute paths, links out, devices
+        extract_safely(tar, dest)
     archive.unlink()
     return dest
 
@@ -832,7 +861,7 @@ class PrismRuntime(LlamaCppRuntime):
             archive.unlink()
             raise RuntimeError(f"{name} does not match its published checksum")
         with tarfile.open(archive) as tar:
-            tar.extractall(self.bin_dir, filter="data")     # refuses absolute paths, links out, devices
+            extract_safely(tar, self.bin_dir)
         archive.unlink()
         binary = self.binary()
         if not binary:

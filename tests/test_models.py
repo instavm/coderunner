@@ -1538,6 +1538,40 @@ class OllamaVersionTests(TempHome):
             runtimes._unpack(work / "bad.tar.zst", work / "out")
 
 
+    def test_an_archive_is_kept_inside_its_folder_on_a_python_without_the_filter(self):
+        # Python 3.10.11, the last 3.10 with a macOS installer, refuses extractall's filter argument.
+        import io
+        import tarfile
+
+        def archive(*members):
+            packed = io.BytesIO()
+            with tarfile.open(fileobj=packed, mode="w") as tar:
+                for info, data in members:
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            packed.seek(0)
+            return tarfile.open(fileobj=packed)
+
+        def named(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.mode = kind, link, 0o755
+            return info
+        with mock.patch.object(runtimes, "SAFE_FILTER", False):
+            out = self.home / "unpacked"
+            out.mkdir()
+            good = archive((named("bin", tarfile.DIRTYPE), b""), (named("bin/llama-server"), b"#!/bin/sh\n"),
+                           (named("bin/server", tarfile.SYMTYPE, "llama-server"), b""))
+            runtimes.extract_safely(good, out)
+            self.assertTrue(os.access(out / "bin" / "llama-server", os.X_OK))
+            self.assertEqual(os.readlink(out / "bin" / "server"), "llama-server")
+            for bad in ((named("../outside"), b"x"), (named("/tmp/absolute"), b"x"),
+                        (named("bin/up", tarfile.SYMTYPE, "../../outside"), b""),
+                        (named("bin/hard", tarfile.LNKTYPE, "/etc/hosts"), b""),
+                        (named("bin/pipe", tarfile.FIFOTYPE), b"")):
+                with self.subTest(member=bad[0].name), self.assertRaises(tarfile.TarError):
+                    runtimes.extract_safely(archive(bad), self.home / "unpacked")
+            self.assertFalse((self.home / "outside").exists())
+
     def test_a_zstd_archive_is_unpacked_without_the_systems_zstd(self):
         try:
             import zstandard
