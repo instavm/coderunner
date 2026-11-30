@@ -138,6 +138,9 @@ class Config:
             if isinstance(data.get(section), dict) and data[section].get(key) == old:
                 del data[section][key]
         self.data = _merge(DEFAULTS, data)
+        # Values for this run only, by dotted key: get reads them first, save never writes them, and a set of the
+        # same key replaces them. A 16 GB Mac short of memory at a start runs a smaller model than the one set up.
+        self.run: dict[str, Any] = {}
 
     @classmethod
     def load(cls, path=None) -> "Config":
@@ -157,6 +160,12 @@ class Config:
         os.replace(tmp, self.path)
 
     def get(self, dotted: str, default: Any = None) -> Any:
+        if dotted in self.run:
+            return self.run[dotted]
+        return self.saved(dotted, default)
+
+    def saved(self, dotted: str, default: Any = None) -> Any:
+        """The setting as it is kept, without this run's own values."""
         node: Any = self.data
         for part in dotted.split("."):
             if not isinstance(node, dict) or part not in node:
@@ -165,6 +174,7 @@ class Config:
         return node
 
     def set(self, dotted: str, value: Any) -> None:
+        self.run.pop(dotted, None)
         parts = dotted.split(".")
         node = self.data
         for part in parts[:-1]:

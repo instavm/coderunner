@@ -51,7 +51,8 @@ PARAKEET_GB = 0.63          # what FluidAudio loads for Parakeet Ultra (voice/pa
 
 
 # A download in the briefing's words: what it is for. Its name is in the list of jobs above it.
-DOWNLOADS = (("assistant model", "Planning model"), ("embedding model", "File search model"),
+DOWNLOADS = (("assistant model", "Planning model"), ("low-memory model", "Model for low memory"),
+             ("embedding model", "File search model"),
              ("decision model", "Safety check model"), ("voice model", "Voice model"),
              ("core ml packages", "File search runtime"), ("ollama", "Model engine (Ollama)"),
              ("llama.cpp", "Model engine"), ("prism", "Model engine"))
@@ -215,7 +216,9 @@ class SetupJob(Job):
         recommended = ranked[0]["id"] if ranked else ""
         chosen = next((c for c in ranked if c["id"] == model), None)
         if chosen is not None and chosen["id"] != recommended:
-            planned = {**planned, "model": chosen, "alternatives": [c for c in ranked if c is not chosen]}
+            # The owner's own choice is set up alone: the low-memory model comes with the plan's own pick only.
+            planned = {**planned, "model": chosen, "low_memory": None,
+                       "alternatives": [c for c in ranked if c is not chosen]}
         items = manager.downloads(self.config, planned)
         roles = self._roles(planned, items)
         room, free, floor = manager._room_gb(self.config)
@@ -226,7 +229,8 @@ class SetupJob(Job):
             # shown Bonsai 2.5 27B, a disabled button and a note that setup would pick a smaller model).
             voice_gb = sum(item["gb"] or 0 for item in items if item["what"].startswith("voice model"))
             for cand in viable[1:]:
-                trial = {**planned, "model": cand, "alternatives": [c for c in viable if c is not cand]}
+                trial = {**planned, "model": cand, "low_memory": None,
+                         "alternatives": [c for c in viable if c is not cand]}
                 if self._total(manager.downloads(self.config, trial)) + voice_gb <= room:
                     disk_pick = {"wanted": viable[0]["id"], "wanted_name": manager.pretty(viable[0]["id"]),
                                  "free_more_gb": round(self._total(items) - room, 1)}
@@ -264,6 +268,9 @@ class SetupJob(Job):
                                 "need_gb": model.get("need_gb"), "tok_s": model.get("tok_s"),
                                 "reasons": model.get("reasons", [])[:4]},
             "roles": roles,
+            # Set up with the planning model and used in its place when memory is short at a start.
+            "low_memory": planned.get("low_memory") and {key: planned["low_memory"][key] for key in
+                                                         ("id", "name", "ctx", "need_gb", "runtime")},
             "memory": None if now is None or not need else {
                 "need_gb": round(need, 1), "free_gb": round(now, 1), "short": need + manager.MEMORY_MARGIN_GB > now},
             "swap_used_gb": swap,

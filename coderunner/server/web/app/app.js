@@ -2701,6 +2701,8 @@ function renderPlan(plan, problem) {
     roles.appendChild(row);
   }
   card.appendChild(roles);
+  // 16 GB Macs: a smaller model is set up too, and used at a start that finds too little memory free.
+  if (plan.low_memory) card.appendChild(el("p", "roles-note muted small", `${plan.low_memory.name} is used when memory is short.`));
 
   // The free space as one bar, with what this takes of it. Then where it all goes.
   const disk = el("div", "disk"), line = el("div", "disk-line"), sizes = el("span", "disk-sizes");

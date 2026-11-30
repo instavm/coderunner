@@ -1209,6 +1209,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     paths.ensure_dirs()
     config = Config.load()
+    if args.command in ("models", "status"):
+        # A 16 GB Mac short of memory runs its low-memory model: commands that talk to the model or show it use
+        # what the server has, not the model set up (manager.chat_for_start).
+        from .models import manager
+        manager.use_for_run(config, manager.chat_in_use(config))
     needs_name = {"secrets": ("set", "delete"), "channels": ("enable", "disable", "pair"),
                   "connectors": ("enable", "disable", "test")}
     if args.command in needs_name and args.action in needs_name[args.command] and not args.name:

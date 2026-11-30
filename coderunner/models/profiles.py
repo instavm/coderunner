@@ -73,8 +73,9 @@ def current(config) -> dict | None:
     chosen = config.get("models.remote") or {}
     if chosen.get("provider") == remote.PROVIDER:
         return {"kind": "claude", "model": chosen.get("model") or remote.DEFAULT}
-    if config.get("models.chat"):
-        return {"kind": "local", "model": config.get("models.chat")}
+    # The model set up, not a smaller one a 16 GB Mac runs in its place while memory is short (Config.run).
+    if config.saved("models.chat"):
+        return {"kind": "local", "model": config.saved("models.chat")}
     return None
 
 
@@ -93,9 +94,9 @@ def ensure(config) -> list[dict]:
     set up before profiles, its server key included), and the active one marked."""
     profiles = listed(config)
     added = False
-    if not profiles and config.get("models.chat") and current(config) and current(config)["kind"] != "local":
+    if not profiles and config.saved("models.chat") and current(config) and current(config)["kind"] != "local":
         # The local model stays a choice beside the remote one that is on (it was kept while remote mode ran).
-        profiles.append(_new("local", config.get("models.chat")))
+        profiles.append(_new("local", config.saved("models.chat")))
         added = True
     now = current(config)
     match = next((p for p in profiles if now and _same(p, now)), None)

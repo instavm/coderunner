@@ -123,13 +123,20 @@ def apple_budget(ram_gb: float, gpu_limit_gb: float, sandbox_gb: float, ane_gb: 
     return max(0.0, min(gpu_limit_gb, ram_gb - sandbox_gb - os_app_reserve_gb(ram_gb) - ane_gb))
 
 
+# Qwen3.5-4B (or its compact quant where the full one is tight) is the 8 GB default: on the six sample tasks it
+# passed 5 against Bonsai 2 4B's 2, and Bonsai sent a message on a draft-only request (29 Nov 2026). A 16 GB Mac
+# runs the same model when its memory is short.
+SMALL_MAC_CHAT = ("qwen3.5-4b", "qwen3.5-4b-compact")
+
 # Unified RAM tier profiles for Apple Silicon (8 GB through 512 GB).
 APPLE_TIERS: tuple[dict, ...] = (
-    # Qwen3.5-4B (or its compact quant where the full one is tight) is the 8 GB default: on the six sample tasks
-    # it passed 5 against Bonsai 2 4B's 2, and Bonsai sent a message on a draft-only request (29 Nov 2026).
     {"min_gb": 0,   "tier_gb": 8,   "label": "8 GB",   "target_ctx": 16384,  "parallel_tasks": 1, "sandbox_gb": 1.0, "sandbox_on_demand": True,  "driver_mode": "off",         "dedicated_judge": False, "dual_resident": False, "no_mmap": False,
-     "default_chat": ("qwen3.5-4b", "qwen3.5-4b-compact")},
-    {"min_gb": 14,  "tier_gb": 16,  "label": "16 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 1.5, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
+     "default_chat": SMALL_MAC_CHAT},
+    # Bonsai 2.5 27B (2-bit) at 32K on CodeRunner's llama.cpp, a tight fit here (9.7 of 10.7 GiB): the owner chose
+    # the stronger model over headroom (default_at_target), and every start checks what is free first and loads
+    # the low_memory model instead when the 27B would not fit (manager.chat_for_start).
+    {"min_gb": 14,  "tier_gb": 16,  "label": "16 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 1.5, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False,
+     "default_chat": ("bonsai-2.5-27b",), "default_at_target": True, "low_memory": SMALL_MAC_CHAT},
     {"min_gb": 17,  "tier_gb": 18,  "label": "18 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": True,  "driver_mode": "exclusive",   "dedicated_judge": False, "dual_resident": False, "no_mmap": False},
     {"min_gb": 22,  "tier_gb": 24,  "label": "24 GB",  "target_ctx": 32768,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": False, "no_mmap": False},
     {"min_gb": 30,  "tier_gb": 32,  "label": "32 GB",  "target_ctx": 65536,  "parallel_tasks": 2, "sandbox_gb": 2.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": False, "no_mmap": False},

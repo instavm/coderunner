@@ -142,7 +142,20 @@ class Daemon:
         self._stop: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self.restart_requested = False
+        # A 16 GB Mac loads its model when there is room for it, else the low-memory model set up beside it. This
+        # run's choice is kept in memory only (Config.run): everything built below uses it, nothing saves it.
+        from ..models import manager
+        try:
+            self.chat_run, failed = manager.chat_for_start(self.config), ""
+        except Exception as exc:                 # the model set up starts, as it did before
+            self.chat_run, failed = None, str(exc)[:300]
+        manager.use_for_run(self.config, self.chat_run)
         self.svc = self._build()
+        if self.chat_run and self.chat_run["low_memory"]:
+            self.svc.audit.write("model.low_memory", model=self.chat_run["chat"], need_gb=self.chat_run["need_gb"],
+                                 free_gb=self.chat_run["free_gb"])
+        elif failed:
+            self.svc.audit.write("model.low_memory_failed", error=failed)
         from .setup import SetupJob
         self.setup = SetupJob(self.config, self.svc.audit, on_done=self._after_setup)
         from .check import CheckJob
@@ -693,7 +706,9 @@ class Daemon:
                        (self.config.get("models.driver") or {}).get("model") or "",
                        "decision": svc.remote["model"] if svc.remote else self.config.get("models.decision") or "",
                        "embedding": self.config.get("models.embedding") or svc.embedding_model,
-                       "local_chat": self.config.get("models.chat") or ""},
+                       "local_chat": self.config.get("models.chat") or "",
+                       # The low-memory model is the one in use (chat above): the one set up needs more than was free.
+                       "low_memory": bool((getattr(self, "chat_run", None) or {}).get("low_memory"))},
             "sandbox": {"driver": self.driver.name, "url": svc.sandbox.base_url, "healthy": await svc.sandbox.health(),
                         # what its disk takes on the Mac (None where not measured), and the budget it is kept to
                         **self._disk_status()},

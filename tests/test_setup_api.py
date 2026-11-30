@@ -95,6 +95,37 @@ class SetupJobTests(unittest.TestCase):
         self.assertTrue(until(lambda: job.public()["state"] == "done"))
         self.assertEqual((asked["model_id"], asked["insist"], asked["other_downloads"]), ("qwen3.5-4b", False, False))
 
+    def test_a_16_gb_mac_is_shown_the_model_it_uses_when_memory_is_short(self):
+        low = {"id": "qwen3.5-4b", "name": "Qwen3.5 4B", "ctx": 32768, "need_gb": 5.18, "runtime": "llama.cpp",
+               "vision": True}
+        plan = {**PLAN, "model": {**PLAN["model"], "id": "bonsai-2.5-27b", "need_gb": 9.73}, "low_memory": low}
+        sizes, asked = {"bonsai-2.5-27b": 8.3, "qwen3.5-4b": 3.4}, []
+
+        def downloads(config, planned, hw=None):
+            asked.append(planned.get("low_memory"))
+            rows = [{"what": f"assistant model: {planned['model']['id']}", "gb": sizes[planned["model"]["id"]]}]
+            if planned.get("low_memory"):
+                rows.append({"what": f"low-memory model: {planned['low_memory']['id']}", "gb": 3.4})
+            return rows
+        job = SetupJob(self.svc.config, plan=lambda config: plan, voice=False)
+        with mock.patch.object(manager, "downloads", side_effect=downloads), \
+                mock.patch.object(manager, "_room_gb", return_value=(20.0, 25.0, 5.0)), \
+                mock.patch("coderunner.models.coreml.supported", return_value=False):
+            shown = job.plan()
+            self.assertEqual(shown["low_memory"], {"id": "qwen3.5-4b", "name": "Qwen3.5 4B", "ctx": 32768,
+                                                   "need_gb": 5.18, "runtime": "llama.cpp"})
+            self.assertEqual([(d["label"], d["gb"]) for d in shown["downloads"]],
+                             [("Planning model", 8.3), ("Model for low memory", 3.4)])
+            self.assertEqual(shown["download_gb"], 11.7)            # both count against the disk
+            # The owner's own pick is set up alone.
+            other = job.plan("qwen3.5-4b")
+            self.assertEqual((other["model"]["id"], other["low_memory"], asked[-1]), ("qwen3.5-4b", None, None))
+            # With room for neither pair, the disk's pick comes alone too.
+            with mock.patch.object(manager, "_room_gb", return_value=(9.0, 14.0, 5.0)):
+                tight = job.plan()
+            self.assertEqual((tight["model"]["id"], tight["low_memory"], tight["download_gb"]), ("qwen3.5-4b", None, 3.4))
+            self.assertEqual(tight["disk_pick"]["wanted"], "bonsai-2.5-27b")
+
     def test_when_the_best_model_does_not_fit_the_disk_the_best_one_that_does_is_offered(self):
         # An 18 GB Mac with 12.9 GB free and 5 GB always kept free: Bonsai 2.5 27B with file search and voice is
         # 10.5 GB. The first screen showed it with its button off, and a note that setup would take a smaller one.

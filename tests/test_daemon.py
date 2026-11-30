@@ -517,3 +517,35 @@ class SearchModeTests(unittest.IsolatedAsyncioTestCase):
         reply = await daemon.handle_message("web", "w1", "what is on my calendar")
         self.assertIn("search mode", reply)
         self.assertIn("coderunner mcp --tools search", reply)
+
+
+class LowMemoryStartTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_start_short_of_memory_uses_the_small_model_for_this_run_and_says_so(self):
+        from coderunner.core import paths
+        from coderunner.core.config import Config
+        from coderunner.server.daemon import Daemon
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"CODERUNNER_HOME": home}):
+            paths.ensure_dirs()
+            config = Config({"owner": {"desktop_notifications": False},
+                             "models": {"runtime": "llama.cpp", "base_url": "http://127.0.0.1:9/v1",
+                                        "chat": "coderunner-bonsai-2.5-27b", "context": 32768, "vision": True},
+                             "sandbox": {"driver": "docker", "url": "http://127.0.0.1:9"},
+                             "gateway": {"sandbox_bind": "127.0.0.1", "sandbox_port": free_port(),
+                                         "admin_port": free_port()},
+                             "browser": {"headless": True}})
+            config.save()
+            run = {"chat": "coderunner-qwen3.5-4b", "context": 32768, "vision": True, "low_memory": True,
+                   "need_gb": 9.73, "free_gb": 6.0}
+            with mock.patch("coderunner.models.manager.chat_for_start", return_value=run):
+                daemon = Daemon(config)
+            self.assertEqual(daemon.svc.llm.model, "coderunner-qwen3.5-4b")
+            status = await daemon.status()
+            self.assertEqual((status["models"]["chat"], status["models"]["low_memory"], status["model"]["model"]),
+                             ("coderunner-qwen3.5-4b", True, "coderunner-qwen3.5-4b"))
+            said = [e for e in daemon.svc.audit.tail() if e.get("event") == "model.low_memory"]
+            self.assertEqual([(e["need_gb"], e["free_gb"]) for e in said], [(9.73, 6.0)])
+            config.save()                                   # anything that saves keeps the model set up
+            self.assertEqual(Config.load().get("models.chat"), "coderunner-bonsai-2.5-27b")
+            with mock.patch("coderunner.models.manager.chat_for_start", return_value=None):
+                plain = Daemon(Config.load())
+            self.assertFalse((await plain.status())["models"]["low_memory"])
