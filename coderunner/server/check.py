@@ -358,7 +358,9 @@ class CheckJob:
                 shared = True
                 self._say("Getting the test documents into file search…")
                 if not await self._indexed(documents):
-                    able["search"] = f"the test documents were not searchable after {INDEX_S // 60} minutes (the index is busy)"
+                    paused = str(getattr(svc.files, "paused", "") or "")
+                    able["search"] = (f"file search is paused: {paused}" if paused else
+                                      f"the test documents were not searchable after {INDEX_S // 60} minutes (the index is busy)")
             for check, row in zip(chosen, self.tasks):
                 missing = next((able[need] for need in check.needs if able[need]), "")
                 if missing:
