@@ -694,6 +694,8 @@ class Daemon:
         svc = self.svc
         return {
             "uptime": round(time.time() - self.started),
+            # The machine the assistant runs on, for what the app calls it: "this Mac" on a Mac, "this computer" elsewhere.
+            "os": "mac" if sys.platform == "darwin" else "linux",
             # state: the local model's start ("starting", "ready", or "failed" with error), when it is ours to start.
             "model": {"base_url": svc.llm.base_url, "model": svc.llm.model, "vision": svc.vision,
                       "embedding": svc.embedding_model,

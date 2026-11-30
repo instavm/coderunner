@@ -21,6 +21,7 @@ challenge, and nothing makes either browser look like something it is not.
 from __future__ import annotations
 
 import contextlib
+import sys
 from typing import Any
 
 from ..safety.policy import Action, Decision, current_run
@@ -29,7 +30,9 @@ from .urls import page_host
 from .walls import describe
 
 MAC, VM = "mac", "vm"
-QUESTION = "{site} blocks the sandbox browser. Continue in CodeRunner's built-in browser on your Mac?"
+# Asked of the owner, who reads "your Mac" on a Mac and "this computer" anywhere else.
+QUESTION = ("{site} blocks the sandbox browser. Continue in CodeRunner's built-in browser on "
+            + ("your Mac?" if sys.platform == "darwin" else "this computer?"))
 MOVED = ("{site} blocked the sandbox browser, so with the owner's OK this page is open in the browser on their Mac. "
          "Carry on here as usual.")
 STILL_WALLED = ("This page is {wall}. It is the owner's step, never yours: call browser_handoff so they clear it, "

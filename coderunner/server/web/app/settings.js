@@ -1,6 +1,6 @@
 // macOS-style Settings sheet (Cmd+, or sidebar footer): seven quiet sections using CodeRunner's warm paper /
 // charcoal palette, hairline inset lists, and plain English. Every control talks directly to the owner API.
-import {el} from "./render.js";
+import {el, onMac, thisMachine, yourMachine, hostBrowser} from "./render.js";
 
 const ICONS = {
   models: "M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2 M7 7h10v10H7z",
@@ -13,7 +13,7 @@ const ICONS = {
 };
 
 const SECTIONS = [
-  {id: "models", label: "Models & Mac"},
+  {id: "models", get label() { return `Models & ${onMac() ? "Mac" : "Computer"}`; }},
   {id: "files", label: "Files & Search"},
   {id: "apps", label: "Apps & Access"},
   {id: "browser", label: "Browser"},
@@ -231,8 +231,8 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
              : "Neural Engine",
            probe.ane_plan_cost_pct != null ? `MLComputePlan: ${probe.ane_plan_cost_pct}% on Neural Engine` : "");
     } else {
-      tile(`${Math.round(hw.bandwidth_gbs || 0)} GB/s`, "Memory speed (est.)", "Run Mac hardware bench to measure directly");
-      tile(hw.gpu === "apple" ? "Apple Silicon" : hw.gpu || "CPU", "Neural Engine", "Run Mac hardware bench to test ANE");
+      tile(`${Math.round(hw.bandwidth_gbs || 0)} GB/s`, "Memory speed (est.)", `Run ${onMac() ? "Mac " : ""}hardware bench to measure directly`);
+      tile(hw.gpu === "apple" ? "Apple Silicon" : hw.gpu || "CPU", "Neural Engine", `Run ${onMac() ? "Mac " : ""}hardware bench to test ANE`);
     }
     body.appendChild(tiles);
 
@@ -244,7 +244,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
 
     const drawMode = () => {
       modeRow.replaceChildren();
-      for (const [key, label] of [["local", "On this Mac"], ["server", "Your server"], ["claude", "Claude"]]) {
+      for (const [key, label] of [["local", `On ${thisMachine()}`], ["server", "Your server"], ["claude", "Claude"]]) {
         const b = el("button", "set-seg-btn" + (modeView === key ? " on" : ""), label);
         b.type = "button";
         b.onclick = () => { modeView = key; drawMode(); };
@@ -253,7 +253,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       modeBox.replaceChildren();
       if (modeView === "local") {
         if (remote.on) {
-          const back = el("button", "btn primary", "Switch back to this Mac");
+          const back = el("button", "btn primary", `Switch back to ${thisMachine()}`);
           back.type = "button";
           back.onclick = async () => {
             back.disabled = true;
@@ -292,7 +292,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
             pGrid.appendChild(card);
           }
           const wrap = el("div", "set-group");
-          wrap.append(el("div", "set-group-title", `Recommended for this ${tier ? tier.label : ""} Mac`), pGrid);
+          wrap.append(el("div", "set-group-title", tier ? `Recommended for this ${tier.label} Mac` : `Recommended for ${thisMachine()}`), pGrid);
           modeBox.appendChild(wrap);
         }
 
@@ -356,7 +356,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         modeBox.appendChild(group("Roles & Hugging Face", [
           row("Web browsing specialist", "Optional vision model trained to navigate complex websites.", drvSel),
           row("Reasoning before steps", "Automatic thinks before the first step and after failures.", thinkSel),
-          row("Check Hugging Face for newer models", "Finds newly released Apache/MIT models that fit this Mac.",
+          row("Check Hugging Face for newer models", `Finds newly released Apache/MIT models that fit ${thisMachine()}.`,
               [toggleSwitch(cfgGet(cfgData, "models.discover", true) !== false, (v) => saveSetting({"models.discover": v}), "Discover on Hugging Face"), hfBtn]),
           row("Unload model when idle", "Frees RAM automatically when you are not running tasks.", idleSel),
         ]));
@@ -381,7 +381,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
           row("Server URL", "llama-server, vLLM, or LM Studio on another machine or your tailnet.", urlIn),
           row("Model ID", "The exact model name the server answers to.", modIn),
           row("Access key", "Stored locally with 0600 permissions; leave blank if none.", keyIn),
-          row("Apply", "File search and voice stay on this Mac.", save),
+          row("Apply", `File search and voice stay on ${thisMachine()}.`, save),
         ]));
       } else {
         const keyIn = el("input", "set-input"); keyIn.type = "password";
@@ -438,7 +438,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         .catch((e) => notice(e.message));
       watchBench();
     };
-    const healthBtn = el("button", "btn", "Test this Mac");
+    const healthBtn = el("button", "btn", `Test ${thisMachine()}`);
     healthBtn.type = "button";
     healthBtn.onclick = () => { close(); onRunCheck?.(); };
 
@@ -613,7 +613,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       : Object.values(files.by_kind || {}).reduce((acc, k) => acc + Number((k && k.files) || 0), 0);
     const idxText = totalFiles > 0 ? `${totalFiles.toLocaleString()} files indexed` : "Background index ready";
     folderRows.push(row("Shared folders", idxText, addBtn));
-    const fg = group("Folders on this Mac", folderRows, "Only shared folders are indexed. Keys, .env files, and ~/Library are always skipped.");
+    const fg = group(`Folders on ${thisMachine()}`, folderRows, "Only shared folders are indexed. Keys, .env files, and ~/Library are always skipped.");
     if (chips.childNodes.length) fg.insertBefore(chips, fg.lastChild);
     body.appendChild(fg);
 
@@ -714,10 +714,10 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     if (active !== "browser") return;
     body.replaceChildren();
     const modes = [
-      ["computer", "Assistant's own computer + Built-in Mac browser",
-       "Private Chrome inside the isolated Linux VM you can watch and take over. If a site blocks the VM browser, CodeRunner offers to continue in its own built-in Mac browser tab."],
+      ["computer", `Assistant's own computer + Built-in ${hostBrowser()}`,
+       `Private Chrome inside the isolated Linux VM you can watch and take over. If a site blocks the VM browser, CodeRunner offers to continue in its own built-in ${hostBrowser()} tab.`],
       ["chrome", "Tab group in your Chrome", "Uses a single CodeRunner tab group in your everyday browser; other tabs stay untouched."],
-      ["dedicated", "Separate Chrome window", "Clean Chrome profile on this Mac with no shared logins or cookies."],
+      ["dedicated", "Separate Chrome window", `Clean Chrome profile on ${thisMachine()} with no shared logins or cookies.`],
     ];
     const modeRows = [];
     for (const [key, label, desc] of modes) {
@@ -740,24 +740,24 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
 
     if (macBrowser && macBrowser.available) {
       const macRows = [];
-      const openMacBtn = onOpenMacBrowser ? el("button", "btn", "Open Mac browser") : null;
+      const openMacBtn = onOpenMacBrowser ? el("button", "btn", `Open ${hostBrowser()}`) : null;
       if (openMacBtn) {
         openMacBtn.type = "button";
         openMacBtn.onclick = () => { close(); onOpenMacBrowser(); };
       }
       const connected = Boolean(macBrowser.app && macBrowser.app.connected);
       macRows.push(row(
-        "CodeRunner's built-in Mac browser",
+        `CodeRunner's built-in ${hostBrowser()}`,
         connected
-          ? "Ready in the workspace panel — its own isolated profile on this Mac, separate from your personal browser. Automatically offered when a site walls off the Linux VM."
-          : "Built into the CodeRunner desktop app with its own isolated profile on this Mac.",
+          ? `Ready in the workspace panel — its own isolated profile on ${thisMachine()}, separate from your personal browser. Automatically offered when a site walls off the Linux VM.`
+          : `Built into the CodeRunner desktop app with its own isolated profile on ${thisMachine()}.`,
         openMacBtn,
       ));
       const importNames = (macBrowser.browsers || []).map((b) => b.name).filter(Boolean);
       if (importNames.length) {
         macRows.push(row(
           "Sign-in cookie import",
-          `Can import cookies for a single site on demand from ${importNames.join(" or ")} (via the Mac browser's ⋯ menu).`,
+          `Can import cookies for a single site on demand from ${importNames.join(" or ")} (via the ${hostBrowser()}'s ⋯ menu).`,
           el("span", "muted small", "On demand"),
         ));
       }
@@ -768,9 +768,9 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
           await api(`/api/grants/${site.id}`, {method: "DELETE"}).catch((e) => notice(e.message));
           select("browser");
         };
-        macRows.push(row(site.site, "Always allowed to continue in CodeRunner's built-in Mac browser.", rm));
+        macRows.push(row(site.site, `Always allowed to continue in CodeRunner's built-in ${hostBrowser()}.`, rm));
       }
-      body.appendChild(group("Built-in Mac browser", macRows));
+      body.appendChild(group(`Built-in ${hostBrowser()}`, macRows));
 
       // Signed-in session vault (domains & cookie counts only; 1-click per-site sign-out)
       const sessions = macBrowser.sessions || [];
@@ -784,9 +784,9 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
               .catch((e) => notice(e.message));
             select("browser");
           };
-          return row(s.domain, `${s.count} session ${s.count === 1 ? "cookie" : "cookies"} stored in Mac browser`, outBtn);
+          return row(s.domain, `${s.count} session ${s.count === 1 ? "cookie" : "cookies"} stored in ${hostBrowser()}`, outBtn);
         });
-        body.appendChild(group("Signed-in sessions (Mac browser)", sesRows));
+        body.appendChild(group(`Signed-in sessions (${hostBrowser()})`, sesRows));
       }
     }
 
@@ -979,7 +979,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     }
     vmSel.onchange = () => saveSetting({"sandbox.on_demand": vmSel.value});
     appRows.push(row("Sandbox VM startup", "On-demand startup saves ~2 GB RAM on 8-18 GB Macs.", vmSel));
-    body.appendChild(group("This Mac & sandbox", appRows));
+    body.appendChild(group(`${thisMachine(true)} & sandbox`, appRows));
 
     // Standing grants
     const grantList = Array.isArray(grants) ? grants : (grants.grants || []);
@@ -1033,7 +1033,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       } catch (err) { setupV.disabled = false; setupV.textContent = "Set up / test voice"; notice(err.message); }
     };
     body.appendChild(group("On-device dictation", [
-      row("Speech engine", "Transcribed locally on this Mac.", engSel),
+      row("Speech engine", `Transcribed locally on ${thisMachine()}.`, engSel),
       row("Voice models", (v.status && v.status.engines && v.status.engines.length
         ? v.status.engines.join(", ") : "Ready when set up"), setupV),
     ]));
@@ -1132,7 +1132,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         el("div", "set-row-label", `Scan with your phone camera (code ${res.code})`),
         el("div", "muted small", res.tailscale_url
           ? `Opens ${res.tailscale_url} as a mobile web app — tap Share → Add to Home Screen.`
-          : "Enable Tailscale Serve for remote access outside Wi-Fi, or open this link on your Mac."),
+          : `Enable Tailscale Serve for remote access outside Wi-Fi, or open this link on ${yourMachine()}.`),
       );
       const cp = el("button", "btn", "Copy link");
       cp.type = "button";

@@ -128,9 +128,9 @@ class Job:
 CHOICES = 5          # how many fitting models the first screen lets the owner choose between
 
 
-def merge_presets(presets: list[dict]) -> list[dict]:
+def merge_presets(presets: list[dict], here: str) -> list[dict]:
     """One card per model: where the best that fits is both the balanced and the smartest choice (an 18 GB Mac),
-    the owner sees it once, as the best for this Mac, rather than the same model twice."""
+    the owner sees it once, as the best for `here` (this Mac, this computer), rather than the same model twice."""
     from ..models import manager
     out: list[dict] = []
     for preset in presets:
@@ -138,7 +138,7 @@ def merge_presets(presets: list[dict]) -> list[dict]:
         if same is None:
             out.append({**preset, "name": manager.pretty(preset["model"])})
         else:
-            same.update(label="Best for this Mac", summary="The most capable model that runs well here")
+            same.update(label=f"Best for {here}", summary="The most capable model that runs well here")
     return out
 
 
@@ -278,12 +278,14 @@ class SetupJob(Job):
         now, need = (part["free_gb"], part["need_gb"]) if part else (None, 0.0)
         swap = manager.hardware.swap_used_gb() if sys.platform == "darwin" else None
         total = self._total(items)
-        presets = merge_presets(planned.get("presets") or [])
+        # The machine the plan was made for, as the owner reads it: "this Mac" on a Mac, "this computer" elsewhere.
+        mac = (hw.get("os") or sys.platform) == "darwin"
+        presets = merge_presets(planned.get("presets") or [], "this Mac" if mac else "this computer")
         summary = {
             "hardware": {"chip": hw.get("chip") or "unknown chip", "ram_gb": round(hw.get("ram_gb") or 0),
                          "gpu": hw.get("gpu"), "budget_gb": round(hw.get("budget_gb") or 0, 1),
                          "unified": bool(hw.get("unified")), "vram_gb": round(hw.get("vram_gb") or 0),
-                         "measured": hw.get("measured") or "", "os": "mac" if sys.platform == "darwin" else "linux"},
+                         "measured": hw.get("measured") or "", "os": "mac" if mac else "linux"},
             "ane": {"cores": int(hw.get("ane_cores") or 0), "tops": hw.get("ane_tops") or 0,
                     "verified": hw.get("ane_verified"), "gpu_cores": int(hw.get("gpu_cores") or 0)},
             "tier": planned.get("tier"),

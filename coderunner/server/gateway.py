@@ -45,6 +45,7 @@ WEB_DIR = pathlib.Path(__file__).parent / "web"
 DEVICE_COOKIE = "cr_device"
 PAIR_TTL = 600
 VOICE_LIMIT = 25 * 1024 * 1024      # a recorded message; about 100 minutes of Opus
+HERE = "this Mac" if sys.platform == "darwin" else "this computer"      # the machine, as the owner reads it
 
 
 def _bearer(request: Request) -> str:
@@ -332,7 +333,7 @@ def admin_app(svc, daemon) -> Starlette:
     async def mac_browser_signout(request: Request):
         """Clear cookies for a single site inside CodeRunner's built-in Mac browser."""
         if principal(request) != "admin-token":
-            return JSONResponse({"error": "Only the app on this Mac can do this"}, status_code=403)
+            return JSONResponse({"error": f"Only the app on {HERE} can do this"}, status_code=403)
         bridge = getattr(svc, "app_browser", None)
         if bridge is None or not bridge.connected():
             return JSONResponse({"error": "Open the CodeRunner app first"}, status_code=409)
@@ -348,7 +349,7 @@ def admin_app(svc, daemon) -> Starlette:
         """The owner's sign-ins for the sites they ticked, from their own browser into the app's browser. Only the
         app on this Mac may ask (the admin token), never a paired device; macOS asks the owner for the Keychain."""
         if principal(request) != "admin-token":
-            return JSONResponse({"error": "Only the app on this Mac can do this"}, status_code=403)
+            return JSONResponse({"error": f"Only the app on {HERE} can do this"}, status_code=403)
         bridge = getattr(svc, "app_browser", None)
         if bridge is None or not bridge.connected():
             return JSONResponse({"error": "Open the CodeRunner app first"}, status_code=409)

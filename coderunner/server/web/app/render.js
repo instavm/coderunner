@@ -9,6 +9,16 @@ export function el(tag, className, text) {
   return node;
 }
 
+// The machine the assistant runs on, as the owner reads it: "this Mac" on a Mac, "this computer" anywhere else. The
+// daemon says which (/api/status "os"); until it has, the guess is the machine the app runs on, which it usually is.
+let hostMac = /Mac/i.test(globalThis.navigator?.platform || "");
+export function setHost(os) { if (os) hostMac = os === "mac"; }
+export const onMac = () => hostMac;
+export const thisMachine = (start) => `${start ? "This" : "this"} ${hostMac ? "Mac" : "computer"}`;
+export const yourMachine = () => `your ${hostMac ? "Mac" : "computer"}`;
+// CodeRunner's own browser on that machine (not the assistant's computer's).
+export const hostBrowser = (start) => hostMac ? "Mac browser" : `${start ? "Local" : "local"} browser`;
+
 const siteOf = (url) => { try { return new URL(url).host.replace(/^www\./, ""); } catch { return ""; } };
 
 // A link carries a small mark for its site: the site's first letter on a neutral tile. No icon is fetched (a

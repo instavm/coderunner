@@ -262,7 +262,7 @@ function buildMenu() {
                                {role: "resetZoom"}, {role: "zoomIn"}, {role: "zoomOut"}, {role: "togglefullscreen"}]},
     {role: "windowMenu"},
     {role: "help", submenu: [
-      {label: "Test this Mac", click: () => sendToMain("test-this-mac")},
+      {label: process.platform === "darwin" ? "Test this Mac" : "Test this computer", click: () => sendToMain("test-this-mac")},
       {type: "separator"},
       // Off unless turned on: the open thread then offers "Export trace", a file for the developers.
       {label: "Developer Mode", type: "checkbox", checked: developerMode(), click: (item) => setDeveloperMode(item.checked)},

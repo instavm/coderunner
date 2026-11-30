@@ -320,6 +320,12 @@ class FitTests(TempHome):
         order = [c["id"] for c in fit.recommend(apple(32, "Apple M2 Pro"), cfg, runtime="llama.cpp")]
         self.assertEqual(order[:2], ["inkling-2-mini", "bonsai-2.5-27b"])
 
+    def test_presets_name_the_machine_they_are_for(self):
+        cfg = self.config()
+        for hw, here in ((apple(18), "this Mac"), (nvidia(12, name="NVIDIA GeForce RTX 4070"), "this computer")):
+            balanced = next(p for p in fit.presets(hw, fit.recommend(hw, cfg)) if p["key"] == "balanced")
+            self.assertTrue(balanced["summary"].endswith(f"for {here}"), balanced["summary"])
+
     def test_nvidia_recommendations(self):
         cfg = self.config()
         rtx4070 = nvidia(12, name="NVIDIA GeForce RTX 4070")

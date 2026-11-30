@@ -12,7 +12,8 @@ class Node_ {
   all(test, found = []) { for (const c of this.childNodes) if (c.tagName) { if (test(c)) found.push(c); c.all(test, found); } return found; }
 }
 globalThis.document = {createElement: (tag) => new Node_(tag), createTextNode: (text) => ({text: String(text), get textContent() { return this.text; }, set textContent(v) { this.text = String(v); }})};
-const {messages, markdown, itemCards, inline, el, answer} = await import(process.argv[2]);
+const {messages, markdown, itemCards, inline, el, answer, setHost, onMac, thisMachine, yourMachine, hostBrowser} =
+  await import(process.argv[2]);
 const tag = (name) => (n) => n.tagName === name.toUpperCase();
 
 // Two short paragraphs are two messages; a long text stays one.
@@ -95,4 +96,13 @@ assert.equal(ptCard.all((n) => n.className === "md-card-line").length, 2);
 const fin = messages("| Year | Revenue | Costs | Profit |\n|---|---|---|---|\n| 2024 | $10M | $6M | $4M |\n| 2025 | $14M | $8M | $6M |");
 const finCard = fin[0].all((n) => n.className === "md-card")[0];
 assert.equal(finCard.all((n) => n.className === "md-card-title")[0].textContent, "2024");
+// The machine is "this Mac" on a Mac and "this computer" on a Linux PC, whatever the app guessed first.
+setHost("linux");
+assert.deepEqual([onMac(), thisMachine(), thisMachine(true), yourMachine(), hostBrowser(), hostBrowser(true)],
+                 [false, "this computer", "This computer", "your computer", "local browser", "Local browser"]);
+setHost("mac");
+assert.deepEqual([onMac(), thisMachine(), thisMachine(true), yourMachine(), hostBrowser(), hostBrowser(true)],
+                 [true, "this Mac", "This Mac", "your Mac", "Mac browser", "Mac browser"]);
+setHost("");                                                              // nothing said: the last word stands
+assert.equal(thisMachine(), "this Mac");
 console.log("ok");

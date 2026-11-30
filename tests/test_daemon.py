@@ -3,6 +3,7 @@
 import asyncio
 import os
 import pathlib
+import sys
 import tempfile
 import time
 import unittest
@@ -354,6 +355,8 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             task = await self.started(daemon)
             status = await self.status()
             self.assertEqual(status["model"]["state"], "starting")      # the model is still loading
+            # What the app calls this machine: "this Mac" on a Mac, "this computer" elsewhere.
+            self.assertEqual(status["os"], "mac" if sys.platform == "darwin" else "linux")
             self.assertNotIn("error", status["model"])
             self.assertEqual(calls, [0])
             # A task sent now waits for the model and says so; it does not fail.

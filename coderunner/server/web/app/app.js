@@ -1,7 +1,7 @@
 // CodeRunner app: tasks run in the background on the daemon; this page shows what each one does as it happens,
 // and the sandbox computer's screen, which the owner can watch or take over.
 import RFB from "./novnc/core/rfb.js";
-import {el, richText, inline, markdown, answer as answered, itemCards} from "./render.js";
+import {el, richText, inline, markdown, answer as answered, itemCards, setHost, thisMachine, yourMachine, hostBrowser} from "./render.js";
 import {createSettings} from "./settings.js";
 import {fileSearch} from "./filesearch.js";
 
@@ -1075,7 +1075,7 @@ async function showCheck() {
   showTraceButton();
   state.loading = null;
   state.views.clear();
-  $("title").textContent = "Test this Mac";
+  $("title").textContent = `Test ${thisMachine()}`;
   $("composer").hidden = true;
   loadConversations();
   const box = el("section", "checkup");
@@ -1095,7 +1095,7 @@ async function showCheck() {
     const quick = data.names.filter((n) => !n.long);
     const rows = running ? data.tasks : result ? result.tasks : [];
     const failing = result ? result.tasks.filter((t) => !["passed", "skipped", "invalid"].includes(t.state)) : [];
-    const head = running ? "Testing…" : !result ? "Test this Mac" : failing.length ? `${failing.length} ${failing.length === 1 ? "thing needs" : "things need"} attention` : "Everything works";
+    const head = running ? "Testing…" : !result ? `Test ${thisMachine()}` : failing.length ? `${failing.length} ${failing.length === 1 ? "thing needs" : "things need"} attention` : "Everything works";
     box.replaceChildren(el("h1", "", head));
     if (!running && !result)
       box.appendChild(el("p", "muted", `Does one of each kind of task here (${quick.length} in all) and checks the answers. About two minutes.`));
@@ -1978,7 +1978,7 @@ function setView(next, remember = true) {
   if ($("browser")) $("browser").hidden = !browsing;
   if ($("macPane")) $("macPane").hidden = !mac;
   // Screen and terminal are the sandbox VM's; Mac browser has its own inline bar directly below the 44px tab strip.
-  if ($("panelTitle")) $("panelTitle").textContent = browsing ? "Browser on this Mac" : "Assistant's computer";
+  if ($("panelTitle")) $("panelTitle").textContent = browsing ? `Browser on ${thisMachine()}` : "Assistant's computer";
   if ($("panelBar")) $("panelBar").hidden = !screen;
   if ($("computerState")) $("computerState").hidden = browsing;
   if ($("computerDot")) $("computerDot").hidden = browsing;
@@ -2160,7 +2160,7 @@ function refreshNow() {
   $("viewTerminal")?.classList.toggle("working", busy && surface === "terminal");
   $("viewBrowser")?.classList.toggle("working", busy && surface === "browser");
   const whereLabel = surface === "terminal" ? "In terminal"
-    : surface === "browser" ? "In Mac browser"
+    : surface === "browser" ? `In ${hostBrowser()}`
     : surface === "screen" ? "In browser"
     : "Thinking";
   // Without a screen the word is why (getting ready, unavailable, disk full), not "Connecting" every few seconds.
@@ -2171,7 +2171,7 @@ function refreshNow() {
     const canJumpMac = busy && surface === "browser" && shellBrowser && view !== "browser";
     statusWrap.classList.toggle("clickable", canJumpTerm || canJumpMac);
     statusWrap.title = canJumpTerm ? "Running in the sandbox terminal — click to open Terminal"
-      : canJumpMac ? "Working in Mac browser — click to open" : "";
+      : canJumpMac ? `Working in ${hostBrowser()} — click to open` : "";
     statusWrap.onclick = canJumpTerm ? () => setView("terminal") : canJumpMac ? () => setView("browser") : null;
   }
   const cdot = $("computerDot");
@@ -2220,9 +2220,20 @@ function offHost(url) {
   } catch { return ""; }
 }
 
+// What the page says about the machine the assistant runs on, once the daemon has said which it is (render.js).
+function nameHost(os) {
+  setHost(os);
+  const intro = document.querySelector("#empty > p.muted");
+  if (intro) intro.textContent = `Runs locally on ${yourMachine()} with shared folders and a private browser you can watch or take over.`;
+  if ($("viewBrowser")) $("viewBrowser").title = `Browser on ${thisMachine()} — its own profile, apart from your browser`;
+  if ($("viewBrowserLabel")?.textContent === "Mac browser") $("viewBrowserLabel").textContent = hostBrowser(true);
+  if ($("bNote")) $("bNote").textContent = `Pages open here on ${yourMachine()}`;
+}
+
 async function loadModels() {
   try {
     const status = await api("/api/status");
+    nameHost(status.os);
     state.status = status;
     showModelState(status);
     scheduleDeck();
@@ -2264,7 +2275,7 @@ async function loadModels() {
     const shortName = server ? modelName(remote.model) : remote ? modelName(remote.model) : modelName(models.chat) || "Local";
     // A 16 GB Mac that started short of memory runs its smaller model: said under its name, with why on hover.
     const short = !remote && !elsewhere && models.low_memory;
-    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : short ? "While memory is short" : "On this Mac";
+    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : short ? "While memory is short" : `On ${thisMachine()}`;
     const textCol = el("span", "side-models-text");
     textCol.append(el("span", "side-models-name", shortName), el("span", "side-models-sub", whereText));
     leadWrap.append(avatar, textCol);
@@ -3388,7 +3399,7 @@ function drawBrowser(next) {
   $("browser").classList.toggle("single-tab", tabs.length <= 1);
   if ($("viewBrowserLabel")) {
     // The site, not the page's title: a blocked page would otherwise name the tab "Access Denied".
-    const label = active && active.url !== "about:blank" ? (hostOf(active.url) || "Mac browser") : "Mac browser";
+    const label = active && active.url !== "about:blank" ? (hostOf(active.url) || hostBrowser(true)) : hostBrowser(true);
     $("viewBrowserLabel").textContent = label;
   }
   if (document.activeElement !== $("bUrl")) $("bUrl").value = active && active.url !== "about:blank" ? active.url : "";
@@ -3544,7 +3555,7 @@ async function importForm(url) {
       closeBrowserMenu();
     } catch (err) { notice(err.message); go.disabled = false; }
   };
-  form.append(el("p", "", none ? "No Chrome or Firefox cookies were found on this Mac." :
+  form.append(el("p", "", none ? `No Chrome or Firefox cookies were found on ${thisMachine()}.` :
                  "Your sign-in for one site, from your own browser. macOS asks first."),
               site, from, formRow(cancel, go));
   $("bMenu").replaceChildren(form);
@@ -3561,13 +3572,13 @@ async function loadMacBrowser() {
   if (!info.available) return;
   const sites = info.sites || [];
   if (sites.length) {
-    box.appendChild(el("div", "mac-title muted", "Always in your Mac's browser"));
+    box.appendChild(el("div", "mac-title muted", `Always in ${yourMachine()}'s browser`));
     for (const entry of sites) {
       const line = el("div", "mac-site");
       const clear = el("button", "b-tab-close");
       clear.type = "button";
       clear.title = "Ask again next time";
-      clear.setAttribute("aria-label", `Stop using your Mac's browser for ${entry.site} without asking`);
+      clear.setAttribute("aria-label", `Stop using ${yourMachine()}'s browser for ${entry.site} without asking`);
       clear.replaceChildren(icon(CLOSE_ICON));
       clear.onclick = async () => {
         try { await api(`/api/grants/${entry.id}`, {method: "DELETE"}); } catch (err) { notice(err.message); }
@@ -3617,7 +3628,7 @@ async function refreshMacPane() {
 
   const card = el("div", "hw-card");
   const head = el("div", "hw-head");
-  const chip = el("div", "hw-chip", hw.chip || "This Mac");
+  const chip = el("div", "hw-chip", hw.chip || thisMachine(true));
   const ramGb = Number(hw.ram_gb || 0);
   const badge = el("span", "hw-badge", ramGb ? `${ramGb} GB${hw.unified ? " Unified" : ""}` : "Local");
   head.append(chip, badge);
@@ -4082,7 +4093,7 @@ function renderDeck() {
 
   const modRow = el("div", "deck-kv");
   const modName = modelName(st.remote?.model || st.models?.chat || st.model?.model) || "Local";
-  const where = st.remote?.provider === "openai" ? "Your server" : st.remote ? "Claude API" : "On this Mac";
+  const where = st.remote?.provider === "openai" ? "Your server" : st.remote ? "Claude API" : `On ${thisMachine()}`;
   const modBtn = el("button", "deck-kv-btn", `${modName} · ${where}`);
   modBtn.type = "button";
   modBtn.onclick = () => settingsUI.open("models");
@@ -4107,7 +4118,7 @@ function renderDeck() {
   addAct("monitor", control ? "Watch screen" : "Take control", () => { if (rfb?.connected) setControl(!control); else notice("Waiting for screen connection…"); });
   addAct("term", "Open terminal", () => setView("terminal"));
   addAct("chip", "Benchmarks", () => settingsUI.open("bench"));
-  addAct("customize", "Test this Mac", () => showCheck());
+  addAct("customize", `Test ${thisMachine()}`, () => showCheck());
   body.appendChild(acts);
 
   const recent = (convCache || []).filter((c) => !c.conversation.startsWith("app:check-") && c.conversation !== state.conversation).slice(0, 4);

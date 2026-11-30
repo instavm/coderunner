@@ -213,6 +213,15 @@ class SetupJobTests(unittest.TestCase):
                 mock.patch.object(hardware, "gpu_free_gb", return_value=6.0):
             self.assertEqual(job.plan()["memory"], {"need_gb": 8.1, "free_gb": 6.0, "short": True, "graphics": True})
 
+    def test_a_pc_is_called_this_computer_and_a_mac_this_mac(self):
+        presets = [{"key": key, "label": key.title(), "summary": "", "model": "qwen3.5-9b"} for key in ("balanced", "smartest")]
+        for os_name, shown, label in (("linux", "linux", "Best for this computer"), ("darwin", "mac", "Best for this Mac")):
+            plan = {**PLAN, "hardware": {**PLAN["hardware"], "os": os_name}, "presets": presets}
+            job = SetupJob(self.svc.config, plan=lambda config, plan=plan: plan, voice=False)
+            with mock.patch("coderunner.models.coreml.supported", return_value=False):
+                briefing = job.plan()
+            self.assertEqual((briefing["hardware"]["os"], [p["label"] for p in briefing["presets"]]), (shown, [label]))
+
     def test_a_model_that_reads_text_only_is_said_so_and_a_long_folder_is_shown_by_its_end(self):
         import pathlib
         from coderunner.server.setup import _short_path

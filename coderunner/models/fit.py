@@ -227,7 +227,8 @@ def presets(hw: Hardware, ranked: list[dict]) -> list[dict]:
     return [
         {"key": "fast", "label": "Fast", "summary": "Quickest replies, leaves extra memory for your other apps",
          "model": fast["id"], "step_s": fast.get("step_s"), "need_gb": fast.get("need_gb"), "vision": fast.get("vision")},
-        {"key": "balanced", "label": "Balanced", "summary": "Recommended balance of accuracy and speed for this Mac",
+        {"key": "balanced", "label": "Balanced",
+         "summary": f"Recommended balance of accuracy and speed for {'this Mac' if hw.os == 'darwin' else 'this computer'}",
          "model": balanced["id"], "step_s": balanced.get("step_s"), "need_gb": balanced.get("need_gb"), "vision": balanced.get("vision")},
         {"key": "smartest", "label": "Smartest", "summary": "Highest accuracy for complex tasks; steps may take longer",
          "model": smartest["id"], "step_s": smartest.get("step_s"), "need_gb": smartest.get("need_gb"), "vision": smartest.get("vision")},
