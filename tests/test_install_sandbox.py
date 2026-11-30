@@ -225,6 +225,36 @@ class MacUpgradeTests(unittest.TestCase):
                       "--replace-sandbox.", out)
         self.assertEqual((box.crhome / "container-config").read_text(), "cpus=8\nmemory=4g")
 
+    def test_a_rerun_without_options_keeps_an_old_sandbox_for_the_sandbox_only(self):
+        # Its installer's defaults were 8 CPUs and 4 GB; this one's are lower, but they were not asked for.
+        box = Sandbox()
+        box.existing("cpus=8\nmemory=4g", **OLD_VM)
+        done = box.run("install_sandbox_macos", "--no-assistant")
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, out)
+        self.assertNotIn("replaced", out)
+        self.assertEqual([c for c in box.touched() if c != "stop coderunner"], ["start coderunner"])
+        self.assertEqual((box.crhome / "container-config").read_text(), "cpus=8\nmemory=4g\nprofile=full")
+
+    def test_settings_not_given_again_are_kept(self):
+        box = Sandbox()
+        source = os.path.realpath(tempfile.mkdtemp())
+        saved = f"cpus=6\nmemory=2g\nprofile=lite\nmount={source}:/workspace/proj:rw"
+        box.existing(saved, **{"app/uploads/work/main/out.txt": "x"})
+        done = box.run("install_sandbox_macos")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([c for c in box.touched() if c != "stop coderunner"], ["start coderunner"])
+        self.assertEqual((box.crhome / "container-config").read_text(), saved)
+        # Only what is asked changes; the rest goes into the new sandbox as it was.
+        done = box.run("install_sandbox_macos", "--memory", "4g", "--replace-sandbox")
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, out)
+        self.assertIn("its settings differ (memory 2g, asked 4g)", out)
+        [run] = [c for c in box.calls() if c.startswith("run ")]
+        for part in ("--cpus 6", "--memory 4g", f"--volume {source}:/workspace/proj ", "CODERUNNER_PROFILE=lite"):
+            self.assertIn(part, run)
+        self.assertEqual((box.crhome / "container-config").read_text(), saved.replace("2g", "4g"))
+
     def test_at_a_terminal_it_asks_first(self):
         box = Sandbox()
         box.existing("cpus=8\nmemory=4g", **OLD_VM)
@@ -235,16 +265,20 @@ class MacUpgradeTests(unittest.TestCase):
         self.assertEqual(box.touched(), [])
         code, out = box.run_at_terminal("install_sandbox_macos", answer="y")
         self.assertEqual(code, 0, out)
+        # A new sandbox for the assistant: this installer's defaults, not the old 8 CPUs, 4 GB and full profile.
+        [run] = [c for c in box.calls() if c.startswith("run ")]
+        for part in ("--cpus 4", "--memory 2g", "CODERUNNER_PROFILE=lite"):
+            self.assertIn(part, run)
         self.assertLess(box.index("exec"), box.index("delete"))
         self.assertLess(box.index("delete"), box.index("run"))
         self.assertEqual(len(box.copies()), 1)
 
 
 class LinuxSettingsTests(unittest.TestCase):
-    def existing(self, box: Sandbox, mount: str, image: str = "instavm/coderunner:0.2.0"):
+    def existing(self, box: Sandbox, mount: str, image: str = "instavm/coderunner:0.2.0", cpus: int = 4):
         box.existing(None, **{"app/uploads/work/main/out.txt": "x"})
         (box.state / "settings").write_text(
-            "nanocpus=4000000000\nmemory=2147483648\nnetwork=bridge\n"
+            f"nanocpus={cpus}000000000\nmemory=2147483648\nnetwork=bridge\n"
             f"image={image}\nenv=PATH=/usr/bin\nenv=CODERUNNER_PROFILE=lite\n"
             f"mount={box.crhome}/assets/skills/user:/app/uploads/skills/user:rw\n"
             "mount=/var/lib/docker/volumes/coderunner-data/_data:/data:rw\n"
@@ -284,6 +318,21 @@ class LinuxSettingsTests(unittest.TestCase):
         self.assertIn("Nothing was changed. To go ahead, run ./install.sh again with the same options and "
                       "--replace-sandbox.", out)
         self.assertNotIn("Sandbox ready", out)
+
+    def test_settings_not_given_again_are_kept(self):
+        box = Sandbox()
+        source = os.path.realpath(tempfile.mkdtemp())
+        self.existing(box, f"{source}:/workspace/proj:rw", cpus=6)
+        done = box.run("install_sandbox_linux")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(box.touched(), ["start coderunner"])
+        done = box.run("install_sandbox_linux", "--memory", "4g", "--replace-sandbox")
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, out)
+        self.assertIn("its settings differ (memory 2g, asked 4g)", out)
+        [run] = [c for c in box.calls() if c.startswith("run ")]
+        for part in ("--cpus 6", "--memory 4g", f"--volume {source}:/workspace/proj:rw", "CODERUNNER_PROFILE=lite"):
+            self.assertIn(part, run)
 
     def test_the_same_settings_resume_the_container(self):
         box = Sandbox()

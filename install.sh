@@ -45,6 +45,9 @@ install_container_tool() {
 CPUS="${CODERUNNER_CPUS:-4}"
 MEMORY="${CODERUNNER_MEMORY:-}"
 PROFILE="${CODERUNNER_PROFILE:-auto}"
+# What this run was given (an option or its CODERUNNER_* variable). The rest is kept from an existing sandbox.
+CPUS_GIVEN="${CODERUNNER_CPUS:+1}"
+MOUNTS_GIVEN=""
 SEARCH="${CODERUNNER_SEARCH:-0}"
 MOUNT_SPECS=()
 VOLUME_ARGS=()
@@ -98,6 +101,7 @@ while [ "$#" -gt 0 ]; do
         --cpus)
             [ "$#" -ge 2 ] || { echo "Error: --cpus requires a value." >&2; exit 2; }
             CPUS="$2"
+            CPUS_GIVEN=1
             shift 2
             ;;
         --memory)
@@ -108,6 +112,7 @@ while [ "$#" -gt 0 ]; do
         --mount)
             [ "$#" -ge 2 ] || { echo "Error: --mount requires a value." >&2; exit 2; }
             MOUNT_SPECS+=("$2")
+            MOUNTS_GIVEN=1
             shift 2
             ;;
         --network)
@@ -176,6 +181,10 @@ if ! [[ "$CPUS" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: CPU count must be a positive integer." >&2
     exit 2
 fi
+PROFILE_GIVEN=""
+MEMORY_GIVEN=""
+[ "$PROFILE" = "auto" ] || PROFILE_GIVEN=1
+[ -z "$MEMORY" ] || MEMORY_GIVEN=1
 if [ "$PROFILE" = "auto" ]; then
     if [ "$ASSISTANT" = "1" ]; then PROFILE=lite; else PROFILE=full; fi
 fi
@@ -343,6 +352,28 @@ export_gateway_env() {
         GATEWAY_ENV_ARGS+=(--env HTTP_PROXY --env HTTPS_PROXY --env http_proxy --env https_proxy
                            --env NO_PROXY --env no_proxy)
     fi
+}
+
+# Settings not given on this run are the existing sandbox's (one a line: cpus=, memory=, profile=, mount=), so a
+# rerun such as `git pull && ./install.sh` keeps what it has and only what was asked can differ.
+keep_unasked_settings() {
+    local value line
+    value=$(printf '%s\n' "$1" | sed -n 's/^cpus=//p')
+    [ -n "$CPUS_GIVEN" ] || [ -z "$value" ] || CPUS="$value"
+    value=$(printf '%s\n' "$1" | sed -n 's/^memory=//p')
+    [ -n "$MEMORY_GIVEN" ] || [ -z "$value" ] || MEMORY="$value"
+    value=$(printf '%s\n' "$1" | sed -n 's/^profile=//p')
+    [ -n "$PROFILE_GIVEN" ] || [ -z "$value" ] || PROFILE="$value"
+    [ -z "$MOUNTS_GIVEN" ] || return 0
+    NORMALIZED_MOUNTS=()
+    VOLUME_ARGS=()
+    while IFS= read -r line; do
+        value=${line#mount=}
+        case "$line" in
+            mount=*:ro) NORMALIZED_MOUNTS+=("$value"); VOLUME_ARGS+=(--volume "$value") ;;
+            mount=*:rw) NORMALIZED_MOUNTS+=("$value"); VOLUME_ARGS+=(--volume "${value%:rw}") ;;   # Apple: no :rw
+        esac
+    done <<< "$1"
 }
 
 desired_config() {
@@ -624,17 +655,22 @@ except Exception:
         if [ -f "$CONFIG_FILE" ]; then saved=$(cat "$CONFIG_FILE"); else saved=$'cpus=8\nmemory=4g'; fi
         if ! printf '%s\n' "$saved" | grep -q '^profile='; then
             saved=$(printf '%s\n' "$saved" | awk '{print} /^memory=/ {print "profile=full"}')
-            # Its image predates the shell, terminal and desktop the assistant uses, and it has no data volume.
+            # Its image predates the shell, terminal and desktop the assistant uses, and it has no data volume. Its
+            # replacement is a new sandbox for the assistant: this installer's defaults for what was not given.
             [ "$ASSISTANT" = "1" ] && why="it was made by an installer without profiles, and the assistant needs a newer image"
+        fi
+        if [ -z "$why" ]; then
+            keep_unasked_settings "$saved"
+            config_now=$(desired_config)
         fi
         existing_network=$(container inspect coderunner | python3 -c '
 import json, sys
 networks = json.load(sys.stdin)[0]["configuration"]["networks"]
 print(networks[0]["network"] if networks else "default")
 ')
-        if [ "$saved" != "$config_now" ]; then
+        if [ -z "$why" ] && [ "$saved" != "$config_now" ]; then
             why="its settings differ ($(describe_difference "$saved" "$config_now"))"
-        elif [ "$existing_network" != "$EXPECTED_NETWORK" ]; then
+        elif [ -z "$why" ] && [ "$existing_network" != "$EXPECTED_NETWORK" ]; then
             why="it uses network '$existing_network', but '$EXPECTED_NETWORK' was requested"
         fi
         if [ -n "$why" ]; then
@@ -827,6 +863,7 @@ install_sandbox_linux() {
             echo "❌ The existing sandbox's settings could not be read: docker inspect coderunner"
             exit 1
         fi
+        keep_unasked_settings "$have"
         want=$(docker_settings_wanted)
         if [ "$have" = "$want" ]; then
             echo "Resuming the existing coderunner container..."
