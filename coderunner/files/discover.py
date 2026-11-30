@@ -121,10 +121,13 @@ class Found:
     @property
     def profile(self) -> str:
         """What the file's pieces depend on besides its bytes: a folder's kinds of file; a table or Office file
-        read for its contents (t1, x1), so only those are read again when that reading arrives."""
+        read for its contents (t1, x1), so only those are read again when that reading arrives; a PDF, whose
+        pages mostly covered by pictures are read by OCR too (p1), so PDFs alone are read again, once."""
         if self.folder:
             return " ".join(self.holds)
         suffix = self.path.suffix.lower()
+        if suffix == ".pdf":
+            return "p1"
         if suffix in (".csv", ".tsv"):
             return "t1"
         if suffix in (".xlsx", ".pptx", ".numbers", ".key", ".pages"):

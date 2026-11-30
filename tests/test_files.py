@@ -18,7 +18,7 @@ from coderunner.core.audit import AuditLog
 from coderunner.core.config import Config
 from coderunner.files import Embedder, FileAccessError, FileIndex, pack, unpack
 from coderunner.files import power, search
-from coderunner.files.extract import HELPER_SOURCE, passages, wordy
+from coderunner.files.extract import HELPER_SOURCE, Media, passages, wordy
 from coderunner.files.vectors import VectorIndex, code_bytes, signs
 from coderunner.core.store import Store
 from fakes import Svc
@@ -290,6 +290,19 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("reindex" in e["event"] for e in self.audit.tail()))
         await embedder.aclose()
         await other.aclose()
+
+    async def test_pdfs_from_before_pictured_pages_were_read_are_read_again_once(self):
+        (self.docs / "certificate.pdf").write_bytes(b"%PDF-1.4 stand-in")
+        index = self.index()
+        with mock.patch.object(Media, "pages", mock.AsyncMock(return_value=["Registration of the dentist"])) as pages:
+            await index.index_once()
+            self.store.execute("UPDATE files SET profile = '' WHERE path LIKE '%.pdf'")     # as indexed before
+            before = {r["path"]: r["indexed"] for r in self.store.query("SELECT path, indexed FROM files")}
+            self.assertEqual((await index.index_once())["indexed"], 1)     # the PDF alone, not the notes or code
+            self.assertEqual((await index.index_once())["indexed"], 0)     # and only once
+        self.assertEqual(pages.await_count, 2)
+        after = {r["path"]: r["indexed"] for r in self.store.query("SELECT path, indexed FROM files")}
+        self.assertEqual([pathlib.Path(p).name for p in after if after[p] != before[p]], ["certificate.pdf"])
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is needed for media")
     async def test_a_new_media_encoder_re_embeds_only_media(self):
@@ -644,6 +657,23 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pathlib.Path(found[0]["path"]).name, "screenshot.png")      # read with OCR
         self.assertEqual(found[0]["part"], "text in the image")
 
+    async def test_a_scan_with_a_printed_footer_is_read_by_ocr_and_a_text_page_with_a_picture_is_not(self):
+        words = "Meadowlark Bakery registration 4471"
+        scan = self.docs / "scan.pdf"
+        scan.write_bytes(picture_pdf(self.docs, words, layer="Page 1 of 3 - Confidential"))
+        letter = self.docs / "letter.pdf"
+        # The picture covers under half the page: were it read, its words would outnumber the layer's.
+        letter.write_bytes(picture_pdf(self.docs, words, layer="Letter to the members, page 1", cover=0.3))
+        plain = self.docs / "plain.pdf"
+        plain.write_bytes(picture_pdf(self.docs, words))
+        media = self.index.media
+        self.assertIn("Meadowlark Bakery", (await media.pages(scan))[0])
+        self.assertEqual([page.strip() for page in await media.pages(letter)], ["Letter to the members, page 1"])
+        self.assertIn("Meadowlark Bakery", (await media.pages(plain))[0])
+        # Without OCR the scan keeps its footer alone.
+        self.assertEqual([page.strip() for page in await media.pages(scan, read_scans=False)],
+                         ["Page 1 of 3 - Confidential"])
+
     async def test_file_events_arrive_within_seconds(self):
         seen: set[str] = set()
 
@@ -671,6 +701,40 @@ def make_pdf(pages: list[str]) -> bytes:
                        "/Resources << /Font << /F1 3 0 R >> >> >>".encode())
         kids.append(len(objects))
     objects[1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
+    return pdf_file(objects)
+
+
+def picture_pdf(folder: pathlib.Path, words: str, layer: str = "", cover: float = 1.0) -> bytes:
+    """A one-page PDF drawing a picture of `words` (a page of make_pdf rendered to JPEG by sips) over `cover` of
+    the page from its top left, with `layer` as its text layer at the foot: a scan with a printed footer, a plain
+    scan, or a text page with a picture on it."""
+    source, jpeg = folder / ".words.pdf", folder / ".words.jpg"
+    source.write_bytes(make_pdf([words]))
+    subprocess.run(["sips", "-s", "format", "jpeg", "-Z", "1700", str(source), "--out", str(jpeg)],
+                   capture_output=True, check=True)
+    size = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(jpeg)], capture_output=True,
+                          text=True, check=True).stdout.split()
+    pixels = int(size[size.index("pixelWidth:") + 1]), int(size[size.index("pixelHeight:") + 1])
+    picture = jpeg.read_bytes()
+    source.unlink()
+    jpeg.unlink()
+    width, height = 612 * cover ** 0.5, 792 * cover ** 0.5
+    stream = f"q {width:.1f} 0 0 {height:.1f} 0 {792 - height:.1f} cm /Im0 Do Q".encode()
+    if layer:
+        stream += f" BT /F1 9 Tf 72 30 Td ({layer}) Tj ET".encode()
+    return pdf_file([
+        b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [6 0 R] /Count 1 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Type /XObject /Subtype /Image /Width {pixels[0]} /Height {pixels[1]} /ColorSpace /DeviceRGB "
+        f"/BitsPerComponent 8 /Filter /DCTDecode /Length {len(picture)} >>\nstream\n".encode() + picture
+        + b"\nendstream",
+        f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R "
+        b"/Resources << /Font << /F1 3 0 R >> /XObject << /Im0 4 0 R >> >> >>"])
+
+
+def pdf_file(objects: list[bytes]) -> bytes:
+    """A PDF of these numbered objects (the first is the catalog), with its cross-reference table."""
     out, offsets = bytearray(b"%PDF-1.4\n"), []
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))
