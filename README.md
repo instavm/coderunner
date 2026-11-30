@@ -5,9 +5,9 @@
 
 </div>
 
-# CodeRunner: sandboxed private AI assistant for Mac
+# CodeRunner: a private AI assistant with its own sandboxed computer
 
-A private AI assistant that runs on your own computer and does its work in a sandbox. It picks a local model that suits your machine, does tasks on its own Linux computer in a VM that you can watch and take over, and searches the files you share with it.
+CodeRunner runs on your own computer. It picks a local model that suits your machine, does tasks on its own Linux computer in a VM that you can watch and take over, and searches the files you share with it.
 
 The sandbox is still there for your own agents: Claude Code, Codex and others can run code in it over MCP, as before.
 
