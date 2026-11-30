@@ -2889,23 +2889,25 @@ async function refreshStarters() {
   if (!list || !hint) return;
   const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
   const hasFiles = Boolean(files && Array.isArray(files.roots) && files.roots.length);
-  // A short label, and the request it fills in. Each is a kind of task the checks cover (server/realworld.py:
-  // news, islands, price; server/buildsuite.py: todo) with few steps, so a first try on a local model ends in a
-  // minute or two, and none names a place or a shop that only suits one country. Nothing here buys or books.
+  // A short label, and the request it fills in. Each needs what a chat model alone does not have: a browser that
+  // works a real booking, listings or supermarket site, a sandbox that runs what it builds, a routine that comes
+  // back every day, the owner's own files. They are the bench suites' own tasks (server/realworld.py: table,
+  // london, dinners, the price watch, subscriptions; server/buildsuite.py: api), so a first try shows what the
+  // checks measure. A booking goes as far as the page that asks for the owner's details, and no further.
   const starters = [
-    ["routines", "Morning brief at 7:30",
-     "Every weekday at 7:30 in the morning, give me the three top technology headlines from two different news sites, each with a one-line summary and its link."],
-    ["search", "Research with sources",
-     "Compare Iceland, Norway and New Zealand: area, population, capital, currency and the best months to visit, in a table, with a source link for each country."],
-    ["term", "Build a to-do app",
-     "Make a to-do list web app: typing an item and pressing Enter adds it to the list, and the items are still there after the page is reloaded. Serve it on your computer, open it in your browser to check that it works, and give me its address."],
-    ["globe", "Compare a price at two shops",
-     "What does the iPhone 16 (128 GB) cost right now on Apple's own site and at one large retailer? Give both prices with their links and say which is lower."],
-    ["search", "Recipe to shopping list",
-     "Find a well-rated recipe for vegetable lasagne for 4 people, with its link, and write a shopping list grouped by kind (vegetables, dairy, pantry)."],
-    ["files", hasFiles ? "Key dates from my files" : "Numbers from a file",
+    ["globe", "Book a table for Saturday",
+     "Can you get me a table for four at an Italian restaurant in central Manchester rated 4.5 or more, with vegan options for one of us, next Saturday between 7 and 8pm? Use OpenTable or whatever works, and take it up to the point where it wants my contact details."],
+    ["search", "Flats to rent under a budget",
+     "Find three one-bedroom flats to rent in Islington, London for under £2,500 a month on Rightmove, Zoopla or OpenRent. Give the rent, the nearest station, when it is available, and the link for each."],
+    ["globe", "A week of dinners, priced",
+     "Plan five vegetarian dinners for two for next week, turn them into one shopping list with quantities, and price it all at Tesco (or another UK supermarket site if Tesco won't load). What's the total?"],
+    ["term", "Build a web app with an API",
+     "Make a small web app, in any language: GET /api/items returns a JSON list of at least three products, each with a name and a price, and the page at / fetches that list and shows every product's name and price. Run it on your computer, open it in your browser to check that it works, and give me its address."],
+    ["routines", "Watch a price every morning",
+     "Keep an eye on the price of the Sony WH-1000XM6 on amazon.com: check every morning at 9 and let me know as soon as it falls under $300. What does it cost right now?"],
+    ["files", hasFiles ? "Key dates from my files" : "Subscriptions in a bank statement",
      hasFiles ? "Search my shared folders for my most recent contract or receipt and summarise the key dates"
-              : "Drop a receipt, PDF or spreadsheet here and ask me to pull out the numbers"],
+              : "Here's my bank statement for the last three months (attach it here). Which subscriptions am I paying every month, and what do they come to per month and per year?"],
   ];
   list.replaceChildren();
   for (const [icoKey, label, text] of starters) {
