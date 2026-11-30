@@ -13,7 +13,17 @@ from coderunner.agent.tools import Tool
 from coderunner.core.llm import LLM
 from coderunner.server import tasks as tasks_module
 from coderunner.server.gateway import admin_app
-from fakes import FakeOpenAI, Svc, tool_call
+from fakes import FakeOpenAI, Svc, tool_call, mac_memory
+
+_this_mac = mac_memory(18)          # the slot counts here are an 18 GB Mac's, whatever machine runs the tests
+
+
+def setUpModule():
+    _this_mac.start()
+
+
+def tearDownModule():
+    _this_mac.stop()
 from test_agent import FakeSandbox
 from test_gateway import ADMIN, FakeDaemon
 

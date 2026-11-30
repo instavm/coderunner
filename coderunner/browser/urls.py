@@ -67,7 +67,10 @@ def parse_url(url: str) -> tuple[str, str]:
         raise BrowserError("URL has no host")
     if ":" in host:
         try:
-            host = ipaddress.IPv6Address(host).compressed
+            address = ipaddress.IPv6Address(host)
+            # An IPv4 address written as IPv6 reads the same on every Python: its short form was ::ffff:7f00:1
+            # before 3.13 (and some later patch releases of 3.12) and ::ffff:127.0.0.1 after.
+            host = f"::ffff:{address.ipv4_mapped}" if address.ipv4_mapped else address.compressed
         except ValueError:
             raise BrowserError(f"Invalid host {host}") from None
         netloc = f"[{host}]"

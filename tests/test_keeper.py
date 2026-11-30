@@ -501,8 +501,8 @@ class PersistenceTests(unittest.TestCase):
             def exec_argv(self, command, tty):
                 script = command[2].replace("cd / ", f"cd {self.at} ").replace("-C / ", f"-C {self.at} ")
                 if "GNU" not in subprocess.run(["tar", "--version"], capture_output=True, text=True).stdout:
-                    # The VM's tar is GNU's; bsdtar (macOS) extracts through a linked folder only with -P.
-                    script = script.replace("--keep-directory-symlink", "-P")
+                    # The VM's tar is GNU's; bsdtar (macOS) renames members with -s, and has no flags to give.
+                    script = script.replace('"--transform=flags=r;s|^$p|$real|"', '-s "|^$p|$real|"')
                 return ["env", f"PATH={shims}:/usr/bin:/bin", "sh", "-c", script]
 
         carried, said = root / "carry.tar", []

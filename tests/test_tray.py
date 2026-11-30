@@ -14,7 +14,17 @@ import httpx
 from coderunner import appshell
 from coderunner.server import tasks as tasks_module
 from coderunner.server.gateway import admin_app
-from fakes import Svc
+from fakes import Svc, mac_memory
+
+_this_mac = mac_memory(18)          # the slot counts here are an 18 GB Mac's, whatever machine runs the tests
+
+
+def setUpModule():
+    _this_mac.start()
+
+
+def tearDownModule():
+    _this_mac.stop()
 from test_gateway import ADMIN, FakeDaemon
 
 WEB = pathlib.Path(__file__).resolve().parent.parent / "coderunner" / "server" / "web" / "app"

@@ -9,7 +9,17 @@ import unittest
 from unittest import mock
 from datetime import datetime
 
-from fakes import FakeOpenAI, Svc, tool_call
+from fakes import FakeOpenAI, Svc, tool_call, mac_memory
+
+_this_mac = mac_memory(18)          # the slot counts here are an 18 GB Mac's, whatever machine runs the tests
+
+
+def setUpModule():
+    _this_mac.start()
+
+
+def tearDownModule():
+    _this_mac.stop()
 
 from coderunner.agent import RunContext, build_registry, fara
 from coderunner.agent.driver import Driver, Swap

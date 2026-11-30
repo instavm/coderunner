@@ -284,6 +284,7 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             async def timezone():
                 zones.append(True)
             daemon._vm_timezone = timezone
+            daemon.config.set("sandbox.on_demand", False)       # a small Mac leaves the VM until it is needed
             for ready, set_zone in ((True, 1), (False, 0)):
                 zones.clear()
                 daemon.computer = mock.Mock(ensure=mock.AsyncMock(return_value=ready))

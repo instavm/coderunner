@@ -79,7 +79,20 @@ fi
 [ $# -eq 0 ] && exit 0
 exec tar -cf - --exclude='*/Cache' --exclude='*/Code Cache' --exclude='*/GPUCache' --exclude='*/Singleton*' "$@"
 """
-CARRY_IN = "tar -C / --keep-directory-symlink -xpf -"
+# Each carried folder is written where the new VM's link for it leads (the data volume), by renaming its members
+# as they are read. Extracting through the links instead (--keep-directory-symlink) stopped working with GNU tar's
+# fix for following links out of the folder it extracts into: "Cannot mkdir: Invalid cross-device link".
+CARRY_IN = r"""cd / || exit 1
+root="$(pwd -P)"; [ "$root" = / ] && root=""
+home="$(getent passwd "${CODERUNNER_DESKTOP_USER:-box}" | cut -d: -f6)"; home="${home#/}"
+set --
+for p in "$home/.config/coderunner-chrome" "$home/Downloads" workspace; do
+    [ -L "$p" ] || continue
+    real="$(readlink -f "$p")"; real="${real#"$root"/}"
+    set -- "$@" "--transform=flags=r;s|^$p|$real|"
+done
+exec tar "$@" -xpf -
+"""
 
 
 def carry_out(driver, target: pathlib.Path, say: Callable[[str], None] = print) -> bool | None:

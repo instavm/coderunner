@@ -31,6 +31,22 @@ SUMMARY = ("## Goal\nThe owner's request.\n## Constraints & Preferences\n(none)\
            "## Next Steps\n- Carry on.")
 
 
+def mac_memory(gb: float):
+    """A patch under which a Mac reports `gb` GB of memory to hardware.detect. A test that counts task slots or
+    budgets memory says which Mac it means with it, instead of taking the one it runs on (CI's has 7 GB, which
+    is the 8 GB tier: one task at a time). Elsewhere than on a Mac it changes nothing."""
+    from unittest import mock
+
+    from coderunner.models import hardware
+    real = hardware._run
+
+    def run(cmd, *args, **kwargs):
+        if cmd and cmd[-1] == "hw.memsize":
+            return str(int(gb * 1024 ** 3))
+        return real(cmd, *args, **kwargs)
+    return mock.patch.object(hardware, "_run", run)
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
