@@ -39,6 +39,10 @@ NVIDIA_BANDWIDTH = {
 }
 # NVIDIA systems whose GPU shares the system's memory (nvidia-smi reports no dedicated VRAM).
 NVIDIA_UNIFIED = ("GB10", "Thor", "Orin")
+# llama.cpp's CUDA build for Linux x64 is built with CUDA 12.8 (runtimes.LLAMA_CUDA), which needs an NVIDIA driver
+# of 570.26 or later; an older driver cannot run it, and its PTX for older GPUs cannot be compiled either.
+CUDA_FOR_LLAMA = 12.8
+CUDA_DRIVERS = ((570.26, 12.8), (525.60, 12.0), (0.0, 11.0))     # driver version -> newest CUDA it runs
 DEFAULT_BANDWIDTH = {"apple": 100, "nvidia": 300, "amd": 300, "none": 50}
 # Prompt reading is bound by compute, not bandwidth. Until this machine is measured, reading speed is
 # guessed as (factor x bandwidth) / active parameters in billions. Apple: measured on an M3 Pro, where
@@ -74,6 +78,11 @@ class Hardware:
     ane_tops: float = 0.0
     ane_verified: bool | None = None
     gpu_contention_pct: float | None = None
+    # NVIDIA: the newest CUDA the driver runs (0: not read), and whether llama.cpp's CUDA build failed here anyway
+    # (runtimes.LlamaCppRuntime.give_up_cuda), which leaves llama.cpp on the processor.
+    cuda: float = 0.0
+    cuda_failed: bool = False
+    driver: float = 0.0          # NVIDIA driver version, major.minor (570.26)
 
     def to_dict(self) -> dict:
         out = {k: round(v, 2) if isinstance(v, float) else v for k, v in dataclasses.asdict(self).items()}
@@ -149,6 +158,75 @@ APPLE_TIERS: tuple[dict, ...] = (
     {"min_gb": 240, "tier_gb": 256, "label": "256 GB", "target_ctx": 262144, "parallel_tasks": 6, "sandbox_gb": 8.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": True,  "no_mmap": True},
     {"min_gb": 480, "tier_gb": 512, "label": "512 GB", "target_ctx": 262144, "parallel_tasks": 6, "sandbox_gb": 8.0, "sandbox_on_demand": False, "driver_mode": "co_resident", "dedicated_judge": True,  "dual_resident": True,  "no_mmap": True},
 )
+
+
+# Discrete NVIDIA cards by their memory (the total over the cards, as nvidia-smi reports it: a 12 GB card says 11.99
+# GiB; two 24 GB cards are a 48 GB machine), each with the model it runs by default. The owner's rules (30 Nov 2026):
+# up to 24 GB the strongest recent model that fits wholly on the card with vision and 16K of context or more (32K
+# where it fits), at 2 bits only where that is what makes a bigger model fit; on 32 and 48 GB ("mid tier") Qwen3.8 27B
+# itself, the most precise build that fits with vision at 32K. A default is moved first only wholly on the card, on
+# llama.cpp's CUDA build (fit.tier_default_first). A tight fit is accepted for it, as the 16 GB Mac takes Bonsai 2.5
+# 27B: the budget already leaves 1 GB of each card free, and every start checks the card's free memory first
+# (manager.memory_for). Machines without a usable card get no local model on Linux (no_local).
+#  6, 8 GB: Bonsai 2 9B, ternary Qwen3.5-9B (2.56 GB): the biggest at 2 bits that fits, vision at 32K (tight on 6 GB).
+#    Its ability is Qwen3.5-9B's less the 2-bit loss (no retention published); Qwen3.5 4B's is 0.5 lower. On the
+#    8 GB Mac's sample tasks Qwen3.5 4B beat Bonsai 2 4B, the same model at 2 bits, which says nothing of a 9B.
+#  12, 16 GB: Inkling 2 Mini at 2 bits, the owner's choice: their GPU server's Inkling 2 Mini passed research 12/12,
+#    world 9/13, everyday 9/14 and real 21/25. Tight on 12 GB (10.3 of 10.5 GB at 32K, counting the 0.93 GB token
+#    embedding llama.cpp keeps in system RAM). Bonsai 2.5 27B scores higher in published benchmarks (0.36 to 0.19).
+#  24 GB: Qwen3.8 27B at 4 bits (Q4_K_M), tight at 32K: the highest published ability that fits wholly (0.39, against
+#    Bonsai 2.5 27B's 0.36, the same model at 2 bits, and Inkling 2 Mini 4-bit's 0.30); about 10 s a step.
+#  32 GB: Qwen3.8 27B at 6 bits (21.98 GB, a good fit at 32K). Its Q8_0 would be 30.2 of 30.5 GB: no room beside
+#    the desktop on the card.
+#  48 GB: Qwen3.8 27B at 8 bits (Q8_0, 28.6 GB).
+NVIDIA_TIERS: tuple[dict, ...] = (
+    {"min_gb": 0, "label": ""},
+    {"min_gb": 5, "label": "6 GB", "default_chat": ("bonsai-2-9b",)},
+    {"min_gb": 7, "label": "8 GB", "default_chat": ("bonsai-2-9b",)},
+    {"min_gb": 11, "label": "12 GB", "default_chat": ("inkling-2-mini-2bit",)},
+    {"min_gb": 15, "label": "16 GB", "default_chat": ("inkling-2-mini-2bit",)},
+    {"min_gb": 20, "label": "24 GB", "default_chat": ("qwen3.8-27b",)},
+    {"min_gb": 30, "label": "32 GB", "default_chat": ("qwen3.8-27b-q6",)},
+    {"min_gb": 40, "label": "48 GB", "default_chat": ("qwen3.8-27b-q8",)},
+    {"min_gb": 64, "label": "80 GB"},
+)
+SMALL_GPU_GB = 4.5          # a card of 4 GB or less holds no useful model next to its desktop
+# llama.cpp's CUDA 12.8 build is compiled for compute capability 5.0 (Maxwell) and up: PTX for 5.0, 6.1, 7.0, 7.5,
+# 8.0 and 9.0, kernels for 8.6, 8.9 and 12.0 (ggml/src/ggml-cuda/CMakeLists.txt, b12776). Ollama's starts at 5.0 too.
+MIN_COMPUTE_CAP = 5.0
+
+
+# Why a Linux machine is offered no local model (no_local): the owner's rule (30 Nov 2026) is local models on Linux
+# only on an NVIDIA card that runs them well; elsewhere their own model server or Claude, which work anywhere.
+NO_LOCAL = {
+    "no_gpu": "This computer has no graphics card that can run a local model.",
+    "small": "The graphics card is too small for a local model: it needs more than 4 GB.",
+    "old_card": "The graphics card is too old for a local model: it needs CUDA compute capability 5.0 or later.",
+    "old_driver": "The NVIDIA driver is too old for a local model: it needs driver 570 or later.",
+}
+
+
+def no_local(hw) -> str:
+    """Why this machine gets no local model ("no_gpu", "small", "old_card", "old_driver"), or "" when it does: a
+    Linux PC without an NVIDIA card (AMD and processor-only included), with one of 4 GB or less, one older than
+    llama.cpp's CUDA build supports, or a driver too old for that build. Apple silicon, DGX Spark and Jetson,
+    which share their memory with the GPU, are not affected; Linux arm64 cards are taken as they are."""
+    if hw.os != "linux" or hw.unified:
+        return ""
+    if hw.gpu != "nvidia":
+        return "no_gpu"
+    if hw.vram_gb <= SMALL_GPU_GB:
+        return "small"
+    if 0 < hw.compute_cap < MIN_COMPUTE_CAP:
+        return "old_card"
+    if hw.arch in ("x86_64", "amd64") and hw.cuda < CUDA_FOR_LLAMA:
+        return "old_driver"
+    return ""
+
+
+def vram_tier(vram_gb: float) -> dict:
+    """The class of a discrete NVIDIA card's memory (NVIDIA_TIERS)."""
+    return dict(next(tier for tier in reversed(NVIDIA_TIERS) if vram_gb >= tier["min_gb"]))
 
 
 def ram_tier(ram_gb: float) -> dict:
@@ -268,6 +346,19 @@ def _nvidia(run) -> list[dict]:
     return gpus
 
 
+def _driver(run) -> float:
+    """The NVIDIA driver's version as major.minor (570.26), which nvidia-smi always reports; 0 when not read."""
+    out = run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]) or ""
+    match = re.match(r"\s*(\d+)\.(\d+)", out)
+    return float(f"{match.group(1)}.{match.group(2)}") if match else 0.0
+
+
+def cuda_for(driver: float) -> float:
+    """The newest CUDA version a driver runs, 0 when its version is not known. Only whether it reaches
+    CUDA_FOR_LLAMA matters."""
+    return next(cuda for least, cuda in CUDA_DRIVERS if driver >= least) if driver else 0.0
+
+
 def _amd(run) -> tuple[str, float, float] | None:
     out = run(["rocm-smi", "--showmeminfo", "vram", "--json"])
     try:
@@ -357,6 +448,24 @@ def discrete(hw) -> bool:
     return get("gpu", "none") in ("nvidia", "amd") and not get("unified", False)
 
 
+def llama_gpu(hw) -> bool:
+    """Whether llama.cpp runs a model's GPU part on the GPU here. On Linux x64 with a discrete NVIDIA card that
+    takes llama.cpp's CUDA build, so a driver new enough for it (CUDA_FOR_LLAMA) that has not failed with it; the
+    CPU build serves everywhere else on Linux. Apple silicon (Metal), DGX Spark, Jetson and AMD are taken as on
+    their GPU, as before; without a GPU nothing is."""
+    if hw.gpu == "nvidia" and not hw.unified and hw.arch in ("x86_64", "amd64"):
+        return hw.cuda >= CUDA_FOR_LLAMA and not hw.cuda_failed
+    return hw.gpu != "none"
+
+
+def on_cpu(hw: Hardware) -> Hardware:
+    """The machine as a model sees it that runs on the processor: system memory for all of it, at the memory's
+    speed, and no GPU (so no experts kept apart in RAM either)."""
+    return dataclasses.replace(hw, gpu="none", unified=False, vram_gb=0.0, gpu_limit_gb=0.0, gpus=0,
+                               budget_gb=cpu_budget(hw.ram_gb), bandwidth_gbs=hw.ram_bandwidth_gbs,
+                               gen_factor=1.0, read_k=0.0)
+
+
 def gpu_free_gb(hw, *, run: Callable[[list[str]], str | None] | None = None) -> float | None:
     """GiB of graphics memory free right now on a discrete GPU, summed over the cards a model is split across as its
     budget is (detect), or None: on shared memory, without a GPU, or where it cannot be read."""
@@ -419,6 +528,8 @@ def detect(sandbox_memory_gb: float = 1, *, run: Callable[[list[str]], str | Non
         names = [g["name"] for g in gpus]
         hw.gpu, hw.chip, hw.gpus = "nvidia", names[0] if len(set(names)) == 1 else " + ".join(names), len(gpus)
         hw.compute_cap = min(g["cap"] for g in gpus)
+        hw.driver = _driver(run)
+        hw.cuda = cuda_for(hw.driver)
         hw.bandwidth_gbs = min(nvidia_bandwidth(name) for name in names)
         if any(marker in name for name in names for marker in NVIDIA_UNIFIED) or any(g["total"] is None for g in gpus):
             # DGX Spark / GB10, Jetson: one pool of memory for the OS, the sandbox and the model.

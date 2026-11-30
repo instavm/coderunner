@@ -75,6 +75,9 @@ def cmd_setup(args, config: Config) -> int:
         return 0
     result = manager.setup(config, model_id=args.model, runtime=args.runtime, accept_license=args.accept_license,
                            progress=print)
+    if result.get("declined"):
+        print(result["error"])               # no local model on this machine: the reason and what works instead
+        return 1
     _print(result)
     if not result.get("ok"):
         return 1

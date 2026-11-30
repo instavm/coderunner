@@ -39,6 +39,14 @@ SLOW_COST = 0.25
 VISION_BONUS = 0.1
 UNKNOWN_ABILITY = -3.0          # no published scores: after every model that has some
 EMBED_CTX = 8192
+LLAMA_RUNTIMES = ("llama.cpp", "judge", "driver", "voice")     # what runs on llama.cpp's own build
+
+
+def where(hw: Hardware, runtime: str | None) -> Hardware:
+    """The machine as a model on this runtime has it: llama.cpp's build runs on the processor where it cannot use
+    the GPU (hardware.llama_gpu: a Linux PC whose NVIDIA driver is too old for its CUDA build), so its models are
+    sized and timed for system memory there, GPU part included."""
+    return hardware.on_cpu(hw) if runtime in LLAMA_RUNTIMES and hw.gpu != "none" and not hardware.llama_gpu(hw) else hw
 
 
 def kv_gib(entry: dict, ctx: int) -> float:
@@ -63,6 +71,8 @@ def _good_ceiling(budget_gb: float) -> float:
 
 
 def estimate(entry: dict, hw: Hardware, ctx: int = 32768, runtime: str | None = None) -> dict:
+    cpu = where(hw, runtime) is not hw
+    hw = where(hw, runtime)
     art = catalog.artifact(entry, runtime) or {}
     weights = art.get("size_gb", 0.0)
     mmproj = art.get("mmproj_gb", 0.0) if catalog.needs_mmproj(entry, runtime) else 0.0
@@ -93,6 +103,8 @@ def estimate(entry: dict, hw: Hardware, ctx: int = 32768, runtime: str | None = 
                       "tok_s": round(tok_s, 1), "ctx": ctx, "offload": True}
     result["read_tok_s"] = round(read_tok_s, 1)
     result["step_s"] = round(step_seconds(read_tok_s, tok_s), 1)
+    if cpu:
+        result["cpu"] = True            # on the processor, though the machine has a GPU (where)
     return result
 
 
@@ -147,6 +159,7 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
             est = at_target
     decision, why, link = licenses.check(entry, config)
     vision = catalog.has_vision(entry, runtime)
+    budget = where(hw, runtime).budget_gb
     reasons = []
     if est["fit"] == "no" and vision:
         # Without its vision projector the model may still fit (8 GB machines): text only, but usable.
@@ -156,10 +169,13 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
             est, vision = text, False
             reasons.append("text only: the vision projector does not fit")
     if est["fit"] == "no":
-        reasons.append(f"needs {est['need_gb']:.1f} GB but the budget is {hw.budget_gb:.1f} GB")
+        reasons.append(f"needs {est['need_gb']:.1f} GB but the budget is {budget:.1f} GB")
     else:
         reasons.append(f"{'fits' if est['fit'] == 'good' else 'tight fit'}: {est['need_gb']:.1f} of "
-                       f"{hw.budget_gb:.1f} GB at {est['ctx'] // 1024}K context")
+                       f"{budget:.1f} GB at {est['ctx'] // 1024}K context")
+        if est.get("cpu"):
+            reasons.append("on the processor: " + ("llama.cpp's GPU build did not work here" if hw.cuda_failed
+                                                   else "the NVIDIA driver is too old for llama.cpp's GPU build"))
         if est.get("offload"):
             reasons.append(f"experts in system RAM ({est['ram_gb']:.0f} GB)")
     reasons.append(f"~{est['tok_s']:.0f} tok/s, reads ~{est['read_tok_s']:.0f} tok/s, "
@@ -264,11 +280,21 @@ def _order_by_rank(c: dict) -> tuple:
 
 
 def tier_default_first(hw: Hardware, ranked: list[dict]) -> list[dict]:
-    """Viable chat candidates, best first, with the Apple RAM tier's own default moved to the front when it
-    fits well (else when it fits at all), unless this machine has measured sample-task results that put
+    """Viable chat candidates, best first, with the Apple RAM tier's (or NVIDIA card class's) own default moved to
+    the front when it fits well (else when it fits at all), unless this machine has measured sample-task results that put
     another model ahead: those still decide. manager._ranked sorts again after adding other runtimes and
     discovered models, so it calls this too, or the 8 GB default lost to a better-fitting Bonsai 2 4B."""
-    if not (hw.gpu == "apple" and hw.ram_gb > 0) or any(c.get("tasks") for c in ranked):
+    if any(c.get("tasks") for c in ranked):
+        return ranked
+    if hw.gpu == "nvidia" and hardware.discrete(hw) and hardware.llama_gpu(hw):
+        # A discrete NVIDIA card's class names its default too (hardware.NVIDIA_TIERS): moved first only wholly on
+        # the card, on llama.cpp's GPU build, with room for an agent's context; a tight fit is accepted for it.
+        wanted = hardware.vram_tier(hw.vram_gb).get("default_chat") or ()
+        choices = [c for c in ranked if c["id"] in wanted and c.get("ok", True) and c.get("runtime") == "llama.cpp"
+                   and not c.get("offload") and not c.get("cpu") and c["ctx"] >= MIN_AGENT_CTX]
+        pick = min(choices, key=lambda c: (c["fit"] != "good", -c["ctx"], wanted.index(c["id"])), default=None)
+        return ranked if pick is None else [pick] + [c for c in ranked if c is not pick]
+    if not (hw.gpu == "apple" and hw.ram_gb > 0):
         return ranked
     tier = hardware.ram_tier(hw.ram_gb)
     wanted = tier.get("default_chat") or ()

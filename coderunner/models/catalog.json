@@ -483,6 +483,48 @@
       "verified": "2026-11-26"
     },
     {
+      "id": "qwen3.8-27b-q8",
+      "family": "qwen3.8",
+      "roles": [
+        "chat",
+        "vision"
+      ],
+      "rank": 2.15,
+      "params_b": 27.8,
+      "active_params_b": 27.8,
+      "arch": {
+        "full_attn_layers": 16,
+        "kv_heads": 4,
+        "head_dim": 256
+      },
+      "ctx_max": 262144,
+      "license": {
+        "spdx": "apache-2.0",
+        "base_repo": "Qwen/Qwen3.8-27B",
+        "link": "https://huggingface.co/Qwen/Qwen3.8-27B",
+        "commercial": true
+      },
+      "artifacts": {
+        "gguf": {
+          "repo": "ggml-org/Qwen3.8-27B-GGUF",
+          "quant": "Q8_0",
+          "file": "Qwen3.8-27B-Q8_0.gguf",
+          "sha256": "6bc9e7220d8400574fd62df25f04a961cb5cbb0d766cf0118c21c36c0059c35a",
+          "bytes": 28595763840,
+          "size_gb": 28.6,
+          "mmproj": "mmproj-Qwen3.8-27B-Q8_0.gguf",
+          "mmproj_sha256": "2e968a6af97ce35d8971890b257b9b7edabf20ad91450501fa53162a19ee33eb",
+          "mmproj_gb": 0.63,
+          "bits": 8.2,
+          "gpu": [
+            "nvidia"
+          ]
+        }
+      },
+      "notes": "Qwen3.8 27B at 8 bits (Q8_0, 28.6 GB) for 48 GB of NVIDIA graphics memory: the full model's scores, wholly on the cards.",
+      "verified": "2026-11-30"
+    },
+    {
       "id": "bonsai-2.5-27b",
       "family": "qwen3.8",
       "roles": [

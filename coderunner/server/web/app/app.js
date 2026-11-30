@@ -2677,6 +2677,16 @@ function renderPlan(plan, problem) {
   if (speed) tile(`~${Math.round(speed.step_s)} s`, speed.measured ? "Per step, measured" : "Per step, estimated",
                   "How long each step of a task takes here");
   card.appendChild(tiles);
+  if (!plan.model && plan.declined) {
+    // No local model on this machine (no graphics card that runs one well): say why in a line, then the two ways
+    // that work anywhere.
+    card.appendChild(el("p", "setup-note", plan.declined_reason));
+    const row = el("div", "row");
+    row.append(setupButton("Use your own server", () => renderServerSetup(plan)),
+               setupButton("Use Claude with your key", () => renderRemoteSetup(plan)));
+    card.appendChild(row);
+    return;
+  }
   if (!plan.model) {
     const msg = hw.ram_gb && hw.ram_gb <= 8
       ? `With ${hw.ram_gb} GB of memory and current apps open, a local model is too tight right now. You can connect your own model server or use Claude with your API key.`

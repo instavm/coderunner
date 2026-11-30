@@ -213,6 +213,17 @@ class SetupJobTests(unittest.TestCase):
                 mock.patch.object(hardware, "gpu_free_gb", return_value=6.0):
             self.assertEqual(job.plan()["memory"], {"need_gb": 8.1, "free_gb": 6.0, "short": True, "graphics": True})
 
+    def test_a_machine_without_a_usable_graphics_card_is_told_why_and_offered_nothing_to_download(self):
+        declined = {"hardware": {"chip": "AMD Ryzen 9 7950X", "ram_gb": 32.0, "gpu": "none", "os": "linux"},
+                    "model": None, "alternatives": [], "presets": [], "embedding": None, "decision": None,
+                    "notes": ["This computer has no graphics card that can run a local model."], "declined": "no_gpu"}
+        with mock.patch.object(manager, "downloads", return_value=[]):
+            job = SetupJob(self.svc.config, plan=lambda config: declined, voice=False)
+            with mock.patch("coderunner.models.coreml.supported", return_value=False):
+                shown = job.plan()
+        self.assertEqual((shown["model"], shown["downloads"], shown["declined"], shown["declined_reason"]),
+                         (None, [], "no_gpu", "This computer has no graphics card that can run a local model."))
+
     def test_a_pc_is_called_this_computer_and_a_mac_this_mac(self):
         presets = [{"key": key, "label": key.title(), "summary": "", "model": "qwen3.5-9b"} for key in ("balanced", "smartest")]
         for os_name, shown, label in (("linux", "linux", "Best for this computer"), ("darwin", "mac", "Best for this Mac")):

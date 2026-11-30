@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -23,6 +24,7 @@ import httpx
 
 from ..core import paths
 from . import catalog
+from . import hardware
 from .hardware import Hardware
 from .hub import Hub
 
@@ -528,8 +530,101 @@ LLAMA_BUILDS = {  # (os, arch) -> (asset, sha256)
 }
 
 
+# llama.cpp's CUDA build for Linux x64 and the CUDA libraries it links against (libcudart, libcublas and libcublasLt
+# 12; libcuda itself comes with the NVIDIA driver). The release packs the libraries in an archive of their own, to be
+# unpacked next to llama-server, where the build looks for them ($ORIGIN). Built with CUDA 12.8, so it needs a driver
+# that runs 12.8 (hardware.CUDA_FOR_LLAMA). (os, arch) -> [(file, sha256, bytes)], from the release's own digests.
+LLAMA_CUDA = {
+    ("linux", "x86_64"): [
+        (f"llama-{LLAMA_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+         "a264116d76b2bf41fdd4ff636fe1218f6dba2167faf2a164016ff48e38b0132a", 220351062),
+        (f"cudart-llama-{LLAMA_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+         "24c0d70f7616fc35707636c6ddb1a2cf5bc5ae569f6d41125fccc22ac7d6c008", 594379015),
+    ],
+}
+LLAMA_CPU_GB = 0.03                 # llama.cpp's other builds, about 20-40 MB
+
+
 def llama_dir() -> pathlib.Path:
     return paths.assistant_dir() / "runtimes" / f"llama-{LLAMA_RELEASE}"
+
+
+def llama_cuda_dir() -> pathlib.Path:
+    return paths.assistant_dir() / "runtimes" / f"llama-{LLAMA_RELEASE}-cuda"
+
+
+def _cuda_record() -> pathlib.Path:
+    return paths.assistant_dir() / "runtimes" / "llama-cuda.json"
+
+
+def llama_cuda_build(hw: Hardware | None) -> list | None:
+    """The CUDA build's files for this machine, where it can run them (hardware.llama_gpu); None elsewhere."""
+    if hw is None or hw.gpu != "nvidia" or hw.unified:
+        return None
+    files = LLAMA_CUDA.get((hw.os, hw.arch.replace("amd64", "x86_64")))
+    return files if files and hardware.llama_gpu(hw) else None
+
+
+def cuda_given_up(hw: Hardware | None = None) -> bool:
+    """Whether llama.cpp's CUDA build failed on this machine's GPU (give_up_cuda): for this release and this driver;
+    a newer driver or release tries it again."""
+    try:
+        record = json.loads(_cuda_record().read_text())
+    except (OSError, ValueError):
+        return False
+    return record.get("release") == LLAMA_RELEASE and (hw is None or hw.driver <= float(record.get("driver") or 0))
+
+
+def cuda_note(hw: Hardware | None) -> str:
+    """Why llama.cpp runs on the processor of a PC with an NVIDIA card it could run on, or "" where it does not."""
+    if hw is None or hw.gpu != "nvidia" or hw.unified or (hw.os, hw.arch.replace("amd64", "x86_64")) not in LLAMA_CUDA:
+        return ""
+    if cuda_given_up(hw) or hw.cuda_failed:
+        return "llama.cpp's CUDA build did not work on this graphics card, so its build for the processor is used"
+    if hw.cuda < hardware.CUDA_FOR_LLAMA:
+        return ("the NVIDIA driver is older than llama.cpp's CUDA build needs (driver 570 or later), so its build "
+                "for the processor is used")
+    return ""
+
+
+def _fetch_checked(url: str, archive: pathlib.Path, sha256: str, progress: Progress | None) -> None:
+    import hashlib
+    if progress:
+        progress(f"downloading {archive.name}")
+    digest = hashlib.sha256()
+    with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=300)) as response:
+        response.raise_for_status()
+        with open(archive, "wb") as handle:
+            for chunk in response.iter_bytes(1 << 20):
+                digest.update(chunk)
+                handle.write(chunk)
+    if digest.hexdigest() != sha256:
+        archive.unlink()
+        raise RuntimeError(f"{archive.name} does not match its published checksum")
+
+
+def install_llama_cuda(progress: Progress | None = None, *, files: list, target: pathlib.Path | None = None) -> pathlib.Path:
+    """Download and checksum-verify llama.cpp's CUDA build and its CUDA libraries, the libraries beside
+    llama-server, into assistant_dir()/runtimes/llama-<release>-cuda."""
+    import tarfile
+
+    dest = target or llama_cuda_dir()
+    shutil.rmtree(dest, ignore_errors=True)         # half of one from an interrupted run
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, sha256, _size in files:
+        archive = dest / name
+        _fetch_checked(f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE}/{name}", archive,
+                       sha256, progress)
+        with tarfile.open(archive) as tar:
+            extract_safely(tar, dest)
+        archive.unlink()
+    servers = sorted(dest.glob("**/llama-server"))
+    if not servers:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RuntimeError("llama.cpp's CUDA build has no llama-server")
+    for lib in [path for path in dest.glob("cudart-*/*") if path.is_file()]:
+        lib.replace(servers[0].parent / lib.name)
+    return dest
 
 
 def llama_build_for_host() -> tuple[str, str] | None:
@@ -543,7 +638,6 @@ def install_llama_release(progress: Progress | None = None, *, release: str | No
                           builds: dict | None = None, build: tuple[str, str] | None = None,
                           target: pathlib.Path | None = None) -> pathlib.Path:
     """Download and checksum-verify llama.cpp's pinned release archive into assistant_dir()/runtimes."""
-    import hashlib
     import tarfile
 
     rel = release or LLAMA_RELEASE
@@ -561,22 +655,17 @@ def install_llama_release(progress: Progress | None = None, *, release: str | No
     dest = target or (paths.assistant_dir() / "runtimes" / f"llama-{rel}")
     dest.mkdir(parents=True, exist_ok=True)
     archive = dest / name
-    if progress:
-        progress(f"downloading {name}")
-    digest = hashlib.sha256()
-    with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(30, read=300)) as response:
-        response.raise_for_status()
-        with open(archive, "wb") as handle:
-            for chunk in response.iter_bytes(1 << 20):
-                digest.update(chunk)
-                handle.write(chunk)
-    if digest.hexdigest() != sha256:
-        archive.unlink()
-        raise RuntimeError(f"{name} does not match its published checksum")
+    _fetch_checked(url, archive, sha256, progress)
     with tarfile.open(archive) as tar:
         extract_safely(tar, dest)
     archive.unlink()
     return dest
+
+
+# What llama.cpp's CUDA build logs when it cannot use the GPU (ggml-backend-reg.cpp, ggml-cuda.cu).
+GPU_ERROR = re.compile(r"failed to load \S*ggml-cuda|failed to initialize CUDA|CUDA error|"
+                      r"no kernel image is available|CUDA driver version is insufficient|"
+                      r"no CUDA-capable device")
 
 
 class LlamaCppRuntime(Runtime):
@@ -594,9 +683,13 @@ class LlamaCppRuntime(Runtime):
         self.state_path = self.root / "llama.cpp.json"
 
     def binary(self) -> str | None:
-        # Prefer the pinned managed build over PATH. Homebrew's llama-server is often older than
-        # LLAMA_RELEASE and cannot load LFM3 (unknown architecture: 'lfm3').
-        managed = list((paths.assistant_dir() / "runtimes").glob("llama-b*/**/llama-server"))
+        # Prefer the pinned managed build over PATH, its CUDA build first where it is here and has not failed.
+        # Homebrew's llama-server is often older than LLAMA_RELEASE and cannot load LFM3 (unknown architecture).
+        cuda = self._cuda_binary()
+        if cuda:
+            return cuda
+        managed = [path for path in (paths.assistant_dir() / "runtimes").glob("llama-b*/**/llama-server")
+                   if llama_cuda_dir() not in path.parents]
         pinned = [path for path in managed if f"llama-{LLAMA_RELEASE}" in path.parts]
         if pinned:
             return str(sorted(pinned)[-1])
@@ -612,8 +705,34 @@ class LlamaCppRuntime(Runtime):
         return llama_build_for_host() is not None
 
     def own_build(self) -> bool:
-        """Whether a build CodeRunner installed (assistant_dir()/runtimes/llama-b*) is here, not only one on PATH."""
+        """Whether the build CodeRunner installs here (assistant_dir()/runtimes/llama-b*) is here, not only one on
+        PATH: the CUDA build where this machine takes it, so a home with the processor's build gets it at its next
+        setup or model switch (ensure_build)."""
+        if self.cuda_files():
+            return self._cuda_binary() is not None
         return any((paths.assistant_dir() / "runtimes").glob("llama-b*/**/llama-server"))
+
+    def _cuda_binary(self) -> str | None:
+        if cuda_given_up():
+            return None
+        found = sorted(llama_cuda_dir().glob("**/llama-server"))
+        return str(found[-1]) if found else None
+
+    def _machine(self) -> Hardware | None:
+        """The machine this runtime serves: as given, else detected once, on Linux only (CUDA is Linux's here)."""
+        if self.hw is None and sys.platform == "linux" and not hasattr(self, "_detected"):
+            self._detected = hardware.detect(config=self.config)
+        return self.hw or getattr(self, "_detected", None)
+
+    def cuda_files(self) -> list | None:
+        """llama.cpp's CUDA build files where this machine runs them and it has not failed here; else None."""
+        hw = self._machine()
+        return None if hw is None or cuda_given_up(hw) else llama_cuda_build(hw)
+
+    def build_gb(self) -> float:
+        """Decimal GB setup fetches for llama.cpp's build here (the CUDA build with its libraries: 0.81 GB)."""
+        files = self.cuda_files()
+        return round(sum(size for _, _, size in files) / 1e9, 2) if files else LLAMA_CPU_GB
 
     def ensure_build(self, progress: Progress | None = None) -> None:
         """Install the pinned, checksum-verified build unless CodeRunner has one. A Homebrew llama-server on PATH
@@ -754,10 +873,42 @@ class LlamaCppRuntime(Runtime):
         return active["alias"]
 
     def install(self, progress: Progress | None = None) -> None:
-        """llama.cpp's official build (pinned, checksum-checked)."""
-        install_llama_release(progress)
+        """llama.cpp's official build (pinned, checksum-checked): the CUDA build where this machine runs it."""
+        files = self.cuda_files()
+        if files:
+            install_llama_cuda(progress, files=files)
+        else:
+            note = cuda_note(self._machine())
+            if note and progress:
+                progress(note)
+            install_llama_release(progress)
         if not self.binary():
             raise RuntimeError("llama.cpp's build has no llama-server")
+
+    def gpu_error(self) -> str | None:
+        """What stopped llama.cpp's CUDA build from using the GPU in its latest start (it could not load its CUDA
+        libraries, the driver turned it away, no kernel for this card), from the server's log; None when it is not
+        the CUDA build or nothing like that was logged. Running short of graphics memory is not one."""
+        binary = self.binary()
+        if not binary or llama_cuda_dir() not in pathlib.Path(binary).parents:
+            return None
+        try:
+            with open(paths.assistant_dir() / "logs" / "llama-server.log", "rb") as log:
+                log.seek(getattr(self, "_log_from", 0))
+                text = log.read().decode(errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            if GPU_ERROR.search(line) and "out of memory" not in line:
+                return line.strip()[:200]
+        return None
+
+    def give_up_cuda(self, reason: str) -> None:
+        """Keep llama.cpp on its build for the processor here until the driver or the release changes."""
+        hw = self._machine()
+        _cuda_record().parent.mkdir(parents=True, exist_ok=True)
+        _cuda_record().write_text(json.dumps({"release": LLAMA_RELEASE, "driver": hw.driver if hw else 0.0,
+                                              "reason": reason}))
 
     def command(self, active: dict) -> list[str]:
         cmd = [self.binary() or "llama-server", "-m", active["model"]]
@@ -802,8 +953,10 @@ class LlamaCppRuntime(Runtime):
         active = self._state().get("active")
         if not active:
             raise RuntimeError("No llama.cpp model is configured; run setup first")
+        log = paths.assistant_dir() / "logs" / "llama-server.log"
+        self._log_from = log.stat().st_size if log.exists() else 0      # what this start logs, for gpu_error
         proc = _launch("llama-server", "llama-server", self.command(active))
-        _wait_ready(self.running, proc, timeout, "llama-server", str(paths.assistant_dir() / "logs" / "llama-server.log"))
+        _wait_ready(self.running, proc, timeout, "llama-server", str(log))
 
     def stop(self) -> None:
         _terminate("llama-server", "llama-server")

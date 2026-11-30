@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -71,9 +72,16 @@ class TempHome(unittest.TestCase):
 
 
 def fake_run(outputs):
+    """Answers by the whole command where `outputs` has it, else by the program's name (sysctl: by its key)."""
     def run(cmd):
+        if " ".join(cmd) in outputs:
+            return outputs[" ".join(cmd)]
         return outputs.get(cmd[0] if cmd[0] != "sysctl" else cmd[-1])
     return run
+
+
+DRIVER = "nvidia-smi --query-gpu=driver_version --format=csv,noheader"     # its version says what CUDA it runs
+NEW_DRIVER, OLD_DRIVER = "580.95.05\n", "535.183.01\n"                     # CUDA 13 and CUDA 12.2
 
 
 def apple(ram_gb, chip="Apple M3 Pro", wired_mb=0, sandbox=4):
@@ -82,7 +90,9 @@ def apple(ram_gb, chip="Apple M3 Pro", wired_mb=0, sandbox=4):
     return hardware.detect(sandbox, run=run, system="Darwin", machine="arm64")
 
 
-def linux(ram_gb, outputs=None, wsl=False):
+def linux(ram_gb, outputs=None, wsl=False, driver=NEW_DRIVER):
+    """A Linux PC; with an NVIDIA card (outputs["nvidia-smi"]) its driver is a current one unless `driver` says."""
+    outputs = {**({DRIVER: driver} if "nvidia-smi" in (outputs or {}) else {}), **(outputs or {})}
     files = {"/proc/meminfo": f"MemTotal:       {int(ram_gb * 1024 * 1024)} kB\n",
              "/proc/version": "Linux version 6.6.87.2-microsoft-standard-WSL2" if wsl else "Linux version 6.8.0-generic",
              "/proc/cpuinfo": "model name\t: AMD Ryzen 9 7950X\n"}
@@ -90,9 +100,9 @@ def linux(ram_gb, outputs=None, wsl=False):
                            system="Linux", machine="x86_64")
 
 
-def nvidia(vram_gb, free_gb=None, name="NVIDIA GeForce RTX 4090"):
+def nvidia(vram_gb, free_gb=None, name="NVIDIA GeForce RTX 4090", ram_gb=64, driver=NEW_DRIVER):
     free = free_gb if free_gb is not None else vram_gb - 0.5
-    return linux(64, {"nvidia-smi": f"{name}, {int(vram_gb * 1024)}, {int(free * 1024)}\n"})
+    return linux(ram_gb, {"nvidia-smi": f"{name}, {int(vram_gb * 1024)}, {int(free * 1024)}\n"}, driver=driver)
 
 
 # ---- hardware -----------------------------------------------------------------
@@ -331,22 +341,25 @@ class FitTests(TempHome):
         rtx4070 = nvidia(12, name="NVIDIA GeForce RTX 4070")
         picks12 = fit.recommend(rtx4070, cfg, runtime="llama.cpp")
         self.assertSensible(picks12)
-        # With 64 GB of RAM, a mixture-of-experts model keeps its experts in system RAM (llama.cpp --cpu-moe).
-        self.assertEqual((picks12[0]["id"], picks12[0]["offload"]), ("inkling-2-mini", True))
-        self.assertIn("experts in system RAM", " ".join(picks12[0]["reasons"]))
-        self.assertLess(picks12[0]["need_gb"], rtx4070.budget_gb)
-        self.assertGreater(picks12[0]["tok_s"], fit.MIN_TOK_S)
+        # The 12 GB class's own default leads, wholly on the card (hardware.NVIDIA_TIERS).
+        self.assertEqual((picks12[0]["id"], picks12[0].get("offload")), ("inkling-2-mini-2bit", None))
+        # With 64 GB of RAM, a mixture-of-experts model can keep its experts in system RAM (llama.cpp --cpu-moe).
+        moe = next(c for c in picks12 if c["id"] == "inkling-2-mini")
+        self.assertTrue(moe["offload"])
+        self.assertIn("experts in system RAM", " ".join(moe["reasons"]))
+        self.assertLess(moe["need_gb"], rtx4070.budget_gb)
+        self.assertGreater(moe["tok_s"], fit.MIN_TOK_S)
         # Ollama cannot place experts in RAM, and a machine without spare RAM cannot either.
         self.assertEqual(fit.recommend(rtx4070, cfg, runtime="ollama")[0]["id"], "qwen3.5-9b")
         small = linux(16, {"nvidia-smi": "NVIDIA GeForce RTX 4070, 12288, 11776\n"})
-        self.assertEqual(fit.recommend(small, cfg, runtime="llama.cpp")[0]["id"], "qwen3.5-9b")
+        self.assertFalse(any(c.get("offload") for c in fit.recommend(small, cfg, runtime="llama.cpp")
+                             if c["id"] == "inkling-2-mini"))
         spark = linux(128, {"nvidia-smi": "NVIDIA GB10, [N/A], [N/A], 12.1\n"})
         self.assertFalse(any(c.get("offload") for c in fit.recommend(spark, cfg, runtime="llama.cpp")))
-        # On 24 GB, Qwen3.8-27B fits only tightly, so Bonsai 2.5 / 9B that fit well come first.
+        # On 24 GB Qwen3.8-27B at 4 bits fits only tightly, and as the class's default it leads all the same.
         picks24 = fit.recommend(nvidia(24), cfg, runtime="llama.cpp")
         self.assertSensible(picks24)
-        self.assertIn(picks24[0]["id"], ("bonsai-2.5-27b", "qwen3.5-9b"))
-        self.assertEqual(next(c for c in picks24 if c["id"] == "qwen3.8-27b")["fit"], "tight")
+        self.assertEqual((picks24[0]["id"], picks24[0]["fit"], picks24[0]["ctx"]), ("qwen3.8-27b", "tight", 32768))
 
     def test_eight_gb_macs_run_a_compact_model(self):
         for chip in ("Apple M1", "Apple M3"):
@@ -591,13 +604,16 @@ class HubTests(TempHome):
         self.assertEqual((two["ok"], two.get("offload"), two["vision"], two["ctx"], two["fit"]),
                          (True, None, True, 32768, "tight"))
         self.assertTrue(four.get("offload"))
-        # An 8 GB card with 16 GB of RAM runs it with its experts in RAM, and the plan picks it there.
-        eight = linux(16, {"nvidia-smi": "NVIDIA GeForce RTX 4060, 8188, 7680\n"})
+        # It is the 12 GB card's own default: the plan picks it there, on llama.cpp beside Ollama.
         with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
                 mock.patch.object(manager, "_prism", return_value=None), \
                 mock.patch.object(manager, "_llama", return_value=FakeLlama()):
-            picked = manager.plan(cfg, hw=eight)["model"]
-        self.assertEqual((picked["id"], picked["runtime"], picked["offload"]), ("inkling-2-mini-2bit", "llama.cpp", True))
+            picked = manager.plan(cfg, hw=linux(16, {"nvidia-smi": "NVIDIA GeForce RTX 4070, 12282, 11776\n"}))["model"]
+        self.assertEqual((picked["id"], picked["runtime"], picked.get("offload")), ("inkling-2-mini-2bit", "llama.cpp", None))
+        # It is set up with the same reasoning settings as the 4-bit build: none of its own on the server (the agent
+        # finds Inkling's template and sends one steady low effort, agent.steady_effort).
+        self.assertFalse(any("reasoning" in arg for arg in art["server_args"]))
+        self.assertNotIn("server_args", catalog.get("inkling-2-mini")["artifacts"]["gguf"])
         # Offered on NVIDIA cards only: on a 24 GB M4 Mac it would tie with Bonsai 2.5 27B and take its place.
         self.assertFalse(fit.candidate(entry, apple(24, "Apple M4"), cfg, "chat", "llama.cpp")["ok"])
         fetched = []
@@ -1326,12 +1342,15 @@ class ManagerTests(TempHome):
         self.assertEqual(manager.plan(cfg, hw=spark, runtime=FakeRuntime())["hardware"]["nodes"], 2)
 
     def test_experts_in_ram_run_on_llama_cpp_next_to_ollama(self):
-        rtx4070 = nvidia(12, name="NVIDIA GeForce RTX 4070")
+        # A 12 GB card with 9 GB free: the class's 2-bit default no longer fits wholly on it.
+        rtx4070 = nvidia(12, free_gb=9, name="NVIDIA GeForce RTX 4070")
+        # Where llama.cpp can be neither found nor installed, the plan says what it would allow.
         with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
                 mock.patch.object(manager, "_prism", return_value=None), \
-                mock.patch.object(runtimes.LlamaCppRuntime, "available", return_value=False):
+                mock.patch.object(runtimes.LlamaCppRuntime, "available", return_value=False), \
+                mock.patch.object(runtimes.LlamaCppRuntime, "can_install", return_value=False):
             result = manager.plan(self.config(), hw=rtx4070)
-            self.assertEqual(result["model"]["id"], "qwen3.5-9b")
+            self.assertEqual(result["model"]["runtime"], "ollama")
             self.assertIn("inkling-2-mini would rank higher but needs llama.cpp", " ".join(result["notes"]))
             with mock.patch.object(manager, "WORTH_A_NOTE", 0.0):
                 result = manager.plan(self.config(), hw=rtx4070)
@@ -1787,16 +1806,205 @@ class OwnRuntimeTests(TempHome):
 
 
 class NoGpuTests(TempHome):
-    def test_a_machine_without_a_gpu_is_told_models_will_be_slow_before_it_downloads_one(self):
-        notes = manager.plan(self.config(), hw=linux(32), runtime=FakeRuntime())["notes"]
-        self.assertRegex(" ".join(notes), r"No GPU was found here \(AMD Ryzen 9 7950X\), so models run on the processor, "
-                                          r"slowly: about \d+ tokens a second and \d+ s a step with ")
+    def test_a_mac_without_apple_silicon_is_told_models_will_be_slow_before_it_downloads_one(self):
+        intel = hardware.detect(4, run=fake_run({"machdep.cpu.brand_string": "Intel(R) Core(TM) i7-9750H\n",
+                                                 "hw.memsize": f"{32 * GiB}\n"}), system="Darwin", machine="x86_64")
+        notes = manager.plan(self.config(), hw=intel, runtime=FakeRuntime())["notes"]
+        self.assertRegex(" ".join(notes), r"No GPU was found here \(Intel\(R\) Core\(TM\) i7-9750H\), so models run on "
+                                          r"the processor, slowly: about \d+ tokens a second and \d+ s a step with ")
         said = []
-        manager.setup(self.config(), runtime=FakeRuntime(), hw=linux(32), progress=said.append, embedding=False,
+        manager.setup(self.config(), runtime=FakeRuntime(), hw=intel, progress=said.append, embedding=False,
                       decision=False, smoke=fake_smoke({}), measure=False)
         self.assertTrue(said[0].startswith("warning: No GPU was found here"), said[:1])
         for hw in (apple(18), nvidia(24)):
             self.assertNotIn("No GPU", " ".join(manager.plan(self.config(), hw=hw, runtime=FakeRuntime())["notes"]))
+
+    def test_linux_without_a_usable_nvidia_card_gets_no_local_model(self):
+        amd = linux(32, {"rocm-smi": json.dumps({"card0": {"VRAM Total Memory (B)": str(16 * GiB),
+                                                           "VRAM Total Used Memory (B)": str(GiB)}})})
+        machines = {"no_gpu": linux(32), "small": nvidia(4, name="NVIDIA GeForce GTX 1650", ram_gb=32),
+                    "old_card": linux(32, {"nvidia-smi": "NVIDIA GeForce GTX 780, 3072, 2560, 3.5\n"
+                                           .replace("3072, 2560", "6144, 5632")}),
+                    "old_driver": nvidia(12, ram_gb=32, driver=OLD_DRIVER)}
+        self.assertEqual(hardware.no_local(amd), "no_gpu")                     # AMD is not run here
+        for code, hw in machines.items():
+            with self.subTest(code):
+                self.assertEqual(hardware.no_local(hw), code)
+                planned = manager.plan(self.config(), hw=hw, runtime=FakeRuntime())
+                self.assertEqual((planned["model"], planned["embedding"], planned["declined"], planned["notes"]),
+                                 (None, None, code, [hardware.NO_LOCAL[code]]))
+                self.assertEqual(manager.downloads(self.config(), planned, hw), [])
+                rt = FakeRuntime()
+                done = manager.setup(self.config(), runtime=rt, hw=hw, progress=lambda m: None, smoke=fake_smoke({}))
+                self.assertEqual((done["ok"], done["declined"], rt.pulled), (False, code, []))
+                self.assertIn("`coderunner claude on`", done["error"])
+                self.assertIn("own model server in the app (`coderunner app`)", done["error"])
+        self.assertIn("driver 570", hardware.NO_LOCAL["old_driver"])
+        # The owner's own server is theirs to size; Macs, DGX Spark and a usable card are not affected.
+        self.assertEqual(manager.plan(self.config(), hw=linux(32), runtime="openai")["declined"], "")
+        spark = linux(128, {"nvidia-smi": "NVIDIA GB10, [N/A], [N/A], 12.1\n"})
+        for hw in (apple(18), spark, nvidia(12)):
+            self.assertEqual(hardware.no_local(hw), "")
+        # A model set up before stays in the menu as the one in use; nothing new is offered.
+        cfg = self.config(chat="coderunner-qwen3.5-9b", runtime="ollama")
+        with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()):
+            self.assertEqual([c["id"] for c in manager.choices(cfg, machines["old_driver"])], ["qwen3.5-9b"])
+            self.assertEqual(manager.choices(self.config(), machines["old_driver"]), [])
+        # `coderunner setup` stops with the reason and what works instead.
+        from coderunner import cli
+        args = mock.Mock(name=None, network=None, no_models=False, keep_model=False, search=False, model=None,
+                         runtime=None, accept_license=False)
+        args.name = None
+        with mock.patch.object(manager, "setup", return_value={"ok": False, "declined": "small",
+                                                                "error": "The graphics card is too small."}), \
+                mock.patch("builtins.print") as said:
+            self.assertEqual(cli.cmd_setup(args, self.config()), 1)
+        said.assert_called_with("The graphics card is too small.")
+
+
+def tarball(path: pathlib.Path, top: str, files: dict) -> None:
+    """A release archive as llama.cpp's are packed: everything under one folder."""
+    import io
+    import tarfile
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(f"{top}/{name}")
+            info.size, info.mode = len(data), 0o755
+            tar.addfile(info, io.BytesIO(data))
+
+
+class CudaTests(TempHome):
+    """llama.cpp's CUDA build on Linux PCs with an NVIDIA card, and the plans that follow from where it runs."""
+
+    def test_the_driver_says_whether_llama_cpps_cuda_build_can_run(self):
+        self.assertEqual((nvidia(12).cuda, nvidia(12, driver=OLD_DRIVER).cuda), (12.8, 12.0))
+        self.assertEqual(nvidia(12, driver="").cuda, 0.0)                     # not read: not taken as able
+        self.assertTrue(hardware.llama_gpu(nvidia(12)))
+        self.assertFalse(hardware.llama_gpu(nvidia(12, driver=OLD_DRIVER)))
+        self.assertFalse(hardware.llama_gpu(dataclasses.replace(nvidia(12), cuda_failed=True)))
+        spark = linux(128, {"nvidia-smi": "NVIDIA GB10, [N/A], [N/A], 12.1\n"})
+        for hw in (apple(18), spark):                                         # as they were
+            self.assertTrue(hardware.llama_gpu(hw))
+        rt = runtimes.LlamaCppRuntime(self.config(), hw=nvidia(12))
+        names = [name for name, _, _ in rt.cuda_files()]
+        self.assertEqual(names, [f"llama-{runtimes.LLAMA_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                                 f"cudart-llama-{runtimes.LLAMA_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz"])
+        self.assertEqual(rt.build_gb(), 0.81)                                 # 220 MB and its CUDA libraries, 594 MB
+        for hw in (nvidia(12, driver=OLD_DRIVER), apple(18), spark):
+            self.assertIsNone(runtimes.LlamaCppRuntime(self.config(), hw=hw).cuda_files())
+
+    def test_the_cuda_build_is_installed_with_its_libraries_beside_it_and_replaces_the_processors(self):
+        fetched = []
+
+        def fetch(url, archive, sha256, progress):
+            fetched.append((url.rsplit("/", 1)[-1], sha256))
+            progress(f"downloading {archive.name}")
+            if archive.name.startswith("cudart-"):
+                tarball(archive, archive.name[:-7], {f"lib{n}.so.12": b"lib" for n in ("cudart", "cublas", "cublasLt")})
+            else:
+                tarball(archive, f"llama-{runtimes.LLAMA_RELEASE}", {"llama-server": b"", "libggml-cuda.so": b""})
+        fake_llama_install()                                    # a home with the processor's build from before
+        rt, said = runtimes.LlamaCppRuntime(self.config(), hw=nvidia(12)), []
+        self.assertFalse(rt.own_build())
+        planned = {"model": {"id": "inkling-2-mini-2bit", "runtime": "llama.cpp"}}
+        self.assertIn({"what": "llama.cpp for NVIDIA graphics cards", "gb": 0.81},
+                      manager.downloads(self.config(), planned, nvidia(12)))
+        with mock.patch.object(runtimes.LlamaCppRuntime, "can_install", return_value=True), \
+                mock.patch.object(runtimes, "_fetch_checked", side_effect=fetch):
+            rt.ensure_build(said.append)
+        self.assertEqual([name for name, _ in fetched], [name for name, _, _ in runtimes.LLAMA_CUDA[("linux", "x86_64")]])
+        self.assertEqual([sha for _, sha in fetched], [sha for _, sha, _ in runtimes.LLAMA_CUDA[("linux", "x86_64")]])
+        server = pathlib.Path(rt.binary())
+        self.assertIn(runtimes.llama_cuda_dir(), server.parents)
+        self.assertEqual(sorted(p.name for p in server.parent.iterdir()),
+                         ["libcublas.so.12", "libcublasLt.so.12", "libcudart.so.12", "libggml-cuda.so", "llama-server"])
+        self.assertTrue(rt.own_build())
+        from coderunner.server.setup import RULES
+        self.assertTrue(any(rule[1].search(said[1]) and rule[0] == "engine" for rule in RULES), said)
+        # A driver too old for it never fetches it: the processor's build, with the reason.
+        old, said = runtimes.LlamaCppRuntime(self.config(), hw=nvidia(12, driver=OLD_DRIVER)), []
+        shutil.rmtree(paths.assistant_dir() / "runtimes")
+        with mock.patch.object(runtimes, "install_llama_release", side_effect=fake_llama_install):
+            old.install(said.append)
+        self.assertEqual(said, ["the NVIDIA driver is older than llama.cpp's CUDA build needs (driver 570 or later), "
+                                "so its build for the processor is used"])
+
+    def test_a_cuda_build_that_fails_on_the_gpu_gives_way_to_the_processors_and_keeps_the_weights(self):
+        fake_llama_install()
+        cuda = runtimes.llama_cuda_dir() / f"llama-{runtimes.LLAMA_RELEASE}"
+        cuda.mkdir(parents=True)
+        (cuda / "llama-server").write_text("")
+        log = paths.assistant_dir() / "logs" / "llama-server.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+
+        class Llama(runtimes.LlamaCppRuntime):
+            starts = 0
+
+            def start(self, timeout=600):
+                self._log_from = log.stat().st_size if log.exists() else 0
+                Llama.starts += 1
+                if Llama.starts == 1:
+                    with open(log, "a") as handle:
+                        handle.write("load_backend: failed to load /x/libggml-cuda.so: libcudart.so.12: cannot open "
+                                     "shared object file\n")
+                    raise RuntimeError("llama-server exited with code 1")
+
+            def stop(self):
+                pass
+
+            def pull(self, entry, progress=None):
+                self._save({"models": {entry["id"]: {"model": "/m.gguf", "mmproj": None}}})
+
+            def installed(self, entry):
+                return False
+        rt, said = Llama(self.config(), hw=nvidia(12)), []
+        self.assertIn(runtimes.llama_cuda_dir(), pathlib.Path(rt.binary()).parents)
+        with open(log, "a") as handle:
+            handle.write("ggml_cuda_init: allocating 900.00 MiB on device 0: cudaMalloc failed: out of memory\n")
+        self.assertIsNone(rt.gpu_error())                       # short of memory is not the build's failure
+        result = manager.setup(self.config(), model_id="inkling-2-mini-2bit", runtime=rt, hw=nvidia(12),
+                               progress=said.append, embedding=False, decision=False, smoke=fake_smoke({}),
+                               measure=False, hub=ApacheHub())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(Llama.starts, 2)
+        self.assertTrue(any(line.startswith("llama.cpp's CUDA build could not use the graphics card (load_backend: "
+                                            "failed to load") and line.endswith("using its build for the processor")
+                            for line in said), said)
+        self.assertNotIn(runtimes.llama_cuda_dir(), pathlib.Path(rt.binary()).parents)
+        self.assertTrue(runtimes.cuda_given_up(nvidia(12)))
+        self.assertFalse(runtimes.cuda_given_up(nvidia(12, driver="590.10\n")))   # a newer driver tries again
+        # Plans from now on time llama.cpp's models on the processor.
+        hw = manager._hardware(self.config(), nvidia(12))
+        self.assertTrue(hw.cuda_failed)
+        est = fit.estimate(catalog.get("inkling-2-mini-2bit"), hw, 32768, "llama.cpp")
+        self.assertTrue(est["cpu"] and not est.get("offload"))
+        self.assertEqual(manager.memory_for(est, hw, {"system": 9.0, "graphics": 11.0})[0]["graphics"], False)
+
+    def test_each_card_class_runs_its_own_default_wholly_on_the_card(self):
+        expected = {6: "bonsai-2-9b", 8: "bonsai-2-9b", 12: "inkling-2-mini-2bit", 16: "inkling-2-mini-2bit",
+                    24: "qwen3.8-27b", 32: "qwen3.8-27b-q6", 48: "qwen3.8-27b-q8"}
+        for vram, model in expected.items():
+            with self.subTest(vram=vram):
+                hw = nvidia(vram, ram_gb=16)
+                self.assertEqual(hardware.vram_tier(hw.vram_gb)["default_chat"], (model,))
+                with mock.patch.object(manager, "choose_runtime", return_value=FakeRuntime()), \
+                        mock.patch.object(manager, "_prism", return_value=None), \
+                        mock.patch.object(runtimes.LlamaCppRuntime, "can_install", return_value=True), \
+                        mock.patch.object(runtimes.LlamaCppRuntime, "available", return_value=False):
+                    picked = manager.plan(self.config(), hw=hw)["model"]
+                self.assertEqual((picked["id"], picked["runtime"], picked.get("offload"), picked.get("cpu")),
+                                 (model, "llama.cpp", None, None))
+                self.assertTrue(picked["vision"] and picked["ctx"] >= 32768, picked)
+        # A default that no longer fits wholly on the card is ranked like any other model.
+        tight = nvidia(12, free_gb=9, ram_gb=16)
+        first = fit.recommend(tight, self.config(), runtime="llama.cpp")[0]      # on its merits: experts in RAM
+        self.assertEqual((first["id"], first["offload"]), ("inkling-2-mini-2bit", True))
+        self.assertEqual(fit.tier_default_first(tight, [first]), [first])
+        self.assertNotIn("default_chat", hardware.vram_tier(80))
+        # Measured sample tasks still decide over a default.
+        ranked = fit.recommend(nvidia(12), self.config(), runtime="llama.cpp")
+        other = {**ranked[1], "tasks": {"passed": 6, "total": 6}}
+        self.assertEqual(fit.tier_default_first(nvidia(12), [other, ranked[0]])[0]["id"], other["id"])
 
 
 class DiskRoomTests(TempHome):

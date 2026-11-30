@@ -27,6 +27,7 @@ from .runtimes import (
     Runtime,
     VoiceRuntime,
     choose_runtime,
+    cuda_given_up as runtimes_cuda_given_up,
     install_hint,
     models_dir,
 )
@@ -127,8 +128,10 @@ def pretty(model_id: str) -> str:
 
 
 def _cpu_note(hw, chosen: dict | None = None) -> str | None:
-    """What an owner should hear before setting up a machine with no GPU CodeRunner can use: it works, slowly."""
-    if hw.gpu != "none":
+    """What an owner should hear before setting up a machine with no GPU CodeRunner can use: it works, slowly. Only
+    where a model is still offered on the processor (a Mac without Apple silicon): a Linux machine without a usable
+    NVIDIA card gets no local model (hardware.no_local)."""
+    if hw.gpu != "none" or hardware.no_local(hw):
         return None
     speed = (f": about {chosen['tok_s']:.0f} tokens a second and {chosen['step_s']:.0f} s a step with {chosen['id']}"
              if chosen and chosen.get("tok_s") else "")
@@ -197,7 +200,8 @@ def downloads(config, planned: dict, hw: hardware.Hardware | None = None) -> lis
     # even with a llama-server on PATH; the judge runs on that build too.
     if (name == "llama.cpp" or judge_on == "llama.cpp") and not llama.own_build() \
             and (llama.can_install() or llama.binary() is None):
-        found.append({"what": "llama.cpp", "gb": RUNTIME_GB["llama.cpp"]})
+        found.append({"what": "llama.cpp" + (" for NVIDIA graphics cards" if llama.cuda_files() else ""),
+                      "gb": llama.build_gb()})
     if name == "prism" and local["prism"].binary() is None:
         found.append({"what": "Prism's llama.cpp build", "gb": RUNTIME_GB["prism"]})
     elif name == "mlx" and mlx.managed() and mlx.python() is None:
@@ -267,12 +271,13 @@ def _chat_on_llama(hw) -> bool:
 
 
 def _llama(config, rt: Runtime | None, hw=None) -> Runtime | None:
-    """llama.cpp next to Ollama, for models Ollama cannot serve (tool formats it does not parse, experts in RAM)
-    and, on Apple silicon, for chat models (setup installs llama.cpp's official build)."""
+    """llama.cpp next to Ollama, for models Ollama cannot serve (tool formats it does not parse, experts in RAM,
+    builds published only as GGUF files) and, on Apple silicon, for chat models. Setup installs llama.cpp's
+    official build: on a Linux PC whose NVIDIA driver runs its CUDA build, that one, so it is offered there too."""
     if rt is None or rt.name != "ollama":
         return None
     llama = LlamaCppRuntime(config, hw=hw)
-    return llama if llama.available() or _chat_on_llama(hw) else None
+    return llama if llama.available() or _chat_on_llama(hw) or (llama.cuda_files() and llama.can_install()) else None
 
 
 def _discovered(config, hw, rt: Runtime | None, progress: Callable[[str], None] | None = None,
@@ -354,7 +359,14 @@ def _ranked(hw, config, rt: Runtime | None, prism: Runtime | None, extra: list[d
             moved = {c["id"] for c in on_llama}
             found = [c for c in found if not (c["ok"] and c["id"] in moved)] + on_llama
         else:
-            found += [c for c in on_llama if c.get("offload")]
+            # Next to Ollama, llama.cpp serves what Ollama cannot: experts kept in RAM, and on the GPU a build
+            # published only as a GGUF file (Inkling 2 Mini at 2 bits). Ollama keeps everything else it serves but
+            # the card's own default (hardware.NVIDIA_TIERS), which runs on llama.cpp with an 8-bit KV cache where
+            # it is tight, so it keeps 32K of context and vision.
+            card = hw.gpu == "nvidia" and hardware.discrete(hw) and hardware.llama_gpu(hw)
+            default = hardware.vram_tier(hw.vram_gb).get("default_chat") or () if card else ()
+            found += [c for c in on_llama if c.get("offload") or (card and not c.get("cpu") and (
+                c["id"] in default or "ollama" not in catalog.get(c["id"])["artifacts"]))]
     for entry in extra or []:
         cand = fit.candidate(entry, hw, config, "chat", entry.get("runtime") or _artifact_runtime(rt))
         cand["discovered"] = True
@@ -399,6 +411,8 @@ def _hardware(config, hw: hardware.Hardware | None) -> hardware.Hardware:
     if not hw.measured:
         hw = bench.apply(hw, bench.load(hw))      # speeds measured on this machine replace spec-sheet ones
     peers = [node for node in (config.get("models.cluster") or []) if node.get("host")]
+    if hw.gpu == "nvidia" and not hw.cuda_failed and runtimes_cuda_given_up(hw):
+        hw = dataclasses.replace(hw, cuda_failed=True)      # llama.cpp's CUDA build failed here: on the processor
     if peers and hw.nodes == 1:
         # Machines pooled over llama.cpp RPC (e.g. several DGX Sparks): each lends most of its memory.
         extra = sum(max(0.0, float(node.get("memory_gb") or 0) * 0.85 - 4) for node in peers)
@@ -434,10 +448,28 @@ def _run_async(coro):
     return box["value"]
 
 
+def _declined(hw, rt: Runtime | None) -> str:
+    """hardware.no_local for a model CodeRunner would run itself (a server the owner runs is theirs to size)."""
+    code = hardware.no_local(hw)
+    return code if code and (rt is None or _is_managed_local(rt)) else ""
+
+
+# What works on any machine, said where a local model is declined.
+ELSEWHERE = ("Use Claude with your key (`coderunner claude on`), or connect your own model server in the app "
+             "(`coderunner app`).")
+
+
 def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | None = None) -> dict:
     hw = _hardware(config, hw)
     runtime = runtime if runtime is not None else _pinned(config)
     rt = _main_runtime(config, hw, runtime)
+    declined = _declined(hw, rt)
+    if declined:
+        # No local model and nothing to download for one: the owner's server or Claude instead (hardware.no_local).
+        return {"hardware": hw.to_dict(), "tier": None, "runtime": None, "model": None, "low_memory": None,
+                "presets": [], "alternatives": [], "rejected": [], "license": None, "embedding": None,
+                "decision": None, "driver": None, "wired_limit_hint": None, "notes": [hardware.NO_LOCAL[declined]],
+                "declined": declined}
     art = _artifact_runtime(rt)
     prism = _prism(config, hw, rt) if runtime is None else None     # only when the runtime is auto-chosen
     llama = _llama(config, rt, hw) if runtime is None else None
@@ -532,6 +564,7 @@ def plan(config, hw: hardware.Hardware | None = None, runtime: str | Runtime | N
         "driver": driver,
         "wired_limit_hint": wired_hint,
         "notes": notes,
+        "declined": "",
     }
 
 
@@ -722,7 +755,7 @@ def memory_for(cand: dict, hw, free: dict | None = None) -> list[dict]:
     told the model needed more memory than was free. free_gb is None where it cannot be read."""
     free = free_now(hw) if free is None else free
     need = float(cand.get("need_gb") or 0)
-    if not hardware.discrete(hw):
+    if not hardware.discrete(hw) or cand.get("cpu"):
         return [{"graphics": False, "need_gb": need, "free_gb": free.get("system")}]
     parts = [{"graphics": True, "need_gb": need, "free_gb": free.get("graphics")}]
     if cand.get("offload"):
@@ -748,6 +781,41 @@ def _memory_short(cand: dict, hw, rt: Runtime, free: dict | None = None) -> dict
     if not _is_managed_local(rt):
         return None
     return short_now(cand, hw, free)
+
+
+def _cuda_fell_back(rt: Runtime, progress) -> bool:
+    """Where llama.cpp's CUDA build could not use the GPU (LlamaCppRuntime.gpu_error), say why, keep llama.cpp on
+    its build for the processor from now on, and True: the same model is tried again there. Its weights stay."""
+    if not isinstance(rt, LlamaCppRuntime) or isinstance(rt, PrismRuntime):
+        return False
+    error = rt.gpu_error()
+    if not error:
+        return False
+    progress(f"llama.cpp's CUDA build could not use the graphics card ({error}); using its build for the processor")
+    rt.stop()
+    rt.give_up_cuda(error)
+    rt.ensure_build(progress)
+    return True
+
+
+def _start_and_smoke(rt: Runtime, entry: dict, model: str, smoke, progress) -> tuple[bool, object, bool]:
+    """Start the server and smoke test the model: (started, the smoke result or why it did not start, vision).
+    Once more on llama.cpp's build for the processor where its CUDA build fails on the GPU (_cuda_fell_back)."""
+    for again in (True, False):
+        try:
+            rt.start()
+        except Exception as exc:
+            if again and _cuda_fell_back(rt, progress):
+                continue
+            return False, str(exc), False
+        vision = rt.vision(entry, model)
+        progress(f"smoke testing {model}{' with vision' if vision else ''}")
+        result = _run_async(smoke(rt.base_url, model, vision=vision, api_key=rt.api_key))
+        if again and not all(c["passed"] for c in result["checks"] if c["name"] != "vision") \
+                and _cuda_fell_back(rt, progress):
+            continue
+        return True, result, vision
+    return False, "llama.cpp did not start", False
 
 
 def _text_only(entry: dict, cand: dict) -> dict:
@@ -800,6 +868,10 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
     hw = _hardware(config, hw)
     runtime = runtime if runtime is not None else _pinned(config)
     rt = _main_runtime(config, hw, runtime)
+    declined = _declined(hw, rt)
+    if declined:
+        # A model set up before stays (the daemon runs what is configured); a new one is not set up here.
+        return {"ok": False, "declined": declined, "error": f"{hardware.NO_LOCAL[declined]} {ELSEWHERE}"}
     if rt is None:
         return {"ok": False, "error": "No local model runtime is installed. " + install_hint(hw)}
     error = _own_ollama(rt, hw, progress)
@@ -967,18 +1039,14 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
                 model = rt.prepare(load_entry, load_cand["ctx"], offload=True) if load_cand.get("offload") else \
                     rt.prepare(load_entry, load_cand["ctx"])
             progress(f"loading {load_entry['id']} into memory")
-            try:
-                rt.start()
-            except Exception as exc:
+            started, result, vision = _start_and_smoke(rt, load_entry, model, smoke, progress)
+            if not started:
                 # A server that does not come up says nothing about the model: it may be short of memory right
                 # now, or have been given an argument it does not take (--no-mmap, once, on a build that calls
                 # it --load-mode; setup then deleted 7.6 GB that had taken two hours to fetch). The weights stay.
-                attempts.append({"model": load_entry["id"], "error": str(exc)})
-                progress(f"{load_entry['id']} did not start: {exc}; its download is kept")
+                attempts.append({"model": load_entry["id"], "error": result})
+                progress(f"{load_entry['id']} did not start: {result}; its download is kept")
                 continue
-            vision = rt.vision(load_entry, model)
-            progress(f"smoke testing {model}{' with vision' if vision else ''}")
-            result = _run_async(smoke(rt.base_url, model, vision=vision, api_key=rt.api_key))
         except Exception as exc:
             attempts.append({"model": entry["id"], "error": str(exc)})
             progress(f"{entry['id']} failed: {exc}")
@@ -1418,6 +1486,9 @@ def choices(config, hw: hardware.Hardware | None = None) -> list[dict]:
     found = _ranked(hw, config, rt, prism, extra, llama)
     if llama is not None:
         found += fit.recommend(hw, config, "chat", "llama.cpp", include_rejected=True)
+    if _declined(hw, rt):
+        # No new local model here (hardware.no_local): only the one set up before, which stays.
+        found = [c for c in found if c["id"] == entry_id(config, saved=True)][:1]
     from . import remote
     # The model set up is the one marked: choosing it again would only set it up again, without its low-memory model.
     using = entry_id(config, saved=True) if remote.active(config) is None else ""

@@ -21,7 +21,7 @@ SHOWN = 80
 # so that a download during voice setup is the voice model's.
 #   (stage, pattern, the stage a line must already be in or None, what is happening)
 RULES = (
-    ("engine", r"^(no model runtime|downloading (Ollama|llama-))", None, "Downloading the model engine"),
+    ("engine", r"^(no model runtime|downloading (Ollama|llama-|cudart-llama-))", None, "Downloading the model engine"),
     ("voice", r"^(setting up speech to text|voice setup failed)", None, "Setting up voice"),
     ("voice", r"^(downloading FluidAudio|building the Parakeet helper)", None, "Preparing voice"),
     ("voice", r"^preparing Parakeet", None, "Preparing voice"),
@@ -319,6 +319,9 @@ class SetupJob(Job):
             "notes": [n for n in planned.get("notes", []) if "sudo sysctl" not in n
                       and not ((disk_pick or total > room) and manager.DISK_NOTE in n)],
             "disk_pick": disk_pick,
+            # No local model on this machine (hardware.no_local): why, for the first screen to lead with the rest.
+            "declined": planned.get("declined") or "",
+            "declined_reason": manager.hardware.NO_LOCAL.get(planned.get("declined") or "", ""),
             "downloads": items, "download_gb": total,
             "free_gb": round(free, 1), "room_gb": round(max(room, 0), 1), "floor_gb": floor,
             "after_gb": round(free - total, 1), "disk_gb": round(_disk_gb(models_dir(self.config)), 1),
@@ -349,7 +352,8 @@ class SetupJob(Job):
         model = planned.get("model")
         where = {"llama.cpp": "llama.cpp, on the GPU", "prism": "Prism's llama.cpp, on the GPU",
                  "ollama": "Ollama", "mlx": "MLX", "openai": "a server you run"}
-        if planned["hardware"].get("gpu") == "none":
+        if planned["hardware"].get("gpu") == "none" or (model or {}).get("cpu"):
+            # No GPU, or llama.cpp's build for the processor where its CUDA build cannot run (fit.where).
             where = {key: value.replace(", on the GPU", ", on the processor") for key, value in where.items()}
         if model:
             roles.append({"key": "planner", "short": "Planning", "job": "Plans each task and carries it out",
