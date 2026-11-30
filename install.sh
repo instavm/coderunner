@@ -700,6 +700,67 @@ print(networks[0]["network"] if networks else "default")
 
 # ---------------------------------------------------------------- Linux ----
 
+# Bytes in a size such as 2g or 8192m, as Docker counts them (powers of 1024).
+memory_bytes() {
+    local size="$1" unit=1
+    case "$size" in
+        *k) unit=1024 ;;
+        *m) unit=$((1024 * 1024)) ;;
+        *g) unit=$((1024 * 1024 * 1024)) ;;
+        *t) unit=$((1024 * 1024 * 1024 * 1024)) ;;
+        *p) unit=$((1024 * 1024 * 1024 * 1024 * 1024)) ;;
+    esac
+    echo $(( ${size%[kmgtp]} * unit ))
+}
+
+# The settings the installer gives a container, one a line as describe_difference reads them. The image is compared
+# only when one is asked for by name or built: otherwise any image this installer chose is fine.
+docker_settings_text() {    # docker_settings_text CPUS BYTES PROFILE NETWORK IMAGE [MOUNT...]
+    local memory="$2"
+    if [ $((memory % 1073741824)) = 0 ]; then memory="$((memory / 1073741824))g"
+    elif [ $((memory % 1048576)) = 0 ]; then memory="$((memory / 1048576))m"; fi
+    printf 'cpus=%s\nmemory=%s\nprofile=%s\nnetwork=%s\n' "$1" "$memory" "$3" "$4"
+    [ -z "$5" ] || printf 'image=%s\n' "$5"
+    shift 5
+    [ "$#" = 0 ] || printf 'mount=%s\n' "$@" | LC_ALL=C sort
+}
+
+wanted_image() {
+    if [ -n "$IMAGE" ]; then echo "$IMAGE"; elif [ "$BUILD_IMAGE" = "1" ]; then echo "coderunner-local:latest"; fi
+}
+
+docker_settings_wanted() {
+    docker_settings_text "$CPUS" "$(memory_bytes "$MEMORY")" "$PROFILE" default "$(wanted_image)" \
+        ${NORMALIZED_MOUNTS[@]+"${NORMALIZED_MOUNTS[@]}"}
+}
+
+# The existing container's settings, from docker inspect. A container without CODERUNNER_PROFILE runs the full one.
+DOCKER_SETTINGS='nanocpus={{.HostConfig.NanoCpus}}
+memory={{.HostConfig.Memory}}
+network={{.HostConfig.NetworkMode}}
+image={{.Config.Image}}
+{{range .Config.Env}}env={{.}}
+{{end}}{{range .Mounts}}mount={{.Source}}:{{.Destination}}:{{if .RW}}rw{{else}}ro{{end}}
+{{end}}'
+docker_settings() {
+    local inspected line nanocpus=0 memory=0 network=default image="" profile=full mounts=()
+    inspected=$(docker inspect --format "$DOCKER_SETTINGS" coderunner) || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            nanocpus=*) nanocpus=${line#nanocpus=} ;;
+            memory=*) memory=${line#memory=} ;;
+            network=bridge) ;;
+            network=*) network=${line#network=} ;;
+            image=*) image=${line#image=} ;;
+            env=CODERUNNER_PROFILE=*) profile=${line#env=CODERUNNER_PROFILE=} ;;
+            mount=*:/workspace:r[ow]|mount=*:/workspace/*) mounts+=("${line#mount=}") ;;
+        esac
+    done <<< "$inspected"
+    [ -n "$(wanted_image)" ] || image=""
+    docker_settings_text "$((nanocpus / 1000000000))" "$memory" "$profile" "$network" "$image" \
+        ${mounts[@]+"${mounts[@]}"}
+}
+
 install_sandbox_linux() {
     if grep -qi microsoft /proc/version 2>/dev/null; then
         echo "✅ WSL2 detected; using Docker inside WSL."
@@ -740,13 +801,23 @@ install_sandbox_linux() {
     MCP_HOST="127.0.0.1"
 
     if docker inspect coderunner &> /dev/null; then
-        echo "Resuming the existing coderunner container..."
-        if docker start coderunner > /dev/null; then
-            wait_for_server || exit 1
-            return 0
+        local have want
+        if ! have=$(docker_settings); then
+            echo "❌ The existing sandbox's settings could not be read: docker inspect coderunner"
+            exit 1
         fi
-        echo "❌ Existing coderunner container could not be started: docker logs coderunner"
-        exit 1
+        want=$(docker_settings_wanted)
+        if [ "$have" = "$want" ]; then
+            echo "Resuming the existing coderunner container..."
+            if docker start coderunner > /dev/null; then
+                wait_for_server || exit 1
+                return 0
+            fi
+            echo "❌ The existing sandbox could not be started. Check its logs with: docker logs coderunner"
+            echo "   Then run ./install.sh again. Deleting it would lose the files it keeps only inside itself."
+            exit 1
+        fi
+        replace_sandbox docker "its settings differ ($(describe_difference "$have" "$want"))" || exit 1
     fi
 
     if [ "$BUILD_IMAGE" = "1" ]; then

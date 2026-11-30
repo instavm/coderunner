@@ -3,6 +3,7 @@ only after what it keeps on its own disk is copied to the host. The installer is
 top level (options, token, functions) is taken from the file and the sandbox step runs in bash with fake
 `container` / `docker` commands whose `exec` runs inside a folder standing in for the VM's filesystem."""
 
+import os
 import pathlib
 import subprocess
 import tarfile
@@ -178,6 +179,56 @@ class MacUpgradeTests(unittest.TestCase):
         self.assertFalse([c for c in box.calls() if c.startswith(("delete", "run"))], box.calls())
         self.assertIn("nothing was deleted", out)
         self.assertEqual(box.copies(), [])
+
+
+class LinuxSettingsTests(unittest.TestCase):
+    def existing(self, box: Sandbox, mount: str, image: str = "instavm/coderunner:0.2.0"):
+        box.existing(None, **{"app/uploads/work/main/out.txt": "x"})
+        (box.state / "settings").write_text(
+            "nanocpus=4000000000\nmemory=2147483648\nnetwork=bridge\n"
+            f"image={image}\nenv=PATH=/usr/bin\nenv=CODERUNNER_PROFILE=lite\n"
+            f"mount={box.crhome}/assets/skills/user:/app/uploads/skills/user:rw\n"
+            "mount=/var/lib/docker/volumes/coderunner-data/_data:/data:rw\n"
+            f"mount={mount}\n")
+
+    def test_a_mount_asked_read_only_is_not_left_writable(self):
+        box = Sandbox()
+        source = os.path.realpath(tempfile.mkdtemp())
+        self.existing(box, f"{source}:/workspace/proj:rw")
+        (box.vm / "data/workspace").mkdir(parents=True)         # on the data volume, which outlives the container
+        (box.vm / "data/workspace/kept.txt").write_text("kept")
+        (box.vm / "workspace").symlink_to(box.vm / "data/workspace")
+        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj:ro")
+        out = done.stdout + done.stderr
+        runs = [c for c in box.calls() if c.startswith("run ")]
+        self.assertEqual(done.returncode, 0, out)
+        self.assertEqual(len(runs), 1, box.calls())
+        self.assertIn(f"--volume {source}:/workspace/proj:ro", runs[0])
+        self.assertIn(f"mounts {source}:/workspace/proj:rw, asked {source}:/workspace/proj:ro", out)
+        self.assertLess(box.index("exec"), box.index("rm"))
+        [copy] = box.copies()
+        with tarfile.open(copy) as kept:
+            names = {name.rstrip("/") for name in kept.getnames()}
+        self.assertIn("app/uploads/work/main/out.txt", names)
+        self.assertFalse({n for n in names if n.startswith(("workspace", "data"))}, names)
+
+    def test_the_same_settings_resume_the_container(self):
+        box = Sandbox()
+        source = os.path.realpath(tempfile.mkdtemp())
+        self.existing(box, f"{source}:/workspace/proj:ro")
+        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("start coderunner", box.calls())
+        self.assertFalse([c for c in box.calls() if c.startswith(("exec", "rm", "run"))], box.calls())
+
+    def test_another_image_asked_by_name_replaces_it(self):
+        box = Sandbox()
+        source = os.path.realpath(tempfile.mkdtemp())
+        self.existing(box, f"{source}:/workspace/proj:ro")
+        done = box.run("install_sandbox_linux", "--mount", f"{source}:/workspace/proj", "--image", "mine:1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("image instavm/coderunner:0.2.0, asked mine:1", done.stdout)
+        self.assertTrue([c for c in box.calls() if c.startswith("run ") and c.endswith(" mine:1")], box.calls())
 
 
 if __name__ == "__main__":
