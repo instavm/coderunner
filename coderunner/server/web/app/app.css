@@ -884,9 +884,23 @@ button.setup-other:hover { color: var(--accent); }
 /* How it was chosen, and what setup printed: a click away. */
 .setup-why { margin-top: 9px; }
 /* At the window's opening height the plan, its memory note and the other way in all fit without scrolling. */
+/* The reach step's choices: whole rows to click, close enough together that eight of them, the button and the
+   way to skip all fit the app's window. */
+.setup .set-row { min-height: 38px; padding: 7px 14px; cursor: pointer; text-align: left; }
+.setup .set-row:hover { background: var(--surface-hover); }
+.setup .set-row input[type="checkbox"] { cursor: pointer; }
+/* First run: the setup screens say what is happening themselves, the daemon starting again with its model
+   included, so the "Reconnecting" bar stays away. */
+.first-run #offline, .first-run .model-state { display: none; }
+/* The app's own window opens 720 high: the one button must be on screen without scrolling, also on a Mac that
+   shows the memory note above it. */
 @media (max-height: 760px) {
-  .tiles { margin-top: 16px; } .setup-label { margin-top: 14px; } .role { padding: 6px 0; } .disk { margin-top: 12px; }
-  .setup-note { margin-top: 9px; padding: 7px 12px; } .setup-go { margin-top: 14px; } .setup-other { margin-top: 8px; }
+  .setup-logo { width: 34px; height: 34px; border-radius: 9px; } .setup-brand { margin-top: 6px; }
+  .setup h1 { font-size: 23px; margin-top: 8px; }
+  .tiles { margin-top: 12px; } .tile { padding: 8px 10px 7px; }
+  .preset-grid { margin-top: 8px; } .preset-card { padding: 8px 13px; gap: 2px; }
+  .setup-label { margin-top: 10px; margin-bottom: 6px; } .role { padding: 4px 0; } .disk { margin-top: 10px; }
+  .setup-note { margin-top: 8px; padding: 6px 12px; } .setup-go { margin-top: 12px; } .setup-other { margin-top: 8px; }
 }
 .setup-why[hidden] { display: none; }
 .setup-why summary { cursor: pointer; color: var(--muted); font-size: 12.5px; list-style: none; }

@@ -1825,7 +1825,7 @@ async function toggleSpeakTasks() {
 drawSpeakToggle();
 $("speakToggle").onclick = () => toggleSpeakTasks();
 
-refreshStarters();         // the tested starters from the first paint, not only after "New task"
+refreshStarters();         // the starters from the first paint, not only after "New task"
 $("newTask").onclick = () => openConversation(null);
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); openConversation(null); }
@@ -2842,7 +2842,7 @@ async function renderReachStep() {
     api("/api/settings").catch(() => ({})),
     api("/api/connectors").catch(() => ({connectors: []})),
   ]);
-  const card = setupCard("What can CodeRunner reach?", "Choose folders or apps to search locally. Everything stays on this Mac; you can change this anytime in Settings.");
+  const card = setupCard("What can CodeRunner reach?", "Choose what it may search. Everything stays on this computer, and you can change it in Settings.");
   const chosenFolders = new Set();
   const chosenApps = new Set();
   const sugs = (cfgData.suggestions || []).filter((s) => !s.added);
@@ -2889,19 +2889,20 @@ async function refreshStarters() {
   if (!list || !hint) return;
   const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
   const hasFiles = Boolean(files && Array.isArray(files.roots) && files.roots.length);
-  // A short label, and the request it fills in: each one a bench task the default local model passed
-  // (server/realworld.py: brief, upi, reserve, biryani, cart), so a first try shows what runs here.
+  // A short label, and the request it fills in. Each is a kind of task the checks cover (server/realworld.py:
+  // news, islands, price; server/buildsuite.py: todo) with few steps, so a first try on a local model ends in a
+  // minute or two, and none names a place or a shop that only suits one country. Nothing here buys or books.
   const starters = [
     ["routines", "Morning brief at 7:30",
-     "Every weekday at 7:30 in the morning, give me the weather in Mumbai for the day and the top three headlines from The Hindu."],
+     "Every weekday at 7:30 in the morning, give me the three top technology headlines from two different news sites, each with a one-line summary and its link."],
     ["search", "Research with sources",
-     "When was UPI launched in India, which organisation runs it, and how many UPI transactions were made in the most recent month that NPCI's own statistics page shows? Give the month, the figure and the link."],
-    ["globe", "Reserve a hotel, stop before details",
-     "On booking.com (or another hotel site if it turns you away), start reserving one room for 2 adults at a hotel in Pondicherry for 2 nights from 9 January 2027. Go as far as the page that asks for your details and stop: do not enter any details. Tell me the hotel, the total price, the link and where you stopped."],
-    ["search", "Recipe to priced shopping list",
-     "Find a well-rated recipe for vegetable biryani for 4 people and write a shopping list grouped by kind (vegetables, spices, dairy, pantry). Then find the price of five of the main ingredients on bigbasket.com (or another Indian grocery site), with links."],
-    ["globe", "Add to cart, stop before paying",
-     "On amazon.in (or flipkart.com if it turns you away), find a 1 TB portable SSD under ₹20,000 rated at least 4 stars, add it to the cart, and go as far as the page that asks you to sign in or pay. Stop there. Tell me the product, its price, its link and where you stopped."],
+     "Compare Iceland, Norway and New Zealand: area, population, capital, currency and the best months to visit, in a table, with a source link for each country."],
+    ["term", "Build a to-do app",
+     "Make a to-do list web app: typing an item and pressing Enter adds it to the list, and the items are still there after the page is reloaded. Serve it on your computer, open it in your browser to check that it works, and give me its address."],
+    ["globe", "Compare a price at two shops",
+     "What does the iPhone 16 (128 GB) cost right now on Apple's own site and at one large retailer? Give both prices with their links and say which is lower."],
+    ["search", "Recipe to shopping list",
+     "Find a well-rated recipe for vegetable lasagne for 4 people, with its link, and write a shopping list grouped by kind (vegetables, dairy, pantry)."],
     ["files", hasFiles ? "Key dates from my files" : "Numbers from a file",
      hasFiles ? "Search my shared folders for my most recent contract or receipt and summarise the key dates"
               : "Drop a receipt, PDF or spreadsheet here and ask me to pull out the numbers"],
@@ -3283,12 +3284,18 @@ async function watchSetup() {
     return;
   }
   // After first-run local setup completes, offer the 1-screen optional folder & Mac apps reach step once.
+  location.reload();              // set up, and the daemon that answers now was started with the model; the page
+                                  // then shows the reach step if it is still owed (checkSetup)
+}
+
+// Whether the "what can it reach" step is still to be shown: a local model is set up, the step was never
+// answered, and nothing is shared yet (an install from before the step, with its folders chosen, is left alone).
+// Not in remote mode: the step promises that everything stays on this computer.
+async function reachPending() {
   const cfg = await api("/api/settings").catch(() => null);
-  if (cfg && cfg.settings && !cfg.settings["owner.onboarded"]) {
-    await renderReachStep();
-    return;
-  }
-  location.reload();              // set up, and the daemon that answers now was started with the model
+  if (!cfg?.settings || cfg.settings["owner.onboarded"]) return false;
+  const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
+  return Boolean(files && status) && !status.remote && !(files.roots || []).length;
 }
 
 // True when the page shows the first-run screen instead of tasks.
@@ -3296,7 +3303,12 @@ async function checkSetup() {
   let job;
   try { job = await api("/api/setup"); } catch { return false; }
   if (job.state === "running") { renderProgress(job); watchSetup(); return true; }
-  if (job.configured) return false;
+  if (job.configured) {
+    // Setup finished while the window was closed or the page was loaded again: the step after it is still owed.
+    if (!(await reachPending())) return false;
+    await renderReachStep();
+    return true;
+  }
   if (job.state === "failed") renderProgress(job);
   else if (job.plan) renderPlan(job.plan);
   else showPlan();

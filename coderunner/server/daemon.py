@@ -102,6 +102,7 @@ async def notify_desktop(title: str, text: str) -> None:
 
 
 RESTART_AFTER_S = 4         # after setup from the app: time for the app to read the outcome
+SERVER_STOP_S = 2           # what a stopping HTTP server gives requests in flight before it closes them
 
 
 async def _on_own_thread(fn: Callable, *args):
@@ -740,7 +741,10 @@ class Daemon:
             host = host_fn()
             error = _bind_error(host, port)
             if error is None:
-                server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on"))
+                # A stop does not wait on the app's open event streams, which never end by themselves: they held
+                # every restart (after setup, a model switch, an update) for the full ten seconds allowed below.
+                server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on",
+                                                timeout_graceful_shutdown=SERVER_STOP_S))
                 self._servers.append(server)
                 try:
                     await server.serve()
