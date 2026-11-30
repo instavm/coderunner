@@ -399,6 +399,69 @@ build_args() {
 # (`container delete`, `coderunner sandbox reset`) leaves the volume.
 DATA_VOLUME="coderunner-data"
 
+# What differs between two sets of settings, one a line (cpus=, memory=, profile=, network=, image=, mount=).
+describe_difference() {     # describe_difference <the sandbox's> <asked>
+    local key was want out=""
+    for key in cpus memory profile network image mount; do
+        was=$(printf '%s\n' "$1" | sed -n "s/^$key=//p" | tr '\n' ' ')
+        want=$(printf '%s\n' "$2" | sed -n "s/^$key=//p" | tr '\n' ' ')
+        [ "$was" = "$want" ] && continue
+        [ "$key" = mount ] && key=mounts
+        out="$out; $key ${was% }, asked ${want% }"
+    done
+    printf '%s' "${out#; }"
+}
+
+# What a sandbox keeps only on its own disk, in a tar on stdout, run inside it: /app/uploads (where code ran and
+# wrote its files, without the host folders mounted there, the image's skills and the kernel's id), the desktop
+# Chrome's profile and Downloads, and /workspace unless a host folder is mounted there. What links into the data
+# volume outlives the VM and is left out, as are host folders below these paths (--one-file-system).
+IFS= read -r -d '' GUEST_FILES <<'SH' || true
+cd / || exit 1
+home="$(getent passwd "${CODERUNNER_DESKTOP_USER:-box}" 2>/dev/null | cut -d: -f6)"; home="${home#/}"
+set --
+for p in app/uploads/* app/uploads/.[!.]*; do
+    case "$p" in app/uploads/skills|app/uploads/outputs|app/uploads/python_kernel_id.txt) continue ;; esac
+    [ -e "$p" ] && [ ! -L "$p" ] && set -- "$@" "$p"
+done
+for p in "$home/.config/coderunner-chrome" "$home/Downloads"; do
+    [ -n "$home" ] && [ -d "$p" ] && [ ! -L "$p" ] && set -- "$@" "$p"
+done
+if [ -d workspace ] && [ ! -L workspace ] && ! awk '$2 == "/workspace" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then
+    set -- "$@" workspace
+fi
+[ $# -eq 0 ] && exit 0
+exec tar -cf - --one-file-system --exclude='*/Cache' --exclude='*/Code Cache' --exclude='*/GPUCache' \
+    --exclude='*/Singleton*' "$@"
+SH
+
+# The sandbox cannot be kept for what was asked: what it keeps only on its own disk is copied to the host, then it
+# is deleted, so the caller creates it again. Nothing is deleted without that copy. Host folders, the assets and
+# the data volume are outside it and stay as they are.
+replace_sandbox() {         # replace_sandbox container|docker <why>
+    local tool="$1" copy
+    copy="$CODERUNNER_HOME/sandbox-files-$(date +%Y%m%d-%H%M%S).tar"
+    echo "The existing sandbox has to be replaced: $2."
+    echo "Copying the files it keeps only inside itself to $copy ..."
+    "$tool" start coderunner >/dev/null 2>&1 || true     # its files are read through exec, which needs it running
+    if ! "$tool" exec -i coderunner sh -c "$GUEST_FILES" < /dev/null > "$copy"; then
+        rm -f "$copy"
+        echo "❌ Its files could not be copied out, so nothing was deleted. Check it with: $tool logs coderunner"
+        echo "   Then run ./install.sh again with the same options."
+        return 1
+    fi
+    "$tool" stop coderunner >/dev/null 2>&1 || true
+    if [ "$tool" = docker ]; then docker rm --force coderunner >/dev/null; else container delete --force coderunner >/dev/null; fi \
+        || { echo "❌ The old sandbox could not be deleted. Its files are saved in $copy"; return 1; }
+    if [ -s "$copy" ]; then
+        echo "Deleted it. Its files are saved in $copy; the new sandbox starts without them."
+        echo "List them with: tar -tvf $copy"
+    else
+        rm -f "$copy"
+        echo "Deleted it; it kept no files of its own."
+    fi
+}
+
 # ---------------------------------------------------------------- macOS ----
 
 install_sandbox_macos() {
@@ -534,16 +597,29 @@ except Exception:
     CONFIG_FILE="$CODERUNNER_HOME/container-config"
     config_now=$(desired_config)
     if container inspect coderunner &>/dev/null; then
-        if [ -f "$CONFIG_FILE" ]; then
-            if [ "$(cat "$CONFIG_FILE")" != "$config_now" ]; then
-                echo "❌ Existing container was created with different resource or mount settings."
-                echo "   Recreate it with: container delete coderunner && ./install.sh [options]"
-                exit 1
-            fi
-        elif [ "$config_now" != $'cpus=8\nmemory=4g' ]; then
-            echo "❌ Existing container predates configurable resources and mounts."
-            echo "   Recreate it with: container delete coderunner && ./install.sh [options]"
-            exit 1
+        local saved why="" existing_network
+        # An installer without profiles saved no profile line, and one from before configurable resources and
+        # mounts saved nothing (8 CPUs, 4 GB). Their sandbox ran Jupyter and a browser: the full profile.
+        if [ -f "$CONFIG_FILE" ]; then saved=$(cat "$CONFIG_FILE"); else saved=$'cpus=8\nmemory=4g'; fi
+        if ! printf '%s\n' "$saved" | grep -q '^profile='; then
+            saved=$(printf '%s\n' "$saved" | awk '{print} /^memory=/ {print "profile=full"}')
+            # Its image predates the shell, terminal and desktop the assistant uses, and it has no data volume.
+            [ "$ASSISTANT" = "1" ] && why="it was made by an installer without profiles, and the assistant needs a newer image"
+        fi
+        existing_network=$(container inspect coderunner | python3 -c '
+import json, sys
+networks = json.load(sys.stdin)[0]["configuration"]["networks"]
+print(networks[0]["network"] if networks else "default")
+')
+        if [ "$saved" != "$config_now" ]; then
+            why="its settings differ ($(describe_difference "$saved" "$config_now"))"
+        elif [ "$existing_network" != "$EXPECTED_NETWORK" ]; then
+            why="it uses network '$existing_network', but '$EXPECTED_NETWORK' was requested"
+        fi
+        if [ -n "$why" ]; then
+            replace_sandbox container "$why" || exit 1
+        elif [ "$(cat "$CONFIG_FILE" 2>/dev/null)" != "$config_now" ]; then
+            printf '%s' "$config_now" > "$CONFIG_FILE"       # the same settings, saved in this installer's form
         fi
     fi
 
@@ -553,23 +629,12 @@ except Exception:
 
     echo "Trying to resume any existing coderunner container..."
     if container inspect coderunner &>/dev/null; then
-        existing_network=$(container inspect coderunner | python3 -c '
-import json, sys
-networks = json.load(sys.stdin)[0]["configuration"]["networks"]
-print(networks[0]["network"] if networks else "default")
-')
-        if [ "$existing_network" != "$EXPECTED_NETWORK" ]; then
-            container stop coderunner 2>/dev/null || true
-            echo "❌ Existing container uses network '$existing_network', but '$EXPECTED_NETWORK' was requested."
-            echo "   Recreate it with: container delete coderunner && ./install.sh --network $NETWORK_MODE"
-            exit 1
-        fi
         if container start coderunner; then
             wait_for_server || exit 1
             return 0
         fi
-        echo "❌ Existing coderunner container could not be started."
-        echo "   Check its logs, or recreate it with: container delete coderunner && ./install.sh [options]"
+        echo "❌ The existing sandbox could not be started. Check its logs with: container logs coderunner"
+        echo "   Then run ./install.sh again. Deleting it would lose the files it keeps only inside itself."
         exit 1
     fi
 
