@@ -253,7 +253,7 @@ class MacUpgradeTests(unittest.TestCase):
         [run] = [c for c in box.calls() if c.startswith("run ")]
         for part in ("--cpus 6", "--memory 4g", f"--volume {source}:/workspace/proj ", "CODERUNNER_PROFILE=lite"):
             self.assertIn(part, run)
-        self.assertEqual((box.crhome / "container-config").read_text(), saved.replace("2g", "4g"))
+        self.assertEqual((box.crhome / "container-config").read_text(), saved.replace("memory=2g", "memory=4g"))
 
     def test_at_a_terminal_it_asks_first(self):
         box = Sandbox()
