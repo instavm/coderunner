@@ -84,6 +84,9 @@ NAV_START_WINDOW = 0.5      # how long a click or key press gets to start a navi
 # shows so. After HANDOFF_WAIT the thread says what the task waits for and what it has so far, and it waits on
 # up to HANDOFF_MOST in all before carrying on without the step. It used to give up silently at ten minutes.
 HANDOFF_WAIT = 600
+# The sandbox's own services on its loopback (its API, code kernels, Playwright, screen), never opened as a page.
+SANDBOX_PORTS = {8222, 8888, 3000, 5900}
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 HANDOFF_RECHECK = 20.0
 HANDOFF_MOST = 1800
 LOOKS_DONE = "The page changed; it looks done."
@@ -430,6 +433,7 @@ class BrowserBroker:
         self._new_tabs: dict[str, list[str]] = {}         # tab -> popups it opened during the action
         self._screens_only = 0          # while a model that reads screenshots acts: no page text after actions
         self._dns: dict[str, tuple[float, str | None]] = {}
+        self._built: set[str] = set()   # loopback origins the assistant opened: a server it runs (computer mode)
         self._fronted: str | None = None            # the tab last brought to the front of the screen
 
     @property
@@ -1281,14 +1285,31 @@ class BrowserBroker:
     def _allowed_local(self, host: str) -> bool:
         return any(_matches(pattern, host) for pattern in self.config.get("browser.allow", []) or [])
 
-    async def _vet(self, url: str) -> tuple[str, str]:
-        """parse_url plus the local-network checks; returns (url, host) or raises."""
+    def _own_server(self, url: str, host: str, chosen: bool) -> bool:
+        """A page the assistant serves on its own computer, to check what it built. With browser.mode "computer"
+        Chrome runs on the sandbox's desktop, so its loopback is the sandbox, not the owner's Mac or network. The
+        assistant may open such an address itself (chosen); a page may then go on to other pages of that same
+        server, never to another loopback port, and the sandbox's own services stay closed."""
+        if self.mode != "computer" or host not in LOOPBACK:
+            return False
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        if port in SANDBOX_PORTS:
+            return False
+        origin = f"{host}:{port}"
+        if chosen:
+            self._built.add(origin)
+        return origin in self._built
+
+    async def _vet(self, url: str, chosen: bool = False) -> tuple[str, str]:
+        """parse_url plus the local-network checks; returns (url, host) or raises. chosen: the assistant wrote
+        this address itself (browser_open, browser_navigate), rather than a page leading there."""
         url, host = parse_url(url)
         if host == "about:blank":
             return url, host
         if local_problem(host) and self._admin_port(url):
             raise BrowserError("Blocked: the CodeRunner admin interface is never opened in the assistant's browser")
-        if self._allowed_local(host):
+        if self._allowed_local(host) or self._own_server(url, host, chosen):
             return url, host
         problem = local_problem(host) or await self._dns_problem(host)
         if problem:
@@ -1567,7 +1588,7 @@ class BrowserBroker:
                                          else {})}
 
     async def _open(self, url: str, tainted: bool) -> dict:
-        url, host = await self._vet(self._absolute(url, self._active))
+        url, host = await self._vet(self._absolute(url, self._active), chosen=True)
         await self._allow("browser.navigate", host, f"Open {url} in a new tab", tainted, url=url, chosen=True)
         cdp = await self._ensure()
         await self._trim_tabs(MAX_TABS - 1)
@@ -1579,7 +1600,7 @@ class BrowserBroker:
     async def _navigate(self, url: str, tab: str | None, tainted: bool) -> dict:
         if str(url or "").strip().startswith("/"):
             url = self._absolute(url, await self._target(tab))
-        url, host = await self._vet(url)
+        url, host = await self._vet(url, chosen=True)
         # chosen: the model wrote this URL, so it could carry data out (see Policy._leak_destination).
         await self._allow("browser.navigate", host, f"Open {url}", tainted, url=url, chosen=True)
         return await self._goto(await self._target(tab), url, host, tainted)

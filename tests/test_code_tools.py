@@ -1,0 +1,243 @@
+import base64
+import contextlib
+import io
+import os
+import pathlib
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+import httpx
+
+from coderunner.agent import RunContext, build_registry
+from coderunner.agent.tools import file_tools, sandbox_tools
+from coderunner.browser.broker import BrowserBroker
+from coderunner.browser.errors import BrowserError
+from coderunner.sandbox import files as sandbox_files
+from coderunner.server.gateway import admin_app
+from fakes import Svc
+
+ADMIN = "admin-token-0123456789abcdefghijklmnopq"
+
+
+class Kernel:
+    """The sandbox's code kernel, run here: the script the tools send is executed as the kernel would."""
+
+    def __init__(self, shell_cwd="/workspace/game"):
+        self.sessions, self.codes, self.shell_cwd = [], [], shell_cwd
+
+    async def start_session(self, session):
+        self.sessions.append(session)
+
+    async def execute(self, code, session_id=None):
+        self.codes.append((session_id, code))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            exec(code, {})
+        return {"stdout": out.getvalue(), "stderr": ""}
+
+    async def shell(self, command, session, timeout, background):
+        return {"output": "built", "exit_code": 0, "cwd": self.shell_cwd}
+
+
+def tools(svc) -> dict:
+    return {tool.name: tool for tool in sandbox_tools(svc)}
+
+
+def context():
+    ctx = RunContext(conversation="app:code")
+    ctx.seen = []
+    ctx.events = ctx.seen.append
+    return ctx
+
+
+class EditToolTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.svc = Svc()
+        self.svc.sandbox = Kernel()
+        self.svc.policy.check = mock.AsyncMock(return_value=True)
+        self.tools = tools(self.svc)
+
+    async def test_a_written_file_is_made_with_its_folders_and_shown_to_the_app(self):
+        ctx = context()
+        path = self.dir / "doom" / "index.html"
+        said = await self.tools["write_file"].handler({"path": str(path), "content": "<canvas></canvas>\n<p>hi</p>\n"}, ctx)
+        self.assertEqual(path.read_text(), "<canvas></canvas>\n<p>hi</p>\n")
+        self.assertEqual(said, f"Created {path} (2 lines).")
+        self.assertEqual(ctx.seen, [{"type": "file", "path": str(path), "body": "<canvas></canvas>\n<p>hi</p>\n",
+                                     "lines": 2, "cut": False, "op": "created"}])
+        self.assertEqual(self.svc.sandbox.sessions, [sandbox_files.SESSION])
+        said = await self.tools["write_file"].handler({"path": str(path), "content": "x"}, ctx)
+        self.assertEqual(said, f"Wrote {path} (1 lines).")
+        self.assertEqual(ctx.seen[-1]["op"], "written")
+
+    async def test_an_edit_replaces_text_found_once_and_shows_the_lines_around_it(self):
+        ctx = context()
+        path = self.dir / "game.js"
+        path.write_text("const speed = 1;\nconst fov = 60;\nloop();\n")
+        said = await self.tools["edit_file"].handler(
+            {"path": str(path), "old": "const fov = 60;", "new": "const fov = 75;\nconst depth = 16;"}, ctx)
+        self.assertEqual(path.read_text(), "const speed = 1;\nconst fov = 75;\nconst depth = 16;\nloop();\n")
+        self.assertIn(f"Edited {path} at line 2; it has 4 lines now:", said)
+        self.assertIn("    3  const depth = 16;", said)
+        self.assertEqual({k: ctx.seen[-1][k] for k in ("type", "op", "line", "until")},
+                         {"type": "file", "op": "edited", "line": 2, "until": 3})
+
+    async def test_an_edit_that_is_not_there_or_not_unique_changes_nothing_and_says_how_to_fix_it(self):
+        ctx = context()
+        path = self.dir / "a.py"
+        path.write_text("x = 1\nx = 1\n")
+        missing = await self.tools["edit_file"].handler({"path": str(path), "old": "y = 2", "new": "y = 3"}, ctx)
+        self.assertIn("is not in", missing)
+        twice = await self.tools["edit_file"].handler({"path": str(path), "old": "x = 1", "new": "x = 2"}, ctx)
+        self.assertIn("2 times", twice)
+        self.assertEqual(path.read_text(), "x = 1\nx = 1\n")
+        every = await self.tools["edit_file"].handler({"path": str(path), "old": "x = 1", "new": "x = 2", "all": True}, ctx)
+        self.assertIn("(2 places)", every)
+        self.assertEqual(path.read_text(), "x = 2\nx = 2\n")
+        self.assertIn("does not exist", await self.tools["edit_file"].handler(
+            {"path": str(self.dir / "gone.py"), "old": "a", "new": "b"}, ctx))
+        self.assertEqual([e["op"] for e in ctx.seen], ["edited"])
+
+    async def test_a_relative_path_starts_in_the_shell_s_directory(self):
+        self.assertEqual(sandbox_files.resolve("src/app.js", "/workspace/game"), "/workspace/game/src/app.js")
+        self.assertEqual(sandbox_files.resolve("../x", "/workspace/game"), "/workspace/x")
+        self.assertEqual(sandbox_files.resolve("x.txt"), "/workspace/x.txt")
+        self.assertEqual(sandbox_files.resolve("/app/uploads/outputs/a.pdf", "/workspace"), "/app/uploads/outputs/a.pdf")
+
+    async def test_files_are_not_written_without_approval(self):
+        self.svc.policy.check = mock.AsyncMock(return_value=False)
+        path = self.dir / "no.txt"
+        said = await self.tools["write_file"].handler({"path": str(path), "content": "x"}, context())
+        self.assertIn("did not approve", said)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.svc.sandbox.codes, [])
+
+    async def test_text_with_quotes_and_non_latin_characters_arrives_as_written(self):
+        path = self.dir / "q.txt"
+        text = 'He said "hi" \\n \'\'\' """ \x00 नमस्ते 😀\n'
+        said = await self.tools["write_file"].handler({"path": str(path), "content": text}, context())
+        self.assertEqual(said, f"Created {path} (1 lines).")
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    async def test_a_large_file_is_shown_cut_and_says_so(self):
+        ctx = context()
+        path = self.dir / "big.txt"
+        await self.tools["write_file"].handler({"path": str(path), "content": "a" * (sandbox_files.SHOWN + 10)}, ctx)
+        self.assertEqual(len(ctx.seen[-1]["body"]), sandbox_files.SHOWN)
+        self.assertTrue(ctx.seen[-1]["cut"])
+
+    async def test_files_a_command_made_in_the_workspace_are_named_to_the_app_and_not_to_the_model(self):
+        workspace = self.dir / "workspace"
+        (workspace / "node_modules" / "x").mkdir(parents=True)
+        (workspace / "node_modules" / "x" / "index.js").write_text("")
+        (workspace / "dist").mkdir()
+        (workspace / "dist" / "bundle.js").write_text("ok")
+        old = workspace / "old.txt"
+        old.write_text("")
+        os.utime(old, (1, 1))
+        self.svc.sandbox.shell_cwd = "/workspace/game"
+        ctx = context()
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)):
+            said = await self.tools["run_shell"].handler({"command": "npm run build"}, ctx)
+        self.assertNotIn("bundle.js", said)
+        self.assertEqual(ctx.seen, [{"type": "files_changed", "paths": [str(workspace / "dist" / "bundle.js")],
+                                     "more": 0}])
+
+    async def test_a_command_outside_the_workspace_is_not_followed_by_a_look_for_files(self):
+        self.svc.sandbox.shell_cwd = "/root"
+        ctx = context()
+        await self.tools["run_shell"].handler({"command": "date"}, ctx)
+        self.assertEqual(self.svc.sandbox.codes, [])
+        self.assertEqual(ctx.seen, [])
+
+    async def test_the_tools_are_offered_with_the_sandbox(self):
+        registry = build_registry(self.svc)
+        self.assertTrue(registry.tools["write_file"].sandbox_output)
+        self.assertTrue(registry.tools["edit_file"].sandbox_output)
+
+
+class OwnPictureTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from PIL import Image
+        self.dir = pathlib.Path(tempfile.mkdtemp()).resolve()
+        Image.new("RGB", (3200, 1600), (200, 30, 30)).save(self.dir / "shot.png")
+        self.svc = Svc()
+        self.svc.vision = True
+        self.svc.sandbox = Kernel()
+        self.svc.files = types.SimpleNamespace(folders=types.SimpleNamespace(inside=lambda path: False), sources=None)
+        self.view = {tool.name: tool for tool in file_tools(self.svc)}["file_view"]
+
+    async def test_a_screenshot_the_assistant_took_in_its_workspace_is_looked_at_in_the_sandbox(self):
+        from PIL import Image
+        ctx = context()
+        ctx.images = []
+        with mock.patch("coderunner.agent.tools.SANDBOX_ROOTS", ("/workspace/", str(self.dir) + "/")):
+            said = await self.view.handler({"path": str(self.dir / "shot.png")}, ctx)
+        self.assertEqual(said, "shot.png is attached to the next message.")
+        kind, data = ctx.images[0]
+        self.assertEqual(kind, "image/jpeg")
+        self.assertEqual(Image.open(io.BytesIO(base64.b64decode(data))).size, (1600, 800))
+
+    async def test_a_missing_picture_says_so(self):
+        ctx = context()
+        ctx.images = []
+        said = await self.view.handler({"path": "/workspace/none/shot.png"}, ctx)
+        self.assertEqual(said, "Error: /workspace/none/shot.png does not exist.")
+        self.assertEqual(ctx.images, [])
+
+
+class OwnServerTests(unittest.IsolatedAsyncioTestCase):
+    def broker(self, mode):
+        svc = Svc({"browser": {"mode": mode}})
+        return BrowserBroker(svc.config, svc.policy, svc.audit)
+
+    async def test_on_the_sandbox_s_desktop_the_assistant_may_open_a_server_it_runs_there(self):
+        broker = self.broker("computer")
+        self.assertEqual(await broker._vet("http://127.0.0.1:8765/doom.html", chosen=True),
+                         ("http://127.0.0.1:8765/doom.html", "127.0.0.1"))
+        await broker._vet("http://localhost:5173/", chosen=True)
+        # Its pages may lead to other pages of that server, and only that one.
+        await broker._vet("http://127.0.0.1:8765/level2.html")
+        with self.assertRaises(BrowserError):
+            await broker._vet("http://127.0.0.1:9000/")
+
+    async def test_the_sandbox_s_own_services_and_other_networks_stay_closed(self):
+        broker = self.broker("computer")
+        for url in ("http://127.0.0.1:8222/", "http://127.0.0.1:8888/api", "http://localhost:3000/",
+                    "http://127.0.0.1:8224/", "http://192.168.1.1/", "http://10.0.0.5:8765/"):
+            with self.assertRaises(BrowserError, msg=url):
+                await broker._vet(url, chosen=True)
+
+    async def test_a_browser_on_the_owner_s_mac_never_opens_loopback(self):
+        for mode in ("dedicated", "chrome"):
+            broker = self.broker(mode)
+            with self.assertRaises(BrowserError, msg=mode):
+                await broker._vet("http://127.0.0.1:8765/", chosen=True)
+
+
+class SandboxFileRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_code_tab_reads_a_file_from_the_sandbox_as_text(self):
+        folder = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (folder / "main.py").write_text("print('hi')\n")
+        (folder / "blob.bin").write_bytes(b"\x00\x01")
+        svc = Svc()
+        svc.registry = build_registry(svc)
+        app = admin_app(svc, types.SimpleNamespace(svc=svc))
+        admin = {"Authorization": "Bearer " + ADMIN}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8224") as c:
+            get = lambda path, **kw: c.get("/api/sandbox/file", params={"path": str(path)}, **kw)  # noqa: E731
+            self.assertEqual((await get(folder / "main.py", headers=admin)).status_code, 503)
+            svc.sandbox = Kernel()
+            self.assertEqual((await get(folder / "main.py", headers=admin)).json(),
+                             {"path": str(folder / "main.py"), "body": "print('hi')\n", "lines": 1, "cut": False})
+            self.assertEqual((await get(folder / "blob.bin", headers=admin)).json()["kind"], "binary")
+            self.assertEqual((await get(folder / "none.py", headers=admin)).status_code, 404)
+            self.assertEqual((await get("relative.py", headers=admin)).status_code, 400)
+            self.assertEqual((await get(folder / "main.py")).status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

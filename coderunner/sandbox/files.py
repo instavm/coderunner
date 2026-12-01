@@ -1,0 +1,132 @@
+"""Files on the assistant's own computer (the sandbox VM), written, edited and read through its code kernel.
+
+The assistant writes code with write_file and edit_file rather than shell heredocs, which small models break on
+quoting; each change is also an event the app's Code tab shows as it happens. The app reads a file back the same way
+to show one a command made. Everything runs in the sandbox: nothing here touches the owner's Mac.
+"""
+
+from __future__ import annotations
+
+import json
+
+SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
+WORKSPACE = "/workspace"
+SHOWN = 64_000                  # characters of a file the app gets with a change (the event is kept with the thread)
+READ_MOST = 400_000             # characters the Code tab reads of a file a command made
+CHANGED_MOST = 40               # files a command made or changed that are named to the app
+SKIP_DIRS = ("node_modules", ".git", "__pycache__", ".venv", "venv", ".cache", ".next")
+IMAGE_SIDE = 1600
+
+# Run in the kernel as one function, so nothing it names is left behind there.
+SCRIPT = r'''
+def _coderunner_file(a):
+    import base64, io, json, os, pathlib, time
+    out = {}
+    p = pathlib.Path(a.get("path") or "/")
+    try:
+        if a["op"] == "write":
+            out["created"] = not p.exists()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(a["content"], encoding="utf-8")
+        elif a["op"] == "edit":
+            text = p.read_text(encoding="utf-8")
+            count = text.count(a["old"])
+            if count == 0:
+                return {"error": "not_found"}
+            if count > 1 and not a.get("all"):
+                return {"error": "many", "count": count}
+            out["line"] = text[:text.index(a["old"])].count("\n") + 1
+            out["count"] = count if a.get("all") else 1
+            text = text.replace(a["old"], a["new"]) if a.get("all") else text.replace(a["old"], a["new"], 1)
+            p.write_text(text, encoding="utf-8")
+        elif a["op"] == "changed":
+            now, found, seen = time.time(), [], 0
+            for root, dirs, files in os.walk(a["root"]):
+                dirs[:] = [d for d in dirs if d not in a["skip"]]
+                for name in files:
+                    seen += 1
+                    path = os.path.join(root, name)
+                    try:
+                        if os.stat(path).st_mtime > a["since"]:
+                            found.append(path)
+                    except OSError:
+                        pass
+                if seen > 20000:
+                    break
+            return {"now": now, "paths": sorted(found)[:a["most"]], "more": max(0, len(found) - a["most"])}
+        elif a["op"] == "image":
+            from PIL import Image
+            with Image.open(p) as image:
+                image = image.convert("RGB")
+                image.thumbnail((a["side"], a["side"]))
+                buffer = io.BytesIO()
+                image.save(buffer, "JPEG", quality=85)
+            return {"jpeg": base64.b64encode(buffer.getvalue()).decode()}
+        raw = p.read_bytes()
+        if a["op"] == "read" and b"\0" in raw[:8192]:
+            return {"error": "binary", "size": len(raw)}
+        body = raw.decode("utf-8", errors="replace")
+        out.update(lines=body.count("\n") + (1 if body and not body.endswith("\n") else 0), size=len(body),
+                   body=body[:a["shown"]], cut=len(body) > a["shown"])
+        return out
+    except FileNotFoundError:
+        return {"error": "missing"}
+    except IsADirectoryError:
+        return {"error": "directory"}
+    except UnicodeDecodeError:
+        return {"error": "binary"}
+    except Exception as exc:
+        return {"error": "other", "detail": f"{type(exc).__name__}: {exc}"[:300]}
+print("\x1eCODERUNNER_FILE" + json.dumps(_coderunner_file(json.loads(ARGS))))
+del _coderunner_file
+'''
+MARK = "\x1eCODERUNNER_FILE"
+
+
+def resolve(path: str, cwd: str | None = None) -> str:
+    """An absolute path in the sandbox: a relative one is taken from the shell's directory, as the model meant it."""
+    import posixpath
+    path = str(path or "").strip()
+    return posixpath.normpath(path if path.startswith("/") else posixpath.join(cwd or WORKSPACE, path))
+
+
+async def run(sandbox, op: str, **args) -> dict:
+    """One file operation in the sandbox's kernel. Raises what the sandbox client raises when it is down."""
+    payload = json.dumps({"op": op, "shown": SHOWN, **args})
+    code = f"import json\nARGS = {json.dumps(payload)}\n" + SCRIPT + "del ARGS\n"
+    await sandbox.start_session(SESSION)
+    result = await sandbox.execute(code, session_id=SESSION)
+    stdout = str(result.get("stdout") or "")
+    if MARK not in stdout:
+        detail = (str(result.get("stderr") or "") or stdout).strip()[-300:]
+        return {"error": "other", "detail": detail or "the sandbox gave no answer"}
+    try:
+        return json.loads(stdout.rsplit(MARK, 1)[1].strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return {"error": "other", "detail": "the sandbox's answer could not be read"}
+
+
+def problem(path: str, found: dict) -> str:
+    """What a failed operation tells the model, in words it can act on."""
+    error = found.get("error")
+    if error == "missing":
+        return f"Error: {path} does not exist."
+    if error == "directory":
+        return f"Error: {path} is a folder, not a file."
+    if error == "binary":
+        return f"Error: {path} is not a text file."
+    if error == "not_found":
+        return (f"Error: the old text is not in {path}. Read the file (run_shell: cat -n) and copy the text exactly, "
+                "spaces and line breaks included.")
+    if error == "many":
+        return (f"Error: the old text is in {path} {found.get('count')} times. Include more of the lines around it so "
+                "it is found once, or set all=true to change every one.")
+    return f"Error: {found.get('detail') or 'the file could not be used'}."
+
+
+def excerpt(body: str, line: int, new: str, around: int = 3) -> str:
+    """The changed lines and a few on each side, numbered, so the model sees the edit landed as meant."""
+    lines = body.split("\n")
+    first = max(1, line - around)
+    last = min(len(lines), line + new.count("\n") + around)
+    return "\n".join(f"{n:>5}  {lines[n - 1]}" for n in range(first, last + 1))
