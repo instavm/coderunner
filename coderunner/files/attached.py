@@ -10,11 +10,16 @@ file directly inside its id's folder: a link planted there leads nowhere.
 
 from __future__ import annotations
 
+import contextlib
 import mimetypes
 import os
 import pathlib
 import re
 import secrets
+import shutil
+import stat
+import tempfile
+import time
 import unicodedata
 import urllib.parse
 
@@ -130,6 +135,48 @@ def output_path(name: str) -> pathlib.Path | None:
     if path.is_symlink() or not path.is_file() or path.resolve().parent != outputs_dir().resolve():
         return None
     return path
+
+
+SNAPSHOT_MAX = 2 << 30          # a file larger than this is not copied out to be opened
+SNAPSHOTS_KEPT_S = 86400
+
+
+def snapshot_output(relative: str) -> pathlib.Path | None:
+    """A copy, in a folder only this computer writes, of a file in the outputs folder (relative to it), or None.
+
+    The sandbox writes the outputs folder: a file checked there could be swapped for a link to somewhere else
+    before an app opens it. So it is read through descriptors that never follow a link, at every step from the
+    folder down, and the copy (not executable) is what is opened."""
+    parts = [part for part in pathlib.PurePosixPath(relative).parts if part not in ("", ".")]
+    if not parts or any(part in ("..", "/") or part.startswith("/") for part in parts):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fds = []
+    try:
+        fds.append(os.open(outputs_dir(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)))
+        for part in parts[:-1]:
+            fds.append(os.open(part, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow, dir_fd=fds[-1]))
+        fd = os.open(parts[-1], os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1])
+    except OSError:
+        return None
+    finally:
+        for opened in fds:
+            os.close(opened)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > SNAPSHOT_MAX:
+            return None
+        base = paths.home() / "run" / "opened"
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        now = time.time()
+        for old in base.iterdir():                  # yesterday's copies
+            with contextlib.suppress(OSError):
+                if now - old.stat().st_mtime > SNAPSHOTS_KEPT_S:
+                    shutil.rmtree(old)
+        target = pathlib.Path(tempfile.mkdtemp(dir=base)) / parts[-1]
+        with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
+            shutil.copyfileobj(source, copy)
+    return target
 
 
 def outputs_now() -> dict[str, float]:

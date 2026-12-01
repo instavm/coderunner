@@ -586,16 +586,28 @@ def admin_app(svc, daemon) -> Starlette:
         try:
             body = await request.json()
             asked = str(body.get("path") or "")
-            # A file a task made, linked by its path in the sandbox: the same file in the outputs folder here.
-            sandbox_outputs = attached.SANDBOX_DIR.rsplit("/", 1)[0]
-            if asked == sandbox_outputs or asked.startswith(sandbox_outputs + "/"):
-                asked = str(attached.outputs_dir()) + asked[len(sandbox_outputs):]
             path = pathlib.Path(os.path.expanduser(asked)).resolve()
         except Exception:
             return JSONResponse({"error": "Which file?"}, status_code=400)
-        outputs = attached.outputs_dir().resolve()
-        made = path.is_file() and path.is_relative_to(outputs)          # what the assistant's tasks made
-        shared = index is not None and (path.is_file() or path.is_dir()) and index.folders.inside(str(path))
+        # A file a task made: in the outputs folder, by its path in the sandbox or here. The sandbox writes that
+        # folder, so what is opened is a copy taken without following links (attached.snapshot_output).
+        relative = None
+        sandbox_outputs = attached.SANDBOX_DIR.rsplit("/", 1)[0]
+        if asked.startswith(sandbox_outputs + "/"):
+            relative = asked[len(sandbox_outputs) + 1:]
+        else:
+            plain = os.path.normpath(os.path.expanduser(asked))
+            for base in {os.path.normpath(str(attached.outputs_dir())), str(attached.outputs_dir().resolve())}:
+                if plain.startswith(base + os.sep):
+                    relative = plain[len(base) + 1:]
+        made = False
+        if relative is not None:
+            copy = await asyncio.to_thread(attached.snapshot_output, relative)
+            if copy is None:
+                return JSONResponse({"error": "That file is not in the assistant's outputs folder."}, status_code=404)
+            path, made = copy, True
+        shared = not made and index is not None and (path.is_file() or path.is_dir()) and \
+            index.folders.inside(str(path))
         if not (made or shared):
             if asked.startswith(("/workspace", "/app/", "/root", "/home/box", "/tmp")):
                 return JSONResponse({"error": "That file is inside the assistant's computer. Ask it to save the "

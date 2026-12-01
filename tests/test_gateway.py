@@ -260,6 +260,7 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         os.chmod(outputs / "setup.sh", 0o700)
         (elsewhere / "private.pdf").write_bytes(b"%PDF")
         (outputs / "link.pdf").symlink_to(elsewhere / "private.pdf")
+        home = pathlib.Path(tempfile.mkdtemp()).resolve()
         self.svc.files = None
         ran = []
 
@@ -269,7 +270,8 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         admin = {"Authorization": "Bearer " + ADMIN}
         with mock.patch("coderunner.server.gateway.subprocess.run", run), \
                 mock.patch("coderunner.server.gateway.sys.platform", "darwin"), \
-                mock.patch("coderunner.files.attached.outputs_dir", return_value=outputs):
+                mock.patch("coderunner.files.attached.outputs_dir", return_value=outputs), \
+                mock.patch("coderunner.core.paths.home", return_value=home):
             async with self.client() as client:
                 post = lambda path: client.post("/api/files/open", json={"path": str(path)}, headers=admin)  # noqa: E731
                 self.assertEqual((await post("/app/uploads/outputs/regional-restaurants-india.pdf")).json(),
@@ -283,8 +285,32 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
                 gone = await post("/workspace/report.pdf")
                 self.assertEqual(gone.status_code, 404)
                 self.assertIn("inside the assistant's computer", gone.json()["error"])
-        self.assertEqual(ran, [["open", str(outputs / "regional-restaurants-india.pdf")]] * 2 +
-                         [["open", "-R", str(outputs / "setup.sh")]])
+        # What was opened is a copy outside the folder the sandbox writes, never the file there.
+        self.assertEqual([argv[:-1] for argv in ran], [["open"], ["open"], ["open", "-R"]])
+        copies = [pathlib.Path(argv[-1]) for argv in ran]
+        self.assertTrue(all(home in copy.parents and outputs not in copy.parents for copy in copies))
+        self.assertEqual([copy.name for copy in copies], ["regional-restaurants-india.pdf"] * 2 + ["setup.sh"])
+        self.assertEqual(copies[0].read_bytes(), b"%PDF")
+        self.assertFalse(os.access(copies[2], os.X_OK))
+
+    def test_a_copy_is_taken_without_following_a_link_at_any_step(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from coderunner.files import attached
+        outputs, home = (pathlib.Path(tempfile.mkdtemp()).resolve() for _ in range(2))
+        secret = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (secret / "key.pdf").write_bytes(b"secret")
+        (outputs / "real").mkdir()
+        (outputs / "real" / "a.pdf").write_bytes(b"%PDF")
+        (outputs / "dir").symlink_to(secret)                  # a folder swapped for a link
+        (outputs / "real" / "b.pdf").symlink_to(secret / "key.pdf")
+        os.mkfifo(outputs / "pipe")
+        with mock.patch.object(attached, "outputs_dir", return_value=outputs), \
+                mock.patch("coderunner.core.paths.home", return_value=home):
+            self.assertEqual(attached.snapshot_output("real/a.pdf").read_bytes(), b"%PDF")
+            for bad in ("dir/key.pdf", "real/b.pdf", "pipe", "../x", "real/../../x", ""):
+                self.assertIsNone(attached.snapshot_output(bad), bad)
 
     async def test_the_search_box_asks_for_the_instant_answer_and_the_typing_search(self):
         asked = []
