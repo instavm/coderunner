@@ -1181,6 +1181,9 @@ def build_registry(svc) -> ToolRegistry:
         tools += schedule_tools(svc)
     if getattr(svc, "files", None) is not None:
         tools += file_tools(svc)
+    if getattr(svc, "tracker", None) is not None:
+        from ..server.tracker import tracker_tools
+        tools += tracker_tools(svc)
     tools += connector_tools(svc)
     tools += channel_tools(svc)
     return ToolRegistry(svc, tools)

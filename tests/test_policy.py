@@ -133,7 +133,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_after_one_approval_expires_the_task_waits_briefly_for_the_next(self):
         from coderunner.safety import policy as module
         policy = make_policy({"agent": {"approval_timeout": 0.2}})
-        run = SimpleNamespace(content_tainted=False, private_sources=set(), shared=set(), unanswered=0)
+        run = SimpleNamespace(content_tainted=False, private_sources=set(), shared=set(), unanswered=0, expired=[])
         token = current_run.set(run)
         try:
             with mock.patch.object(module, "AWAY_WAIT", 0.01):
@@ -146,6 +146,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await policy.check(step))
                 self.assertLess(asyncio.get_running_loop().time() - started, 0.15)
                 self.assertEqual(run.unanswered, 2)
+                self.assertEqual(run.expired, ["Click Share", "Click Share"])     # reminded later (tracker)
                 self.assertEqual(policy.pending(), [])
         finally:
             current_run.reset(token)

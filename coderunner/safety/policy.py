@@ -322,6 +322,10 @@ class Policy:
             run = current_run.get()
             if run is not None and hasattr(run, "unanswered"):
                 run.unanswered += 1
+            if run is not None and isinstance(getattr(run, "expired", None), list):
+                row = self.get(approval_id)
+                if row is not None and row.summary:
+                    run.expired.append(row.summary)
             return False
         finally:
             if not still_open:

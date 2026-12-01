@@ -11,6 +11,7 @@ import signal
 import sys
 import socket
 import subprocess
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -69,6 +70,7 @@ class Services:
     driver: Any = None              # agent.driver.Driver: a screenshot-driven model for browser tasks
     hardware: Any = None            # detected Hardware profile (used for tiered slots and memory policies)
     pool: Any = None                # models.pool.ModelPool: role routing and indexing-yield policy
+    tracker: Any = None             # server.tracker.Tracker: outcomes kept an eye on after a task answered
 
 
 class _Server(uvicorn.Server):
@@ -538,6 +540,8 @@ class Daemon:
         from ..agent.scheduler import Scheduler
         svc.scheduler = Scheduler(store, audit, self._run_schedule, self._deliver_schedule,
                                   tz=self.config.get("owner.timezone") or None)
+        from .tracker import Tracker
+        svc.tracker = Tracker(store, self._follow_up_check, self._follow_up_remind)
 
         from ..voice import Voice
         svc.voice = Voice(self.config)      # usable once `coderunner voice setup` has run, no restart needed
@@ -619,6 +623,9 @@ class Daemon:
         if speaker is not None and not remote:
             # Where voice and the assistant's model take turns, voice ends now and the model is loaded again.
             await speaker.turns.make_way()
+        tracker = getattr(self.svc, "tracker", None)
+        if tracker is not None and sender_is_owner and not str(origin).startswith(("schedule:", "followup:")):
+            tracker.answered(conversation)      # they are here: no reminder of what waited on them
         lock = self._locks.setdefault(conversation, asyncio.Lock())
         async with lock:
             ctx = RunContext(conversation=conversation, origin=origin or conversation, channel=channel,
@@ -632,7 +639,11 @@ class Daemon:
                 ctx.taint()
             if remote:
                 self.svc.audit.write("task.remote", conversation=conversation, model=agent.llm.model)
-            return await agent.run(ctx, text, images=images)
+            try:
+                return await agent.run(ctx, text, images=images)
+            finally:
+                if tracker is not None and ctx.expired:
+                    tracker.ask(conversation, ctx.expired)      # reminded later (server.tracker)
 
     async def claude_agent(self):
         """An agent on Anthropic's API for one task the owner sent there, with the kept key, beside the local model
@@ -703,6 +714,37 @@ class Daemon:
             raise RuntimeError("the run failed; its thread says how")
         # The answer is in the thread already; it is passed on only for the desktop notification.
         return (ended.get("reply") or "") if ended.get("status") == "done" else ""
+
+    async def _follow_up_check(self, row: dict, prompt: str) -> None:
+        """A follow-up's look (server.tracker), in its thread: an app thread's as a task there, a channel's as a
+        message whose answer is sent back to the chat."""
+        conversation, origin = row["conversation"], f"followup:{row['id']}"
+        channel, _, chat_id = conversation.partition(":")
+        if channel == "app" and getattr(self, "tasks", None) is not None:
+            started = self.tasks.start(conversation, prompt, origin)
+            await asyncio.shield(self.tasks.wait(started["id"]))
+            return
+        reply = await self.handle_message(channel, chat_id, prompt, origin=origin)
+        sender = self.svc.channels.get(channel)
+        if sender is not None and reply:
+            await sender.send(chat_id, reply)
+
+    async def _follow_up_remind(self, conversation: str, text: str) -> None:
+        """A reminder in the thread (kept with its messages, so a "go ahead" next is understood), sent to its chat,
+        or shown in the app with a desktop notification."""
+        self.svc.store.execute("INSERT INTO messages(conversation, role, content, created) VALUES (?, ?, ?, ?)",
+                               (conversation, "assistant", json.dumps(text), time.time()))
+        channel, _, chat_id = conversation.partition(":")
+        sender = self.svc.channels.get(channel)
+        if sender is not None:
+            await sender.send(chat_id, text)
+            return
+        tasks = getattr(self, "tasks", None)
+        latest = tasks.tasks(conversation)[-1:] if tasks is not None else []
+        if latest:
+            self.bus.publish({"task": latest[0]["id"], "conversation": conversation, "type": "talk", "say": text})
+        if self.config.get("owner.desktop_notifications", True):
+            await notify_desktop("CodeRunner", text)
 
     async def _deliver_schedule(self, schedule: dict, text: str) -> None:
         channel = self.svc.channels.get(schedule.get("channel") or "")
@@ -836,6 +878,7 @@ class Daemon:
         if cfg.get("sandbox.network") == "proxy":
             self._tasks.append(asyncio.create_task(self._proxy_with_retry(proxy_servers)))
         self._tasks.append(asyncio.create_task(svc.scheduler.run_forever()))
+        self._tasks.append(asyncio.create_task(svc.tracker.run_forever()))
         self._tasks.append(asyncio.create_task(self._index_files()))
         self._tasks.append(asyncio.create_task(self.computer.watch_disk()))     # the VM's disk kept small
         if svc.chrome is not None:

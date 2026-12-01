@@ -242,6 +242,9 @@ class Tasks:
         The owner's message to a thread whose task of theirs is still running (or queued) is not a task of its
         own: it goes to that task, which reads it at its next step (steer)."""
         from ..files import attached
+        tracker = getattr(self.daemon.svc, "tracker", None)
+        if tracker is not None and by_owner(origin):
+            tracker.answered(conversation)      # they wrote: no reminder of what waited on them (server.tracker)
         if by_owner(origin) and not remote and not routine and not time_limit:
             busy = self._steerable(conversation)
             if busy is not None:
