@@ -66,16 +66,22 @@ class Tracker:
         self.store, self._check, self._remind, self.now = store, check, remind, clock
         self.store.execute("""CREATE TABLE IF NOT EXISTS follow_ups (
             id INTEGER PRIMARY KEY, conversation TEXT, kind TEXT, what TEXT, done_when TEXT, due REAL,
-            spacing REAL, tries INTEGER DEFAULT 0, status TEXT DEFAULT 'open', created REAL, closed REAL)""")
+            spacing REAL, tries INTEGER DEFAULT 0, status TEXT DEFAULT 'open', created REAL, closed REAL,
+            tainted INTEGER DEFAULT 0, owner INTEGER DEFAULT 1)""")
         self._running: set[int] = set()
+        self._heard: dict[str, float] = {}      # when the owner last wrote in each thread
 
     # ---- opening and closing ---------------------------------------------------------------------------------
 
-    def open_check(self, conversation: str, what: str, done_when: str, after: float) -> int:
+    def open_check(self, conversation: str, what: str, done_when: str, after: float, *, tainted: bool = False,
+                   owner: bool = True) -> int:
+        """tainted: opened after reading untrusted content; owner: by the owner (not another person in a chat).
+        Its runs start as untrusted as it was opened."""
         now = self.now()
         cur = self.store.execute(
-            "INSERT INTO follow_ups(conversation, kind, what, done_when, due, spacing, created) "
-            "VALUES (?, 'check', ?, ?, ?, ?, ?)", (conversation, what[:300], done_when[:300], now + after, after, now))
+            "INSERT INTO follow_ups(conversation, kind, what, done_when, due, spacing, created, tainted, owner) "
+            "VALUES (?, 'check', ?, ?, ?, ?, ?, ?, ?)",
+            (conversation, what[:300], done_when[:300], now + after, after, now, int(bool(tainted)), int(bool(owner))))
         return int(cur.lastrowid)
 
     def reschedule(self, id: int, after: float) -> None:
@@ -86,12 +92,15 @@ class Tracker:
         self.store.execute("UPDATE follow_ups SET status = ?, closed = ? WHERE id = ? AND status = 'open'",
                            (status, self.now(), id))
 
-    def ask(self, conversation: str, what: list[str]) -> None:
-        """Approvals the owner let expire in this thread: reminded later, one reminder for them together."""
-        what = [w.strip().splitlines()[0][:160] for w in what if w and w.strip()]
+    def ask(self, conversation: str, expired: list) -> None:
+        """Approvals the owner let expire in this thread ({"what", "at"} each): reminded later, together. One that
+        expired before the owner last wrote there is theirs already."""
+        heard = self._heard.get(conversation, 0.0)
+        what = [str(item.get("what") or "").strip().splitlines()[0][:160] for item in expired
+                if isinstance(item, dict) and str(item.get("what") or "").strip() and float(item.get("at") or 0) > heard]
         if not what or conversation.startswith("slice:"):
             return
-        self.answered(conversation)             # the latest ask replaces an older one
+        self._close_asks(conversation)          # the latest ask replaces an older one
         now = self.now()
         self.store.execute(
             "INSERT INTO follow_ups(conversation, kind, what, done_when, due, spacing, created) "
@@ -99,7 +108,16 @@ class Tracker:
                                                  now + ASK_SPACING[0], ASK_SPACING[0], now))
 
     def answered(self, conversation: str) -> None:
-        """The owner wrote in the thread: what was waiting on them there is theirs now."""
+        """The owner wrote in the thread: what was waiting on them there is theirs now, including an approval that
+        expired a moment ago in a run that has not ended yet."""
+        self._heard[conversation] = time.time()
+        self._close_asks(conversation)
+
+    def forget(self, conversation: str) -> None:
+        """The thread was deleted: nothing more is checked or said there."""
+        self.store.execute("DELETE FROM follow_ups WHERE conversation = ?", (conversation,))
+
+    def _close_asks(self, conversation: str) -> None:
         self.store.execute("UPDATE follow_ups SET status = 'answered', closed = ? WHERE conversation = ? "
                            "AND kind = 'ask' AND status = 'open'", (self.now(), conversation))
 
@@ -191,7 +209,18 @@ def tracker_tools(svc) -> list:
             return "Error: give what to check and check_in as a duration (30m, 2h, 1d)."
         if str(ctx.conversation).startswith("slice:"):
             return "Error: a part of a task does not open follow-ups; say it in your answer."
-        tracker.open_check(ctx.conversation, what, done_when, after)
+        steered = bool(ctx.tainted or not ctx.origin_is_owner)
+        if steered:
+            # As a routine: one asked for after reading untrusted content, or by someone else, is the owner's to
+            # allow, and its runs stay untrusted.
+            from ..safety.policy import Action
+            summary = f"Check again in {args['check_in']} whether {what}" + (f" (done when: {done_when})"
+                                                                              if done_when else "")
+            if not await svc.policy.check(Action("schedule.create", f"in {args['check_in']}", summary,
+                                                 {"what": what, "done_when": done_when}, tainted=True),
+                                          origin=ctx.origin):
+                return "Error: the owner did not approve this follow-up."
+        tracker.open_check(ctx.conversation, what, done_when, after, tainted=steered, owner=ctx.origin_is_owner)
         return f"I'll check in {args['check_in']} and tell the owner here. Say so in your answer."
 
     return [Tool("follow_up", "Keep an eye on an outcome that happens later (a refund, a build, a reply, a delivery, "

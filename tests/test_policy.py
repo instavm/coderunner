@@ -146,7 +146,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await policy.check(step))
                 self.assertLess(asyncio.get_running_loop().time() - started, 0.15)
                 self.assertEqual(run.unanswered, 2)
-                self.assertEqual(run.expired, ["Click Share", "Click Share"])     # reminded later (tracker)
+                self.assertEqual([item["what"] for item in run.expired], ["Click Share"] * 2)   # reminded later
                 self.assertEqual(policy.pending(), [])
         finally:
             current_run.reset(token)

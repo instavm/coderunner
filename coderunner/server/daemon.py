@@ -720,11 +720,13 @@ class Daemon:
         message whose answer is sent back to the chat."""
         conversation, origin = row["conversation"], f"followup:{row['id']}"
         channel, _, chat_id = conversation.partition(":")
+        tainted = bool(row.get("tainted"))      # as untrusted as the run that opened it
         if channel == "app" and getattr(self, "tasks", None) is not None:
-            started = self.tasks.start(conversation, prompt, origin)
+            started = self.tasks.start(conversation, prompt, origin, tainted=tainted)
             await asyncio.shield(self.tasks.wait(started["id"]))
             return
-        reply = await self.handle_message(channel, chat_id, prompt, origin=origin)
+        reply = await self.handle_message(channel, chat_id, prompt, origin=origin, tainted=tainted,
+                                          sender_is_owner=bool(row.get("owner", 1)))
         sender = self.svc.channels.get(channel)
         if sender is not None and reply:
             await sender.send(chat_id, reply)
