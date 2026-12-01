@@ -284,6 +284,35 @@ class ChromeCacheTests(unittest.TestCase):
         self.assertIn("--disk-cache-size=268435456", argv)
         self.assertIn("--user-data-dir=/home/box/.config/coderunner-chrome", argv)
         self.assertIn("--remote-debugging-pipe", argv)
+        self.assertNotIn("--no-sandbox", argv)
+
+    def test_chrome_drops_its_own_sandbox_only_where_it_gets_no_user_namespace(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            import desktop
+        finally:
+            sys.path.remove(str(ROOT))
+        account = types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+        for code, sandboxed in ((0, True), (1, False)):
+            with self.subTest(code=code), mock.patch.object(desktop, "_namespaces", None), \
+                    mock.patch.object(desktop.subprocess, "run",
+                                      return_value=subprocess.CompletedProcess([], code)) as run:
+                self.assertEqual(desktop.user_namespaces(account), sandboxed)
+                self.assertEqual(desktop.user_namespaces(account), sandboxed)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.kwargs["user"], account.pw_uid)
+        with mock.patch.object(desktop, "_namespaces", None), \
+                mock.patch.object(desktop.subprocess, "run", side_effect=OSError("no python")):
+            self.assertFalse(desktop.user_namespaces(account))
+        argv = desktop.chrome_argv(pathlib.Path("/home/box/.config/coderunner-chrome"), sandbox=False)
+        self.assertEqual(argv[:3], [desktop.CHROME, "--user-data-dir=/home/box/.config/coderunner-chrome",
+                                    "--no-sandbox"])
+
+    def test_the_desktop_browser_button_drops_the_sandbox_the_same_way(self):
+        script = (ROOT / "desktop-setup.sh").read_text()
+        helper = script.split("cat > /usr/local/bin/coderunner-browser <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+        self.assertIn("unshare --user true", helper)
+        self.assertIn("$sandbox --no-first-run", helper)
 
 
 class StartTidyTests(unittest.TestCase):

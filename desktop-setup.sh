@@ -37,7 +37,12 @@ profile="$HOME/.config/coderunner-chrome"
 if pgrep -u "$(id -u)" -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
     exec /usr/bin/google-chrome-stable --user-data-dir="$profile" "$@"
 fi
-exec /usr/bin/google-chrome-stable --user-data-dir="$HOME/.config/coderunner-chrome-owner" --no-first-run "$@"
+# As in desktop.py: under Docker's seccomp profile Chrome gets no user namespace for its sandbox and quits.
+sandbox=
+if command -v unshare >/dev/null 2>&1 && ! unshare --user true >/dev/null 2>&1; then
+    sandbox=--no-sandbox
+fi
+exec /usr/bin/google-chrome-stable --user-data-dir="$HOME/.config/coderunner-chrome-owner" $sandbox --no-first-run "$@"
 EOF
 chmod 755 /usr/local/bin/coderunner-browser
 mkdir -p /usr/share/xfce4/helpers
