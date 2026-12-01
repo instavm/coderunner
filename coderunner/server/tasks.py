@@ -243,6 +243,9 @@ class Tasks:
         The owner's message to a thread whose task of theirs is still running (or queued) is not a task of its
         own: it goes to that task, which reads it at its next step (steer)."""
         from ..files import attached
+        tracker = getattr(self.daemon.svc, "tracker", None)
+        if tracker is not None and by_owner(origin):
+            tracker.answered(conversation)      # they wrote: no reminder of what waited on them (server.tracker)
         if by_owner(origin) and not remote and not routine and not time_limit:
             busy = self._steerable(conversation)
             if busy is not None:
@@ -388,6 +391,9 @@ class Tasks:
         (a question about the work, thanks), under the owner's words (heard) after the thread's latest task.
         Nothing in a thread with no task yet."""
         say, heard = (say or "").strip()[:400], (heard or "").strip()[:2000]
+        tracker = getattr(self.daemon.svc, "tracker", None)
+        if heard and tracker is not None:
+            tracker.answered(conversation)      # "thanks, that's all" is the owner writing too
         task = (started or {}).get("id")
         if task:
             if not say:
@@ -754,6 +760,9 @@ class Tasks:
         for table in ("messages", "tasks", "task_events", "conversation_titles"):
             with contextlib.suppress(Exception):
                 self.store.execute(f"DELETE FROM {table} WHERE conversation = ?", (conversation,))
+        tracker = getattr(self.daemon.svc, "tracker", None)
+        if tracker is not None:
+            tracker.forget(conversation)        # its follow-ups and reminders go with it
         # Page pictures are named after their task; files the owner attached are kept under their own id.
         for task_id in ids:
             for shot in shots_dir().glob(f"{task_id}-*.jpg") if shots_dir().exists() else []:
