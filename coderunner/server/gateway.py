@@ -581,13 +581,25 @@ def admin_app(svc, daemon) -> Starlette:
         only a file in the shared folders. Documents, pictures, sound and video open in their usual app; anything
         that could run (an app, a script, code) is shown in Finder instead, so a link written by a model never
         starts a program. A folder (search finds those too) is shown in Finder: an app is a folder as well."""
+        from ..files import attached
         index = svc.files
         try:
             body = await request.json()
-            path = pathlib.Path(os.path.expanduser(str(body.get("path") or ""))).resolve()
+            asked = str(body.get("path") or "")
+            # A file a task made, linked by its path in the sandbox: the same file in the outputs folder here.
+            sandbox_outputs = attached.SANDBOX_DIR.rsplit("/", 1)[0]
+            if asked == sandbox_outputs or asked.startswith(sandbox_outputs + "/"):
+                asked = str(attached.outputs_dir()) + asked[len(sandbox_outputs):]
+            path = pathlib.Path(os.path.expanduser(asked)).resolve()
         except Exception:
             return JSONResponse({"error": "Which file?"}, status_code=400)
-        if index is None or not (path.is_file() or path.is_dir()) or not index.folders.inside(str(path)):
+        outputs = attached.outputs_dir().resolve()
+        made = path.is_file() and path.is_relative_to(outputs)          # what the assistant's tasks made
+        shared = index is not None and (path.is_file() or path.is_dir()) and index.folders.inside(str(path))
+        if not (made or shared):
+            if asked.startswith(("/workspace", "/app/", "/root", "/home/box", "/tmp")):
+                return JSONResponse({"error": "That file is inside the assistant's computer. Ask it to save the "
+                                              "file to its outputs folder."}, status_code=404)
             return JSONResponse({"error": "That file is not in your shared folders."}, status_code=404)
         from ..files.kinds import AUDIO, DATA, DOCS, IMAGES, PROSE, VIDEO
         opens = (path.is_file() and path.suffix.lower() in PROSE | DATA | DOCS | IMAGES | AUDIO | VIDEO

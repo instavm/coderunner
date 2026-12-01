@@ -248,6 +248,44 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ran, [["open", str(shared / "Lease.pdf")], ["open", "-R", str(shared / "run.command")],
                                ["open", "-R", str(shared / "tool.py")]])
 
+    async def test_a_file_a_task_made_opens_by_its_path_here_or_in_the_sandbox(self):
+        import os
+        import subprocess
+        import tempfile
+        from unittest import mock
+        outputs = pathlib.Path(tempfile.mkdtemp()).resolve()
+        elsewhere = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (outputs / "regional-restaurants-india.pdf").write_bytes(b"%PDF")
+        (outputs / "setup.sh").write_text("echo hi")
+        os.chmod(outputs / "setup.sh", 0o700)
+        (elsewhere / "private.pdf").write_bytes(b"%PDF")
+        (outputs / "link.pdf").symlink_to(elsewhere / "private.pdf")
+        self.svc.files = None
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        admin = {"Authorization": "Bearer " + ADMIN}
+        with mock.patch("coderunner.server.gateway.subprocess.run", run), \
+                mock.patch("coderunner.server.gateway.sys.platform", "darwin"), \
+                mock.patch("coderunner.files.attached.outputs_dir", return_value=outputs):
+            async with self.client() as client:
+                post = lambda path: client.post("/api/files/open", json={"path": str(path)}, headers=admin)  # noqa: E731
+                self.assertEqual((await post("/app/uploads/outputs/regional-restaurants-india.pdf")).json(),
+                                 {"opened": True, "shown": False})
+                self.assertEqual((await post(outputs / "regional-restaurants-india.pdf")).json(),
+                                 {"opened": True, "shown": False})
+                self.assertEqual((await post("/app/uploads/outputs/setup.sh")).json(), {"opened": False, "shown": True})
+                # A link the sandbox left there leads nowhere outside it.
+                self.assertEqual((await post("/app/uploads/outputs/link.pdf")).status_code, 404)
+                self.assertEqual((await post("/app/uploads/outputs/../../../etc/hosts")).status_code, 404)
+                gone = await post("/workspace/report.pdf")
+                self.assertEqual(gone.status_code, 404)
+                self.assertIn("inside the assistant's computer", gone.json()["error"])
+        self.assertEqual(ran, [["open", str(outputs / "regional-restaurants-india.pdf")]] * 2 +
+                         [["open", "-R", str(outputs / "setup.sh")]])
+
     async def test_the_search_box_asks_for_the_instant_answer_and_the_typing_search(self):
         asked = []
 
