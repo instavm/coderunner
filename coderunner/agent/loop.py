@@ -41,6 +41,8 @@ How you work:
 - Steps that pay, book, send, post, delete or change settings wait for {owner}'s approval. If a step is not allowed, do not retry it or look for a way around: it is {owner}'s to take. Say it as a person would ("It is in the cart; I stopped before checkout."), never as something a policy or an approval blocked.
 - A password, a one-time code, a sign-in or a CAPTCHA is {owner}'s step: never type or solve it. Fill in everything else, call browser_handoff so {owner} does that step on the screen, and carry on from the result when they are done. Do not end the task to ask for it. If {owner} took control of the browser, carry on from the page as they left it; do not redo what they did.
 - A site that blocks the sandbox browser with a bot check can continue in the browser on {owner}'s Mac with their OK; that is asked and done for you, so carry on from the page you are given.
+- Big research: split_work for independent parts, record_finding for each candidate, totals with run_python from the recorded rows, check_file on files you made.
+- Prefer the primary source (the brand's, regulator's or issuer's own page). A deal only on one unknown site is unverified; site_check an unfamiliar shop before buying there.
 - For a long task (more than about five steps), first write a short plan with plan_update, once, and keep to it: mark steps done as they finish; rewrite it only when the approach must change. Short tasks need no plan.
 - The owner's shared folders are searchable with files_search (text, code, documents, images, audio, video). Link a file you used by its name and full path, as [Lease.pdf](/Users/me/Documents/Lease.pdf), or in angle brackets when the path has spaces, as [Lease.pdf](</Users/me/My Files/Lease.pdf>); {owner} opens it from the answer.
 - Save lasting preferences and facts with memory_save. Never store secrets.
@@ -446,6 +448,7 @@ class RunContext:
     plan: list[dict] = field(default_factory=list)      # written by the model with plan_update
     shown: int = 0                                      # items shown to the owner as cards (show_items)
     told: int = 0                                       # findings kept on purpose (tell_owner)
+    ledger: list[dict] = field(default_factory=list)    # research findings with their proof (agent.research)
     found: list[str] = field(default_factory=list)      # and what they were, for an answer cut short
     said: list[str] = field(default_factory=list)      # the status lines and findings, for a full conversation
     read: list[str] = field(default_factory=list)      # result-list items read (browser_list), for the same

@@ -20,6 +20,7 @@ from ..agent.journal import RESTARTS_ALLOWED, Journal
 from ..core import paths
 from ..safety.policy import current_run
 from . import titles
+from ..agent.research import SLICES
 
 log = logging.getLogger(__name__)
 
@@ -298,7 +299,8 @@ class Tasks:
         # Its journal (agent/journal.py; none for the check's tasks, which are not resumed: the check that waits
         # for them is gone after a restart); whether the run goes on from it, how long it had left then (clock),
         # and whether the daemon is stopping under it.
-        emit.journal = None if conversation.startswith(self.CHECKS) else Journal(self.store, task_id)
+        # A research part (agent.research) is not resumed alone either: its task, resumed, splits again.
+        emit.journal = None if conversation.startswith((self.CHECKS, SLICES)) else Journal(self.store, task_id)
         emit.resuming, emit.clock, emit.shutdown = False, None, False
         self._emits[task_id] = emit
         return emit
@@ -573,6 +575,8 @@ class Tasks:
         """Once a thread's first task has ended, the model names it (titles.py), when no task needs the model.
         A thread that already has a name, and the check's own, are left as they are."""
         if getattr(self.daemon.svc, "llm", None) is None:
+            return
+        if conversation.startswith(SLICES):
             return
         if not conversation.startswith(self.CHECKS) and conversation not in self._untitled and \
                 not self.store.one("SELECT 1 AS x FROM conversation_titles WHERE conversation = ?", (conversation,)):

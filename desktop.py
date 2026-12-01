@@ -213,9 +213,33 @@ class _PipeReader(asyncio.Protocol):
         self.relay.chrome_closed()
 
 
-def chrome_argv(profile: pathlib.Path) -> list[str]:
+# Chrome's own sandbox needs a user namespace. Docker's default seccomp profile refuses one, so Chrome there printed
+# "No usable sandbox!" and quit, and every browsing task failed. The Mac's container is a VM with its own kernel,
+# where the sandbox works and stays on. Asked once, as the desktop user, in a fresh single-threaded process.
+NAMESPACE_PROBE = "import os; os.unshare(os.CLONE_NEWUSER)"
+_namespaces: bool | None = None
+
+
+def user_namespaces(account: pwd.struct_passwd) -> bool:
+    global _namespaces
+    if _namespaces is None:
+        try:
+            probe = subprocess.run([sys.executable, "-I", "-c", NAMESPACE_PROBE], user=account.pw_uid,
+                                   group=account.pw_gid, extra_groups=[], cwd="/", stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            _namespaces = probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _namespaces = False
+        if not _namespaces:
+            log.warning("no user namespaces here (Docker's seccomp profile); Chrome runs without its own sandbox, "
+                        "inside the container's")
+    return _namespaces
+
+
+def chrome_argv(profile: pathlib.Path, sandbox: bool = True) -> list[str]:
     """Chrome as the assistant runs it on the desktop, driven over its DevTools pipe (fds 3 and 4)."""
-    return [CHROME, f"--user-data-dir={profile}", "--remote-debugging-pipe", "--no-first-run",
+    return [CHROME, f"--user-data-dir={profile}", *([] if sandbox else ["--no-sandbox"]),
+            "--remote-debugging-pipe", "--no-first-run",
             "--no-default-browser-check", "--hide-crash-restore-bubble", "--password-store=basic",
             "--disable-dev-shm-usage", "--start-maximized", f"--disk-cache-size={DISK_CACHE_BYTES}",
             "--lang=en-US",
@@ -255,6 +279,7 @@ class ChromeRelay:
             profile.mkdir(parents=True, exist_ok=True)
             for part in (profile.parent, profile):
                 os.chown(part, account.pw_uid, account.pw_gid)
+            sandbox = await asyncio.to_thread(user_namespaces, account)
             commands_r, commands_w = os.pipe()      # we write, Chrome reads on fd 3
             replies_r, replies_w = os.pipe()        # Chrome writes on fd 4, we read
             moved = []
@@ -266,7 +291,7 @@ class ChromeRelay:
             child_r, child_w = moved
             try:
                 self.process = _as_user(
-                    [sys.executable, "-I", "-c", TRAMPOLINE, str(child_r), str(child_w), *chrome_argv(profile)],
+                    [sys.executable, "-I", "-c", TRAMPOLINE, str(child_r), str(child_w), *chrome_argv(profile, sandbox)],
                     account, pass_fds=(child_r, child_w))
             finally:
                 os.close(child_r)
