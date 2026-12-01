@@ -1,5 +1,7 @@
 # --- IMPORTS ---
 import asyncio
+import contextlib
+import signal
 import json
 import logging
 import os
@@ -28,6 +30,11 @@ import socket
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from auth import BearerAuthentication
+import shell_session
+try:                                  # the owner's terminal (terminal.py, copied in beside this file)
+    import terminal
+except ImportError:                   # an older install without it: everything else works as before
+    terminal = None
 # --- CONFIGURATION & SETUP ---
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -73,6 +80,18 @@ MAX_RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_BASE = 2  # exponential backoff base
 
 # Jupyter connection settings
+# Profile "lite": no Jupyter server, no kernels and no Playwright browser. Code runs as plain processes in a
+# work folder per session (files persist between calls, variables do not), so the VM fits in about 1 GB.
+# The assistant browses with the owner's own browser on the host, not from the sandbox.
+PROFILE = os.environ.get("CODERUNNER_PROFILE", "full").strip().lower()
+LITE = PROFILE == "lite"
+EXEC_TIMEOUT = int(os.environ.get("CODERUNNER_EXEC_TIMEOUT", "600"))
+SHELLS = shell_session.Shells()       # one persistent bash per session, and the jobs started from them
+WORK_DIR = pathlib.Path(os.environ.get("CODERUNNER_WORK_DIR", "/app/uploads/work"))
+OUTPUT_LIMIT = 2_000_000
+LITE_NO_BROWSER = ("Error: this sandbox runs the lite profile without a browser; the assistant uses the owner's "
+                   "browser on the host instead.")
+
 JUPYTER_HTTP_URL = os.environ.get("CODERUNNER_JUPYTER_URL", "http://127.0.0.1:8888").rstrip("/")
 JUPYTER_WS_URL = "ws" + JUPYTER_HTTP_URL[len("http"):]
 
@@ -447,13 +466,44 @@ class PythonSession:
         }
 
 
+async def run_process(command: str, session_id: Optional[str]) -> str:
+    """Run Python as its own process in the session's work folder (lite profile).
+
+    Output and errors use the same shapes as kernel execution. A run that exceeds EXEC_TIMEOUT is killed
+    with every process it started.
+    """
+    folder = WORK_DIR / (session_id or "main")
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / ".coderunner-snippet.py"
+    script.write_text(command)
+    proc = await asyncio.create_subprocess_exec(
+        "python3", "-u", str(script), cwd=str(folder), stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), EXEC_TIMEOUT)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await proc.wait()
+        return f"Error: Execution timed out after {EXEC_TIMEOUT} seconds"
+    finally:
+        script.unlink(missing_ok=True)
+    text = out.decode(errors="replace")[:OUTPUT_LIMIT]
+    error = err.decode(errors="replace")[-OUTPUT_LIMIT:]
+    if proc.returncode != 0:
+        return f"Error: Execution Error:\n{text}{error}".rstrip()
+    combined = text + error
+    return combined if combined else "[Execution successful with no output]"
+
+
 class PythonSessionManager:
     def __init__(self):
         self.sessions: Dict[str, PythonSession] = {}
         self.lock = asyncio.Lock()
 
     async def start(self, requested_id: Optional[str] = None) -> PythonSessionInfo:
-        await kernel_pool.initialize()
+        if not LITE:
+            await kernel_pool.initialize()
         if requested_id is not None and not isinstance(requested_id, str):
             raise ValueError("Session ID must be a string.")
         session_id = requested_id or f"session_{uuid.uuid4().hex[:12]}"
@@ -466,8 +516,8 @@ class PythonSessionManager:
         async with self.lock:
             if session_id in self.sessions:
                 raise SessionConflictError(f"Session '{session_id}' already exists.")
-            kernel_id = await kernel_pool.get_available_kernel()
-            if not kernel_id:
+            kernel_id = "" if LITE else await kernel_pool.get_available_kernel()
+            if not LITE and not kernel_id:
                 raise NoKernelAvailableError(f"Maximum of {MAX_KERNELS} active sessions reached.")
             session = PythonSession(session_id=session_id, kernel_id=kernel_id)
             self.sessions[session_id] = session
@@ -483,6 +533,8 @@ class PythonSessionManager:
         async with session.execution_lock:
             if session.closed:
                 return f"Error: Session '{session_id}' is closed."
+            if LITE:
+                return await run_process(command, session_id)
             try:
                 return await _execute_on_kernel(session.kernel_id, command, ctx)
             except KernelExecutionError as exc:
@@ -503,7 +555,10 @@ class PythonSessionManager:
             raise ValueError(f"Session '{session_id}' not found.")
 
         async with session.execution_lock:
-            await kernel_pool.discard_kernel(session.kernel_id)
+            if LITE:
+                shutil.rmtree(WORK_DIR / session_id, ignore_errors=True)
+            else:
+                await kernel_pool.discard_kernel(session.kernel_id)
         logger.info(f"Stopped Python session {session_id}")
         return session.info(status="stopped")
 
@@ -693,7 +748,87 @@ async def _execute_on_kernel(kernel_id: str, command: str, ctx: Context) -> str:
         logger.error(error_msg, exc_info=not isinstance(e, websockets.exceptions.WebSocketException))
         raise KernelError(error_msg) from e
 
+# --- THE OWNER'S TERMINAL: the assistant's commands shown in it as they run ---
+
+def _echo(label: str):
+    """The assistant's command as a dim line in the owner's terminal, or None without the terminal."""
+    if terminal is None:
+        return None
+    try:
+        return terminal.TERMINAL.assistant(label)
+    except Exception as exc:          # showing it must never stop the command
+        logger.warning(f"Could not show the command in the terminal: {exc}")
+        return None
+
+
+async def shell_shown(session: str, command: str, timeout: float, background: bool = False):
+    """run_shell for every caller: the command runs in the session's own shell (never the owner's), and the
+    terminal shows it, its output as it streams and a non-zero exit."""
+    echo = _echo(terminal.shell_label(command)) if terminal is not None else None
+    if background:
+        job = await SHELLS.start_job(session, command)
+        if echo is not None:
+            echo.end(note=f"started in the background (job {job.get('job', '')})")
+        return job
+    try:
+        result = await SHELLS.run(session, command, timeout, on_output=echo.output if echo is not None else None)
+    except BaseException:
+        if echo is not None:
+            echo.end(note="stopped")
+        raise
+    if echo is not None:
+        echo.end(result.exit_code, note="stopped after the time limit" if result.timed_out else "")
+    return result
+
+
+async def python_shown(code: str, run) -> str:
+    """run_python for every caller: shown in the terminal as "python" and its first line, its output when it ends."""
+    echo = _echo(terminal.python_label(code)) if terminal is not None else None
+    try:
+        result = await run()
+    except BaseException:
+        if echo is not None:
+            echo.end(note="stopped")
+        raise
+    if echo is not None:
+        failed = isinstance(result, str) and result.startswith("Error:")
+        shown = "" if result == "[Execution successful with no output]" else result
+        echo.end(1 if failed else 0, output=shown, note="failed" if failed else "")
+    return result
+
+
 # --- MCP TOOLS ---
+@mcp.tool()
+async def run_shell(command: str, session_id: Optional[str] = None, timeout: int = shell_session.DEFAULT_TIMEOUT,
+                    background: bool = False) -> str:
+    """
+    Runs a bash command in this Linux VM (Debian, as root), in a shell that keeps its working directory,
+    variables and functions between calls of the same session, like a terminal. Anything can be installed
+    (apt-get, pip, npm) and stays installed. With background=true the command keeps running detached (a server,
+    a long build) and its job id is returned; read its output with shell_job.
+
+    Args:
+        command: The bash command or script.
+        session_id: Optional name of the shell to use (default "main").
+        timeout: Seconds before a foreground command is stopped (the shell itself lives on), at most 3600.
+        background: Run detached as a job instead of waiting for it.
+    """
+    session = session_id or "main"
+    if background:
+        return json.dumps(await shell_shown(session, command, timeout, background=True))
+    result = await shell_shown(session, command, timeout)
+    return json.dumps(result.__dict__)
+
+
+@mcp.tool()
+async def shell_job(job: str, stop: bool = False) -> str:
+    """Status and latest output of a job started by run_shell with background=true; stop=true stops it."""
+    try:
+        return json.dumps(SHELLS.stop_job(job) if stop else SHELLS.job(job))
+    except KeyError:
+        return json.dumps({"error": f"no job {job}"})
+
+
 @mcp.tool()
 async def execute_python_code(
     command: str,
@@ -710,9 +845,15 @@ async def execute_python_code(
         ctx: The MCP Context object, used for reporting progress.
         session_id: Optional named session created by start_python_session.
     """
+    return await python_shown(command, lambda: _execute_python(command, ctx, session_id))
+
+
+async def _execute_python(command: str, ctx: Context, session_id: Optional[str]) -> str:
     try:
+        if LITE and not session_id:
+            return await run_process(command, None)
         # Initialize kernel pool if not already done
-        if not kernel_pool._initialized:
+        if not LITE and not kernel_pool._initialized:
             await ctx.report_progress(progress=10, message="Initializing kernel pool...")
             await kernel_pool.initialize()
 
@@ -753,6 +894,8 @@ async def navigate_and_get_all_visible_text(url: str) -> str:
     Args:
         url: The URL of the webpage from which to retrieve text.
     """
+    if LITE:
+        return LITE_NO_BROWSER
     reason = await checked_url(url)
     if reason:
         return f"Error: {reason}"
@@ -1081,7 +1224,12 @@ class HostOriginValidator:
 
 async def api_health(request: Request):
     """Liveness for the installer and the container healthcheck: 200 only when the Jupyter server that runs
-    the kernels answers too, so a sandbox whose kernels cannot start is not reported healthy."""
+    the kernels answers too, so a sandbox whose kernels cannot start is not reported healthy. The lite profile has
+    no Jupyter (code runs as plain processes): there it is healthy when this server answers. (It said 503 for
+    ever, and the daemon's keeper took a healthy lite sandbox for a dead one and restarted it again and again.)"""
+    if os.environ.get("CODERUNNER_PROFILE", "full") == "lite":
+        return JSONResponse({"status": "ok", "jupyter": None, "profile": "lite",
+                             "sessions": len(python_sessions.sessions)})
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             response = await client.get(f"{JUPYTER_HTTP_URL}/api/status")
@@ -1192,6 +1340,8 @@ async def api_browser_navigate(request: Request):
             "error": "error message"
         }
     """
+    if LITE:
+        return JSONResponse({"error": LITE_NO_BROWSER}, status_code=501)
     try:
         # Parse request body
         body = await request.json()
@@ -1247,6 +1397,8 @@ async def api_browser_extract_content(request: Request):
             "status": "success"
         }
     """
+    if LITE:
+        return JSONResponse({"error": LITE_NO_BROWSER}, status_code=501)
     try:
         # Parse request body
         body = await request.json()
@@ -1327,14 +1479,65 @@ async def api_stop_session(request: Request):
         return JSONResponse({"error": str(exc)}, status_code=404)
 
 
+async def api_shell(request: Request):
+    """Run a command in a session's persistent bash, or start it as a job.
+
+    Request: {"command": "...", "session_id": "main", "timeout": 120, "background": false}
+    Response: {"output", "exit_code", "cwd", "timed_out", "omitted", "restarted"}, or the job for background.
+    """
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    command = body.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return JSONResponse({"error": "Missing command."}, status_code=400)
+    session = str(body.get("session_id") or "main")
+    timeout = float(body.get("timeout") or shell_session.DEFAULT_TIMEOUT)
+    if body.get("background"):
+        return JSONResponse(await shell_shown(session, command, timeout, background=True))
+    result = await shell_shown(session, command, timeout)
+    return JSONResponse(result.__dict__)
+
+
+async def api_shell_jobs(request: Request):
+    return JSONResponse({"jobs": SHELLS.list_jobs()})
+
+
+async def api_shell_job(request: Request):
+    job = request.path_params["job"]
+    try:
+        if request.method == "DELETE":
+            return JSONResponse(SHELLS.stop_job(job))
+        return JSONResponse(SHELLS.job(job, tail=int(request.query_params.get("tail", 20000))))
+    except KeyError:
+        return JSONResponse({"error": f"No job {job}."}, status_code=404)
+
+
+async def api_shell_session(request: Request):
+    return JSONResponse({"reset": await SHELLS.reset(request.path_params["session"])})
+
+
 # Add routes to the Starlette app
 app.add_route("/health", api_health, methods=["GET"])
+app.add_route("/v1/shell", api_shell, methods=["POST"])
+app.add_route("/v1/shell/jobs", api_shell_jobs, methods=["GET"])
+app.add_route("/v1/shell/jobs/{job}", api_shell_job, methods=["GET", "DELETE"])
+app.add_route("/v1/shell/sessions/{session}", api_shell_session, methods=["DELETE"])
 app.add_route("/execute", api_execute, methods=["POST"])
 app.add_route("/v1/sessions/session", api_start_session, methods=["POST"])
 app.add_route("/v1/sessions/session", api_get_session, methods=["GET"])
 app.add_route("/v1/sessions/session", api_stop_session, methods=["DELETE"])
 app.add_route("/v1/browser/interactions/navigate", api_browser_navigate, methods=["POST"])
 app.add_route("/v1/browser/interactions/content", api_browser_extract_content, methods=["POST"])
+# The sandbox's own computer: its screen (VNC details) and Chrome on it, driven by the daemon's browser broker.
+import desktop  # noqa: E402
+app.add_route("/v1/desktop", desktop.api_desktop, methods=["GET", "POST"])
+from starlette.routing import WebSocketRoute  # noqa: E402
+app.router.routes.append(WebSocketRoute("/v1/browser/cdp", desktop.cdp_socket))
+app.router.routes.append(WebSocketRoute("/v1/desktop/screen", desktop.screen_socket))
+if terminal is not None:              # the owner's terminal: a PTY as the desktop user, behind the same token
+    app.router.routes.append(WebSocketRoute("/v1/terminal", terminal.terminal_socket))
 
 # Wrap the app last so validation covers every route
 app = HostOriginValidator(BearerAuthentication(app))

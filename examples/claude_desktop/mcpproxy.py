@@ -4,6 +4,8 @@ import pathlib
 import socket
 import sys
 
+from fastmcp import FastMCP
+
 
 def api_token() -> str:
     """The sandbox token: CODERUNNER_API_TOKEN, else the file the installer wrote."""
@@ -18,8 +20,6 @@ def api_token() -> str:
         print("No sandbox token: run ./install.sh, or export CODERUNNER_API_TOKEN.", file=sys.stderr)
         sys.exit(1)
     return token
-
-from fastmcp import FastMCP
 
 
 def resolve_with_system_dns(hostname):

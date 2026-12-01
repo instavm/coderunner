@@ -16,6 +16,10 @@ curl() { command curl -H "Authorization: Bearer $TOKEN" "$@"; }
 SKILLS_DIR="${SKILLS_DIR:-$HOME/.coderunner/assets/skills/user}"
 PASS=0
 FAIL=0
+TOKEN="${CODERUNNER_API_TOKEN:-$(tr -d '[:space:]' < "${CODERUNNER_HOME:-$HOME/.coderunner}/api-token" 2>/dev/null)}"
+
+# Every request below is authenticated unless it says otherwise.
+curl() { command curl -H "Authorization: Bearer $TOKEN" "$@"; }
 
 check() {
     local name="$1" expected="$2" actual="$3"
@@ -48,10 +52,13 @@ check "foreign Origin is rejected" "403" "$code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: evil.example" "$BASE/health")
 check "foreign Host is rejected" "403" "$code"
 
-# 3b. A wrong token is refused
+# 3b. Anonymous and wrong credentials are rejected
+code=$(command curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/execute" \
+    -H "Content-Type: application/json" -d '{"code": "print(1)"}')
+check "anonymous execute is rejected" "401" "$code"
 code=$(command curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/execute" \
     -H "Authorization: Bearer wrong-token" -H "Content-Type: application/json" -d '{"code": "print(1)"}')
-check "wrong token is rejected" "401" "$code"
+check "wrong credential is rejected" "401" "$code"
 
 # 4. Code execution via the REST API
 resp=$(curl -s -X POST "$BASE/execute" -H "Content-Type: application/json" \
@@ -60,9 +67,14 @@ check "python execution works" "42" "$(field "$resp" stdout)"
 
 # 5. Browser navigation works when outbound networking is enabled
 if [ -z "${EGRESS_BLOCKED:-}" ]; then
-    resp=$(curl -s -X POST "$BASE/v1/browser/interactions/navigate" \
+    body=$(curl -s -X POST "$BASE/v1/browser/interactions/navigate" \
         -H "Content-Type: application/json" -d '{"url":"https://pypi.org"}')
-    check "browser navigation works" "success" "$(field "$resp" status)"
+    if echo "$body" | grep -q "lite profile"; then
+        echo "skip browser navigation (the lite profile has no browser in the sandbox)"
+    else
+        out=$(echo "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))')
+        check "browser navigation works" "success" "$out"
+    fi
 fi
 
 # 6. MCP endpoint accepts an initialize request

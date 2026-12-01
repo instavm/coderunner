@@ -1,433 +1,142 @@
-
 <div align="center">
 
-[![Start](https://img.shields.io/github/stars/instavm/coderunner?color=yellow&style=flat&label=%E2%AD%90%20stars)](https://github.com/instavm/coderunner/stargazers)
-[![License](http://img.shields.io/:license-Apache%202.0-green.svg?style=flat)](https://github.com/instavm/coderunner/blob/master/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/instavm/coderunner?color=yellow&style=flat&label=stars)](https://github.com/instavm/coderunner/stargazers)
+[![License](https://img.shields.io/badge/license-Apache%202.0-green.svg?style=flat)](LICENSE)
+
 </div>
 
-# CodeRunner: A local sandbox for your AI agents
+# CodeRunner: a private AI assistant with its own sandboxed computer
 
-CodeRunner helps you sandbox your AI agents and its actions inside a sandbox. 
+CodeRunner runs on your own computer. It picks a local model that suits your machine, does tasks on its own Linux computer in a VM that you can watch and take over, and searches the files you share with it.
 
-**Key use case:** Run AI agent code in a sandbox with explicitly chosen host mounts and network access. Isolation reduces risk; it does not prevent all data loss or exfiltration.
+The sandbox also serves your own agents: Claude Code, Codex and others can run code in it over MCP.
 
-For cloud managed VMs for agents, we have launched - [InstaVM - Instant computers for AI agents](https://instavm.io)
+Models run on your machine. What leaves it is what the assistant looks up on the web for a task. A remote model or a chat channel gets data only after you turn it on.
 
-## Quick Start
+![The CodeRunner app: a research task on the left, the assistant's screen on the right](docs/images/workspace-overview.png)
 
-**Prerequisites:** Mac with macOS and Apple Silicon (M1/M2/M3/M4), Python 3.10+
+## Quick start
 
-### Credentials
-
-The installer generates the sandbox token in `~/.coderunner/api-token` (or saves
-the `CODERUNNER_API_TOKEN` you exported). Clients send it as
-`Authorization: Bearer <token>`; `cat ~/.coderunner/api-token` prints it. Only
-`GET /health` is public, and a missing or weak token fails closed. The Claude
-Desktop proxy and the examples read the token from that file when the variable
-is not set. See [authentication and network boundaries](AUTHENTICATION.md).
+### The assistant (macOS 26 on Apple silicon, or Linux with Docker)
 
 ```bash
-git clone https://github.com/instavm/coderunner.git
-cd coderunner
-chmod +x install.sh
-./install.sh
+git clone https://github.com/instavm/coderunner.git && cd coderunner
+./install.sh            # add --build to build the sandbox image locally
 ```
 
-### Stop and resume
+The installer sets up the sandbox VM and the `coderunner` command, then opens the app. The app shows the model it chose for this machine and what it will download. Choose **Download and set up**.
 
-Stop the sandbox when you are done:
+- The installer asks for your admin password once, to install Apple's container tool.
+- You do not need a model runtime. Setup fetches its own `llama.cpp`: on a Mac with a Core ML embedding model, on Linux the build for your NVIDIA card (CUDA with driver 570 or later, Vulkan with an older one). To use Ollama instead, pass `--runtime ollama`.
+- `coderunner app` opens the app again later.
+- To set up in the terminal instead, pass `--terminal-setup` (the default over SSH and on Linux without a display) or run `coderunner setup`.
+- If `coderunner` is not found, add `~/.local/bin` to your PATH.
+
+### File search only (for Claude Code, Codex or Claude Desktop)
 
 ```bash
-container stop coderunner
+git clone https://github.com/instavm/coderunner.git && cd coderunner
+./install.sh --search                       # embedding model and index only (about 1.5 GB)
+coderunner files add ~/Documents            # share a folder
+coderunner files sources add mail           # optional: mail, messages, notes, calendar
+claude mcp add coderunner-search -- coderunner mcp --tools search
 ```
 
-Resume the same sandbox later, preserving its filesystem. Python kernel state is
-volatile and does not survive a VM or server restart:
+This works on Apple silicon with macOS 15 or later, where embeddings run on the Neural Engine, and on Linux and Intel Macs, where they run on `llama.cpp` on the processor. For Codex: `codex mcp add coderunner-search -- coderunner mcp --tools search`. From the terminal: `coderunner find "apartment lease notice period"`.
+
+The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderunner/tree/v1).
+
+## What it does
+
+**Tasks.** You ask in the app. The assistant plans, browses and runs code on its own computer, a Linux VM with a desktop and Chrome. The app shows that screen live and you can take control at any point. You can attach files, dictate, and schedule a task to repeat.
+
+**A model chosen for your hardware.** Setup reads the chip and memory, picks a model that fits, downloads it, and checks tool calls and vision before using it. Settings → Models & Mac shows what was chosen and can time it on your machine (`coderunner models bench` does the same). You can instead use your own OpenAI-compatible model server, or Claude with your own Anthropic key (`coderunner claude on`). The app says it is not private while Claude is on.
+
+![Models and benchmarks in Settings](docs/images/benchmarks-and-mac.png)
+
+**Approvals.** Reading pages and filling in searches need no approval. Anything that pays, books, sends, posts, deletes or changes settings asks you first. The assistant does not type passwords, 2FA codes or CAPTCHAs: it hands the screen to you. Text from web pages, mail and the sandbox is treated as untrusted, and after reading it a sensitive action needs a fresh approval.
+
+**Browsing.** The assistant browses in Chrome inside the VM. If a site blocks the VM, it asks once to continue in its own browser on the Mac, which is separate from your browser. You can import your cookies for a single site.
+
+![Browser settings: the VM's browser and CodeRunner's own Mac browser](docs/images/settings-browser.png)
+
+**File search.** The folders and Mac apps you choose are indexed on your machine: documents, PDFs, notes, code, spreadsheets, screenshots (read on device), photos, video and audio. Search them from the app's search box (⌘K), from the terminal, or let the assistant use them in a task.
+
+## File search for other agents
+
+Agents connected with `coderunner mcp --tools search` get `files_search`, `file_read`, `file_view`, `file_listen`, `memory_search` and `memory_save`.
+
+- Search combines meaning and keywords. On the reproducible benchmark corpus the right file is first for 94.4% of questions, and a search takes 19 ms at the median ([VALIDATION.md](VALIDATION.md)).
+- Secrets, private keys, `.env` files, hidden folders and `~/Library` are never indexed. One-time codes and sign-in links are removed from indexed mail.
+- Small files that are only in iCloud can be downloaded to index and then returned to iCloud.
+
+## The sandbox VM
+
+Code runs in a Linux VM (Apple `container` on macOS 26, Docker elsewhere) with an authenticated MCP server and a `/workspace` folder that persists.
+
+### Lifecycle
 
 ```bash
-container start coderunner
+coderunner sandbox stop        # stop the VM; its files are kept
+coderunner sandbox start       # start it
+coderunner sandbox reset       # delete the VM and its files and create it again
+coderunner sandbox status      # health and disk use
+coderunner sandbox logs -f     # follow the VM's logs
 ```
 
-To start over with a clean sandbox, delete the container and run the installer again:
+### Resources, mounts and network
 
 ```bash
-container delete coderunner && ./install.sh
-```
-
-### Resource limits and workspace mounts
-
-CPU and memory limits can be set with installer options or the `CODERUNNER_CPUS` and `CODERUNNER_MEMORY` environment variables:
-
-```bash
-./install.sh --cpus 4 --memory 8g
-```
-
-Additional host directories must be mounted under `/workspace`. They are read-only by default; add `:rw` only when the sandbox needs to write to the host:
-
-```bash
-./install.sh \
+./install.sh --cpus 4 --memory 8g \
   --mount "$HOME/projects/api:/workspace/api" \
   --mount "$HOME/projects/output:/workspace/output:rw"
+
+./install.sh --network proxy   # only hosts you approve; no LAN, loopback or tailnet
+./install.sh --network none    # no network
 ```
 
-Extra mounts default to none. Resource and mount settings are fixed when the container is created; delete the container before changing them.
+Extra mounts are read-only unless they end in `:rw`. To change resources, mounts or the network later, run `coderunner sandbox reset` with the same flags.
 
-### Disable outbound network access
+Running `./install.sh` again keeps the VM's CPUs, memory, profile and mounts unless you give new ones. Giving settings that differ from the VM's asks before replacing it (`--replace-sandbox` agrees in advance). It first copies the VM's uploads, browser profile, Downloads and `/workspace` to `~/.coderunner/sandbox-files-<time>.tar`. Packages installed inside the VM are not kept.
 
-By default, code running in the sandbox has unrestricted network access. To run it on a host-only network with no internet access:
+### Connecting MCP clients to the sandbox
 
-```bash
-CODERUNNER_NETWORK=none ./install.sh
-```
-
-In this mode, the MCP server is available at `http://127.0.0.1:8222/mcp`. The setting is fixed when the container is created; the installer refuses to resume a container with a different network mode.
-
-
-### With Claude Code
-
-Claude Code runs commands on your machine, as you, with permission prompts as the only boundary. Pointing it at
-CodeRunner's tools instead runs the code it writes in the VM: it can only touch the folders you mounted under
-`/workspace`, the network you allowed, and the sandbox's own filesystem, whatever it was told to do. Use the
-sandbox for code that handles untrusted input or that you would not run by hand, and for several agents that
-must not share state (named sessions). It does not protect anything you mount read-write.
-
-## Run Claude Code inside a Sandbox
-
-`./install.sh` (if not already done)
-
-`container exec -it coderunner /bin/bash`
-
-`root@coderunner:/app# npm install -g @anthropic-ai/claude-code`
-
-<img width="741" height="410" alt="image" src="https://github.com/user-attachments/assets/620490cb-4e85-4c37-bc57-ab2fa1762c78" />
-
-## Other Integration Options
-
-MCP server will be available at: `http://coderunner.local:8222/mcp`
-
-The installer creates `~/.coderunner/venv` for the Claude Desktop proxy. For the other Python examples, install their dependencies in your own virtualenv:
+The sandbox MCP server listens at `http://coderunner.local:8222/mcp` (`http://127.0.0.1:8222/mcp` in `proxy`/`none` modes and on Linux). Every endpoint except `GET /health` requires `Authorization: Bearer <token>` (`coderunner token` prints the generated token in `~/.coderunner/api-token`).
 
 ```bash
-pip install -r examples/requirements.txt
-```
-
-#### 1. Claude Desktop Integration
-
-
-<details>
-<summary>Configure Claude Desktop to use CodeRunner as an MCP server:</summary>
-
-![demo1](images/demo.png)
-
-![demo2](images/demo2.png)
-
-![demo4](images/demo4.png)
-
-1. **Copy the example configuration:**
-   ```bash
-   cd examples
-   cp claude_desktop/claude_desktop_config.example.json claude_desktop/claude_desktop_config.json
-   ```
-
-2. **Edit the configuration file** and replace the placeholder paths:
-   - Replace `/path/to/your/python` with `$HOME/.coderunner/venv/bin/python` using the full path to your home directory
-   - Replace `/path/to/coderunner` with the actual path to your cloned repository
-
-   Example after editing:
-   ```json
-   {
-     "mcpServers": {
-       "coderunner": {
-         "command": "/Users/yourname/.coderunner/venv/bin/python",
-         "args": ["/Users/yourname/coderunner/examples/claude_desktop/mcpproxy.py"]
-       }
-     }
-   }
-   ```
-
-3. **Update Claude Desktop configuration:**
-   - Open Claude Desktop
-   - Go to Settings → Developer
-   - Add the MCP server configuration
-   - Restart Claude Desktop
-
-4. **Start using CodeRunner in Claude:**
-   Code Claude writes now runs in the sandbox.
-
-   If the tool shows as "Disabled" in the chat's tool menu although the server is listed as running: quit Claude
-   Desktop fully (Cmd-Q) and open it again, make sure `command` is the venv python the installer printed (it
-   has `fastmcp`), and read `~/Library/Logs/Claude/mcp-server-coderunner.log` for the proxy's error. The proxy
-   needs the sandbox running (`container list`) and the token file `~/.coderunner/api-token`.
-</details>
-
-#### 2. Claude Code CLI
-
-<details>
-<summary>Use CodeRunner with Claude Code CLI for terminal-based AI assistance:</summary>
-
-**Quick Start:**
-
-```bash
-# 1. Install and start CodeRunner (one-time setup; run as yourself, it asks for sudo when it needs it)
-git clone https://github.com/instavm/coderunner.git
-cd coderunner
-./install.sh
-
-# 2. Add the sandbox with its token (the installer prints this command)
+# Claude Code
 claude mcp add --transport http coderunner http://coderunner.local:8222/mcp \
-  --header "Authorization: Bearer $(cat ~/.coderunner/api-token)"
-
-# 3. Reconnect to MCP servers
-/mcp
+  --header "Authorization: Bearer $(coderunner token)"
 ```
 
-The Claude Code plugin (`claude plugin marketplace add https://github.com/instavm/coderunner-plugin`) predates
-the token and gets 401 until it sends the same header; use the command above until the plugin is updated.
-
-**Installation Steps:**
-
-1. Navigate to Plugin Marketplace:
-
-   ![Navigate to Plugin Marketplace](images/gotoplugin.png)
-
-2. Add the InstaVM repository:
-
-   ![Add InstaVM Repository](images/addrepo.png)
-
-3. Execute Python code with Claude Code:
-
-   ![Execute Python Code](images/runcode.png)
-
-That's it! Claude Code now has access to all CodeRunner tools:
-- **execute_python_code** - Run Python code in persistent Jupyter kernel
-- **start_python_session** - Reserve an isolated kernel for a named session
-- **list_python_sessions** - List active named sessions
-- **stop_python_session** - Stop a session and discard its kernel state
-- **navigate_and_get_all_visible_text** - Web scraping with Playwright
-- **list_skills** - List available skills (docx, xlsx, pptx, pdf, image processing, etc.)
-- **get_skill_info** - Get documentation for specific skills
-- **get_skill_file** - Read skill files and examples
-
-Pass the returned `session_id` to `execute_python_code` to keep state isolated between agents. Up to five named sessions can run concurrently.
-
-**Learn more:** See the [plugin repository](https://github.com/instavm/coderunner-plugin) for detailed documentation.
-
-</details>
-
-#### 3. OpenCode Configuration
-
-<details>
-<summary>Configure OpenCode to use CodeRunner as an MCP server:</summary>
-
-![OpenCode Example](images/opencode-example.png)
-
-Create or edit `~/.config/opencode/opencode.json`:
-
 ```json
+// Gemini CLI (~/.gemini/settings.json) or OpenCode (~/.config/opencode/opencode.json)
 {
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "coderunner": {
-      "type": "remote",
-      "url": "http://coderunner.local:8222/mcp",
-      "headers": { "Authorization": "Bearer <contents of ~/.coderunner/api-token>" },
-      "enabled": true
-    }
-  }
-}
-```
-
-After saving the configuration:
-1. Restart OpenCode
-2. CodeRunner tools will be available automatically
-3. Start executing Python code with full access to the sandboxed environment
-
-</details>
-
-#### 4. Python OpenAI Agents
-<details>
-<summary>Use CodeRunner with OpenAI's Python agents library:</summary>
-
-![demo3](images/demo3.png)
-
-1. **Set your OpenAI API key:**
-   ```bash
-   export OPENAI_API_KEY="your-openai-api-key-here"
-   ```
-
-2. **Run the client:**
-   ```bash
-   python examples/openai_agents/openai_client.py
-   ```
-
-3. **Start coding:**
-   Enter prompts like "write python code to generate 100 prime numbers" and watch it execute safely in the sandbox!
-</details>
-
-#### 5. Gemini-CLI
-[Gemini CLI](https://github.com/google-gemini/gemini-cli) is recently launched by Google.
-
-<details>
-<summary>~/.gemini/settings.json</summary>
-
-```json
-{
-  "theme": "Default",
-  "selectedAuthType": "oauth-personal",
   "mcpServers": {
     "coderunner": {
       "httpUrl": "http://coderunner.local:8222/mcp",
-      "headers": { "Authorization": "Bearer <contents of ~/.coderunner/api-token>" }
+      "headers": {
+        "Authorization": "Bearer <output of coderunner token>"
+      }
     }
   }
 }
 ```
 
-![gemini1](images/gemini1.png)
+For Claude Desktop and Kiro, point them at the stdio bridge in `examples/claude_desktop/mcpproxy.py` using `~/.coderunner/venv/bin/python` (see `examples/claude_desktop/claude_desktop_config.example.json`). For managed cloud VMs, see [InstaVM](https://instavm.io).
 
-![gemini2](images/gemini2.png)
+### Skills
 
-</details>
+A skill is a folder with a `SKILL.md` and scripts under `~/.coderunner/assets/skills/user/<name>/`. The sandbox lists and serves them through `list_skills`, `get_skill_info` and `get_skill_file`. Two are built in: `pdf-text-replace` and `image-crop-rotate`. See [SKILLS-README.md](SKILLS-README.md).
 
+## Documentation
 
-
-
-#### 6. Kiro by Amazon
-[Kiro](https://kiro.dev/blog/introducing-kiro/) is recently launched by Amazon.
-
-<details>
-<summary>~/.kiro/settings/mcp.json</summary>
-
-```json
-{
-  "mcpServers": {
-    "coderunner": {
-      "command": "/path/to/venv/bin/python",
-      "args": [
-        "/path/to/coderunner/examples/claude_desktop/mcpproxy.py"
-      ],
-      "disabled": false,
-      "autoApprove": [
-        "execute_python_code"
-      ]
-    }
-  }
-}
-```
-
-
-![kiro](images/kiro.png)
-
-</details>
-
-
-#### 7. Coderunner-UI (Offline AI Workspace)
-[Coderunner-UI](https://github.com/instavm/coderunner-ui) is our own offline AI workspace tool designed for full privacy and local processing.
-
-<details>
-<summary>coderunner-ui</summary>
-
-![coderunner-ui](images/coderunnerui.jpg)
-
-</details>
-
-## Security
-
-Code runs in an isolated container with VM-level isolation. Your host system and files outside the sandbox remain protected.
-
-From [@apple/container](https://github.com/apple/container/blob/main/docs/technical-overview.md):
->Each container has the isolation properties of a full VM, using a minimal set of core utilities and dynamic libraries to reduce resource utilization and attack surface.
-
-## Skills System
-
-CodeRunner includes a built-in skills system that provides pre-packaged tools for common tasks. Skills are organized into two categories:
-
-### Built-in Public Skills
-
-The following skills are included in every CodeRunner installation:
-
-- **pdf-text-replace** - Replace text in fillable PDF forms
-- **image-crop-rotate** - Crop and rotate images
-
-### Using Skills
-
-Skills are accessed through MCP tools:
-
-```python
-# List all available skills
-result = await list_skills()
-
-# Get documentation for a specific skill
-info = await get_skill_info("pdf-text-replace")
-
-# Execute a skill's script
-code = """
-import subprocess
-subprocess.run([
-    'python',
-    '/app/uploads/skills/public/pdf-text-replace/scripts/replace_text_in_pdf.py',
-    '/app/uploads/input.pdf',
-    'OLD TEXT',
-    'NEW TEXT',
-    '/app/uploads/output.pdf'
-])
-"""
-result = await execute_python_code(code)
-```
-
-### Adding Custom Skills
-
-Users can add their own skills to the `~/.coderunner/assets/skills/user/` directory:
-
-1. Create a directory for your skill (e.g., `my-custom-skill/`)
-2. Add a `SKILL.md` file with documentation
-3. Add your scripts in a `scripts/` subdirectory
-4. Skills will be automatically discovered by the `list_skills()` tool
-
-**Skill Structure:**
-```
-~/.coderunner/assets/skills/user/my-custom-skill/
-├── SKILL.md              # Documentation with usage examples
-└── scripts/              # Your Python/bash scripts
-    └── process.py
-```
-
-### Example: Using the PDF Text Replace Skill
-
-```bash
-# Inside the container, execute:
-python /app/uploads/skills/public/pdf-text-replace/scripts/replace_text_in_pdf.py \
-    /app/uploads/tax_form.pdf \
-    "John Doe" \
-    "Jane Smith" \
-    /app/uploads/tax_form_updated.pdf
-```
-
-## Architecture
-
-CodeRunner consists of:
-- **Sandbox Container:** Isolated execution environment with Jupyter kernel
-- **MCP Server:** Handles communication between AI models and the sandbox
-- **Skills System:** Pre-packaged tools for common tasks (PDF manipulation, image processing, etc.)
-
-## Examples
-
-The `examples/` directory contains:
-- `openai-agents` - Example OpenAI agents integration
-- `claude-desktop` - Example Claude Desktop integration
-
-## Building Container Image Tutorial
-
-https://github.com/apple/container/blob/main/docs/tutorial.md
-
-## Roadmap
-1. Linux support with Firecracker
-2. Guardrails for external agentic actions
-3. CLI for Coderunner
-## Contributing
-
-We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+- [ASSISTANT.md](ASSISTANT.md): architecture, safety model, model tiers and the CLI
+- [VALIDATION.md](VALIDATION.md): tests and measured benchmark runs
+- [AUTHENTICATION.md](AUTHENTICATION.md): tokens and network boundaries
+- [THREAT_MODEL.md](THREAT_MODEL.md): what the sandbox isolates and what it does not
+- [CONTRIBUTING.md](CONTRIBUTING.md): development setup
 
 ## License
 
-This project is licensed under the Apache 2.0 License - see the [LICENSE](LICENSE) file for details.
+Apache 2.0. See [LICENSE](LICENSE).

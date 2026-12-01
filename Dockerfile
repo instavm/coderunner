@@ -62,25 +62,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY ./requirements.txt /app/requirements.txt
 
 # Install Python dependencies
-RUN pip install --require-hashes -r requirements.txt
+# A slow index fetch otherwise fails the build as "No matching distribution" for a package that exists.
+RUN pip install --retries 10 --timeout 60 --require-hashes -r requirements.txt
 
 
 # Install the bash kernel spec for Jupyter (not working with uv)
 RUN python -m bash_kernel.install
 
 
-# Copy the application code (server.py)
-COPY ./server.py /app/server.py
-COPY ./auth.py /app/auth.py
-
-# Create application/jupyter directories
-RUN mkdir -p /app/uploads /app/jupyter_runtime
-
-# Copy skills directory structure into the container
-# Public skills are baked into the image
-# User skills directory is created as mount point for user-added skills
-COPY ./skills/public /app/uploads/skills/public
-RUN mkdir -p /app/uploads/skills/user
+# Create application/jupyter directories (the user skills directory is a mount point for user-added skills)
+RUN mkdir -p /app/uploads /app/jupyter_runtime /app/uploads/skills/user
 
 # # Generate SSH host keys
 # RUN ssh-keygen -A
@@ -111,6 +102,20 @@ ENV PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Browsers for the Playwright version in requirements.txt. The same package runs
 # the Playwright server (entrypoint.sh), so client and server versions always match.
 RUN python -m playwright install
+
+# The application code last, so a change to it rebuilds only these small layers.
+COPY ./server.py /app/server.py
+COPY ./auth.py /app/auth.py
+COPY ./shell_session.py /app/shell_session.py
+COPY ./desktop.py /app/desktop.py
+COPY ./terminal.py /app/terminal.py
+# The sandbox's own computer (Xfce on a VNC screen, and Google Chrome): build with --build-arg DESKTOP=1 (install.sh
+# does for the assistant); the daemon installs it by itself into a sandbox without one.
+ARG DESKTOP=0
+COPY ./desktop-setup.sh /tmp/desktop-setup.sh
+RUN if [ "$DESKTOP" = "1" ]; then bash /tmp/desktop-setup.sh; fi && rm /tmp/desktop-setup.sh
+# Public skills are baked into the image
+COPY ./skills/public /app/uploads/skills/public
 
 # Copy the entrypoint script into the image
 COPY entrypoint.sh /entrypoint.sh
