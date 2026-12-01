@@ -21,13 +21,16 @@ import asyncio
 import contextlib
 import csv
 import json
+import os
 import secrets
+import tempfile
 from typing import Any
 
 from .digest import normal_url
 
 SLICES = "slice:"           # the conversations parts run in: kept out of the app's list, never resumed alone
 MAX_SLICES = 6
+MAX_FINDINGS = 2000         # kept whole: the sources file is for recomputing, so none is ever dropped
 SLICE_REPLY_CHARS = 3000
 STATUSES = ("verified", "reported", "excluded", "not_found")
 LEDGER_COLUMNS = ("part", "claim", "value", "status", "url", "date", "how", "looked")
@@ -49,7 +52,8 @@ def is_slice(ctx) -> bool:
 
 
 def _opened(ctx) -> set[str]:
-    return {normal_url(str(step.get("url"))) for step in getattr(ctx, "trail", []) or [] if step.get("url")}
+    return {normal_url(str(step.get("url"))) for step in getattr(ctx, "trail", []) or []
+            if step.get("url") and step.get("ok") is not False}
 
 
 def _sources_name(ctx) -> str:
@@ -65,11 +69,20 @@ def write_ledger(ctx) -> str:
     from ..files import attached
     folder = attached.outputs_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / name, "w", newline="", encoding="utf-8") as out:
-        writer = csv.DictWriter(out, fieldnames=LEDGER_COLUMNS, extrasaction="ignore")
-        writer.writeheader()
-        for row in ctx.ledger:
-            writer.writerow({**row, "looked": "; ".join(row.get("looked") or [])})
+    # The sandbox can write this folder: a link it put at the name would take the write elsewhere on this
+    # computer. A new file (O_EXCL) renamed over the name replaces whatever is there, a link included.
+    fd, temp = tempfile.mkstemp(dir=folder, prefix=".sources-", suffix=".csv")
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as out:
+            writer = csv.DictWriter(out, fieldnames=LEDGER_COLUMNS, extrasaction="ignore")
+            writer.writeheader()
+            for row in ctx.ledger:
+                writer.writerow({**row, "looked": "; ".join(row.get("looked") or [])})
+        os.replace(temp, folder / name)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
     return name
 
 
@@ -163,10 +176,12 @@ def research_tools(svc) -> list:
                 return "Error: a verified finding needs the url of the page that says it."
             if normal_url(url) not in _opened(ctx):
                 status, note = "reported", " Kept as reported: that page was not opened in this task. Open it to verify."
+        if len(ctx.ledger) >= MAX_FINDINGS:
+            return (f"Error: {MAX_FINDINGS} findings are recorded already; nothing was dropped. Work from those, or "
+                    "keep further rows in a file with run_python.")
         ctx.ledger.append({"part": "", "claim": claim,
                            "value": str(args.get("value") or "").strip()[:200], "status": status, "url": url,
                            "date": str(args.get("date") or "").strip()[:40], "how": how, "looked": looked})
-        del ctx.ledger[:-500]
         with contextlib.suppress(OSError):
             write_ledger(ctx)
         return f"Recorded ({counts(ctx.ledger)} so far).{note}"
@@ -185,14 +200,20 @@ def research_tools(svc) -> list:
         if free < 1:
             return (f"No room to run parts beside this task now ({len(tasks.running)} tasks are running). Do the parts "
                     "yourself, one after another.")
-        parent = getattr(getattr(ctx, "events", None), "task", "") or secrets.token_hex(4)
+        # A fresh name each time: a part's thread keeps its messages, which the next split must not inherit.
+        parent = f'{getattr(getattr(ctx, "events", None), "task", "") or "run"}-{secrets.token_hex(3)}'
         request = (getattr(ctx, "request", "") or "")[:1500]
         started = []
         for n, part in enumerate(parts, 1):
             name = str(part.get("name") or f"part {n}").strip()[:60]
             prompt = SLICE_PROMPT.format(request=request or "(not given)", brief=str(part["brief"]).strip()[:1500])
             row = tasks.start(f"{SLICES}{parent}-{n}", prompt, ctx.origin, tainted=bool(ctx.tainted))
-            started.append((name, row["id"], tasks._emits.get(row["id"])))
+            emit = tasks._emits.get(row["id"])
+            if emit is not None:
+                # What the brief may carry of the owner's private data, for the part's leak checks (its run reads
+                # this before its first step: server.daemon.handle_message).
+                emit.private_sources = set(ctx.private_sources)
+            started.append((name, row["id"], emit))
         ctx.emit({"type": "note", "text": f"Working on {len(started)} parts" +
                   (f", {min(free, len(started))} at a time" if free < len(started) else " at once")})
         try:
@@ -205,6 +226,11 @@ def research_tools(svc) -> list:
         answers = []
         for (name, _, emit), row in zip(started, rows, strict=True):
             run = getattr(emit, "run", None)
+            if run is not None:
+                # What the part read is now in this run: its taint and private data with it.
+                if getattr(run, "tainted", False):
+                    ctx.taint(content=bool(getattr(run, "content_tainted", False)))
+                ctx.private_sources |= set(getattr(run, "private_sources", ()) or ())
             found = [{**item, "part": name} for item in (getattr(run, "ledger", None) or [])]
             ctx.ledger.extend(found)
             for step in getattr(run, "trail", None) or []:      # their pages count as opened by this run
@@ -216,6 +242,7 @@ def research_tools(svc) -> list:
             if len(reply) > SLICE_REPLY_CHARS:
                 reply = reply[:SLICE_REPLY_CHARS] + " …"
             answers.append(f"## {name} ({status}; findings: {counts(found)})\n{reply or '(no answer)'}")
+        kept = ""
         with contextlib.suppress(OSError):
             kept = write_ledger(ctx)
         tail = (f"\n\nAll findings are in {kept} in the outputs folder ({SANDBOX_OUTPUTS}/{kept} in the sandbox): "
@@ -232,6 +259,10 @@ def research_tools(svc) -> list:
             return "Error: the sandbox is not running, so the file cannot be checked now."
         code = f"PATH = {json.dumps(f'{SANDBOX_OUTPUTS}/{name}')}\n" + CHECK_SCRIPT
         session = "check"
+        from ..safety.policy import Action
+        if not await svc.policy.check(Action("sandbox.exec", session, f"Check {name} in the sandbox",
+                                             tainted=ctx.content_tainted), origin=ctx.origin):
+            return "Error: the owner did not approve running the check."
         try:
             await svc.sandbox.start_session(session)
             result = await svc.sandbox.execute(code, session_id=session)
@@ -252,7 +283,8 @@ def research_tools(svc) -> list:
     async def site(args, ctx):
         from ..browser import sitecheck
         brand = str(args.get("brand") or "").strip()[:80]
-        return sitecheck.report(await sitecheck.check(str(args.get("url") or ""), brand), brand)
+        block = list(svc.config.get("browser.block") or [])
+        return sitecheck.report(await sitecheck.check(str(args.get("url") or ""), brand, block=block), brand)
 
     part = {"type": "object", "properties": {"name": STR, "brief": STR}, "required": ["brief"]}
     tools = [
@@ -263,16 +295,16 @@ def research_tools(svc) -> list:
                       "how": STR, "looked": {"type": "array", "items": STR}}, ["claim", "status"]), record),
         Tool("site_check", "Domain age, registrar, brand look-alike and redirects of an unfamiliar shop or deal "
              "site. Never for well-known sites.",
-             _params({"url": STR, "brand": STR}, ["url"]), site),
-    ]
-    if getattr(svc, "tasks", None) is not None:
-        tools.append(Tool(
+             _params({"url": STR, "brand": STR}, ["url"]), site, untrusted=True),
+        # Always listed: the task runner (svc.tasks) is made after the tools are, and the call checks for it.
+        Tool(
             "split_work", "Run 2-6 independent parts of a big research task (by source, region, period) as "
             "tasks of their own, each with a brief of what to find and where. Returns their answers and findings.",
-            _params({"parts": {"type": "array", "items": part}}, ["parts"]), split))
+            _params({"parts": {"type": "array", "items": part}}, ["parts"]), split, untrusted=True),
+    ]
     if svc.sandbox is not None:
         tools.append(Tool(
             "check_file", "Check a file you made in the outputs folder before delivering it: blank pages, "
             "placeholder data, em dashes, stock phrases; PDF pages are shown to you.",
-            _params({"name": STR}, ["name"]), check))
+            _params({"name": STR}, ["name"]), check, sandbox_output=True))
     return tools

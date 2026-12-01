@@ -631,6 +631,8 @@ class Daemon:
                 ctx.inbox = inbox           # the owner's messages sent while it works (server.tasks)
             if tainted:
                 ctx.taint()
+            for source in getattr(events, "private_sources", None) or ():
+                ctx.holds(source)           # a research part: what its brief may carry (agent.research)
             if remote:
                 self.svc.audit.write("task.remote", conversation=conversation, model=agent.llm.model)
             return await agent.run(ctx, text, images=images)

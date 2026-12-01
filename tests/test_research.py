@@ -61,6 +61,27 @@ class FindingTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["status"] for row in rows], ["verified", "reported", "not_found"])
         self.assertEqual(rows[2]["looked"], "imdb.com; the studio's site")
 
+    async def test_a_link_the_sandbox_put_at_the_sources_name_is_replaced_not_written_through(self):
+        outside = self.folder.parent / f"{self.folder.name}-host-file"
+        outside.write_text("the owner's file")
+        (self.folder / "sources-t1.csv").symlink_to(outside)
+        record = tools_by_name(Svc())["record_finding"].handler
+        ctx = RunContext(conversation="app:x", events=mock.Mock(task="t1"))
+        await record({"claim": "x", "status": "reported", "url": "https://a.example/"}, ctx)
+        self.assertEqual(outside.read_text(), "the owner's file")
+        self.assertFalse((self.folder / "sources-t1.csv").is_symlink())
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["sources-t1.csv"])     # no temp file left
+
+    async def test_a_page_that_failed_to_load_does_not_verify_and_nothing_is_dropped(self):
+        record = tools_by_name(Svc())["record_finding"].handler
+        ctx = RunContext(conversation="app:x", events=mock.Mock(task="t1"))
+        ctx.trail = [{"action": "open", "url": "https://gone.example/a", "ok": False}]
+        self.assertIn("Kept as reported", await record({"claim": "x", "url": "https://gone.example/a",
+                                                         "status": "verified"}, ctx))
+        with mock.patch.object(research, "MAX_FINDINGS", 1):
+            self.assertIn("nothing was dropped", await record({"claim": "y", "status": "reported"}, ctx))
+        self.assertEqual(len(ctx.ledger), 1)
+
     async def test_a_part_keeps_its_findings_for_the_task_that_split_the_work(self):
         record = tools_by_name(Svc())["record_finding"].handler
         ctx = RunContext(conversation="slice:t1-1", events=mock.Mock(task="t2"))
@@ -131,6 +152,39 @@ class SplitTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
             self.tasks._name_later("slice:abc-1")
         self.assertNotIn("slice:abc-1", self.tasks._untitled)
 
+    async def test_taint_and_private_data_cross_both_ways_and_each_split_starts_fresh(self):
+        seen = []
+
+        async def handle(channel, chat_id, text, origin="", events=None, task="", images=None, tainted=False):
+            ctx = RunContext(conversation=f"{channel}:{chat_id}", origin=origin, events=events)
+            events.run = ctx
+            if channel == "app":
+                ctx.holds("mail")
+                first = await self.split({"parts": self.parts[:2]}, ctx)
+                await self.split({"parts": self.parts[:2]}, ctx)
+                self.parent_ctx, self.results["films"] = ctx, first
+                return "merged"
+            seen.append((chat_id, set(getattr(events, "private_sources", set()))))
+            ctx.taint()
+            ctx.holds("calendar")
+            return "part"
+        self.daemon.handle_message = handle
+        parent = self.tasks.start("app:films", "films", "owner")
+        await self.until_done(parent["id"])
+        self.assertEqual(len({chat for chat, _ in seen}), 4)          # four parts, four fresh threads
+        # The first split's parts get what the task held; the second's also what the first parts brought back.
+        self.assertEqual([sources for _, sources in seen], [{"mail"}] * 2 + [{"mail", "calendar"}] * 2)
+        self.assertTrue(self.parent_ctx.content_tainted)
+        self.assertEqual(self.parent_ctx.private_sources, {"mail", "calendar"})
+
+    async def test_split_work_is_listed_before_the_task_runner_exists(self):
+        svc = Svc()
+        names = tools_by_name(svc)
+        self.assertIn("split_work", names)
+        self.assertTrue(names["split_work"].untrusted)
+        self.assertIn("cannot be split here", await names["split_work"].handler(
+            {"parts": self.parts}, RunContext(conversation="app:x")))
+
     async def test_with_no_room_beside_it_the_task_does_the_parts_itself(self):
         self.svc.config.set("agent.parallel_tasks", 1)
         parent = self.tasks.start("app:films", "films shot in India", "owner")
@@ -181,6 +235,17 @@ class FileCheckTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("not a file in the outputs folder",
                       await tools_by_name(svc)["check_file"].handler({"name": "../etc/passwd"}, ctx))
 
+    async def test_the_check_asks_like_any_code_in_the_sandbox(self):
+        (self.folder / "report.pdf").write_bytes(b"%PDF")
+        svc = Svc()
+        svc.sandbox = mock.Mock()
+        svc.sandbox.execute = mock.AsyncMock()
+        svc.policy.check = mock.AsyncMock(return_value=False)
+        tool = tools_by_name(svc)["check_file"]
+        self.assertTrue(tool.sandbox_output)
+        self.assertIn("did not approve", await tool.handler({"name": "report.pdf"}, RunContext(conversation="app:x")))
+        svc.sandbox.execute.assert_not_called()
+
     def test_the_check_script_finds_what_it_should_in_plain_text(self):
         path = self.folder / "notes.md"
         path.write_text("Lorem ipsum. It’s worth noting the total — TODO.\n")
@@ -191,6 +256,10 @@ class FileCheckTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("lorem ipsum", joined)
         self.assertIn("todo", joined)
         self.assertIn("1 em dash", joined)
+
+
+async def public(host):
+    return False
 
 
 class SiteCheckTests(unittest.IsolatedAsyncioTestCase):
@@ -222,7 +291,8 @@ class SiteCheckTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, text="ok")
 
         with mock.patch.object(sitecheck, "_age_days", return_value=11):
-            result = await sitecheck.check("nike-sale.com", "Nike", transport=httpx.MockTransport(answer))
+            result = await sitecheck.check("nike-sale.com", "Nike", transport=httpx.MockTransport(answer),
+                                           private=public)
         said = sitecheck.report(result, "Nike")
         self.assertIn(f"Registered {created} (11 days ago) with Cheap Names.", said)
         self.assertIn("nike-sale.com -> pay-now.example", said)
@@ -240,8 +310,25 @@ class SiteCheckTests(unittest.IsolatedAsyncioTestCase):
             if str(request.url) == sitecheck.BOOTSTRAP:
                 return httpx.Response(200, json={"services": []})
             raise AssertionError(f"fetched {request.url}")
-        result = await sitecheck.check("https://shop.example/", transport=httpx.MockTransport(answer))
-        self.assertEqual(result["leads_to"]["error"], "it leads to a private or local address")
+        result = await sitecheck.check("https://shop.example/", transport=httpx.MockTransport(answer), private=public)
+        self.assertEqual(result["leads_to"]["error"], "it leads to a private or local address, or nowhere")
+
+    async def test_a_name_that_resolves_to_the_local_network_or_is_blocked_is_not_opened(self):
+        sitecheck._cache.clear()
+
+        def answer(request):
+            if str(request.url) == sitecheck.BOOTSTRAP:
+                return httpx.Response(200, json={"services": []})
+            raise AssertionError(f"fetched {request.url}")
+
+        async def router(host):
+            return host == "router.example"
+        result = await sitecheck.check("https://router.example/", transport=httpx.MockTransport(answer), private=router)
+        self.assertIn("private or local", result["leads_to"]["error"])
+        sitecheck._cache.clear()
+        result = await sitecheck.check("https://bad.example/", block=["*.example"],
+                                       transport=httpx.MockTransport(answer), private=public)
+        self.assertEqual(result["leads_to"]["error"], "it leads to a site you blocked")
 
 
 class GuessedAddressTests(unittest.TestCase):

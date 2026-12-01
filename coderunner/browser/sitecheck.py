@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import ipaddress
+import socket
 import time
 import unicodedata
 import urllib.parse
@@ -20,7 +22,7 @@ import httpx
 
 from ..agent.recovery import reg_host
 from .identity import chrome_headers
-from .urls import local_problem
+from .urls import is_local_ip, local_problem
 
 BOOTSTRAP = "https://data.iana.org/rdap/dns.json"
 BOOTSTRAP_TTL = 86400
@@ -141,13 +143,34 @@ async def registration(domain: str, client: httpx.AsyncClient) -> dict:
             "registrar": _registrar(data.get("entities"))}
 
 
-async def lands_on(url: str, client: httpx.AsyncClient) -> dict:
-    """Where the address leads, hop by hop: {"hosts": [...], "final": url} or {"error"}."""
+def _blocked(host: str, block: list[str]) -> bool:
+    from ..safety.policy import _matches
+    return any(_matches(pattern, host) for pattern in block or [])
+
+
+async def _private(host: str) -> bool:
+    """Whether the name is this computer or the local network, by the address it resolves to (a public name can
+    point at 192.168.x.x). One that does not resolve is not opened either."""
+    if local_problem(host):
+        return True
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return True
+    return any(is_local_ip(ipaddress.ip_address(info[4][0].split("%", 1)[0])) for info in infos)
+
+
+async def lands_on(url: str, client: httpx.AsyncClient, block: list[str] | None = None,
+                   private=_private) -> dict:
+    """Where the address leads, hop by hop: {"hosts": [...], "final": url} or {"error"}. Every hop is checked
+    before it is opened: never this computer or the local network, never a site the owner blocked."""
     hosts, current = [], url
     for _ in range(REDIRECTS + 1):
         host = (urllib.parse.urlsplit(current).hostname or "").lower()
-        if not host or local_problem(host):
-            return {"hosts": hosts, "error": "it leads to a private or local address"}
+        if not host or local_problem(host) or await private(host):
+            return {"hosts": hosts, "error": "it leads to a private or local address, or nowhere"}
+        if _blocked(host, block or []):
+            return {"hosts": hosts, "error": "it leads to a site you blocked"}
         hosts.append(host)
         try:
             response = await client.get(current, follow_redirects=False)
@@ -166,7 +189,8 @@ def _age_days(created: str, today: dt.date | None = None) -> int | None:
         return None
 
 
-async def check(url: str, brand: str = "", *, transport=None) -> dict:
+async def check(url: str, brand: str = "", *, block: list[str] | None = None, transport=None,
+                private=_private) -> dict:
     """Facts about a site: its domain, registration, where it leads, and the warnings they raise."""
     url = url.strip()
     if "://" not in url:
@@ -181,7 +205,8 @@ async def check(url: str, brand: str = "", *, transport=None) -> dict:
     domain = reg_host(host)
     async with httpx.AsyncClient(timeout=TIMEOUT, trust_env=False, transport=transport,
                                  headers=chrome_headers()) as client:
-        registered, landed = await asyncio.gather(registration(domain, client), lands_on(url, client))
+        registered, landed = await asyncio.gather(registration(domain, client),
+                                                  lands_on(url, client, block, private))
     flags = name_flags(host, brand)
     age = _age_days(registered.get("created", ""))
     if age is not None and age < NEW_DAYS:
