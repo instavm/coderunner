@@ -254,3 +254,28 @@ async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> t
     if sandbox:
         note += f"\nCode in the sandbox finds each one under {SANDBOX_DIR}/<its id>/<its name>."
     return note, images, shown
+
+
+def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> pathlib.Path:
+    """A file a task made, saved where a browser saves a download: the owner's Downloads folder, under its own
+    name, or "name (2).ext" beside a different file of that name. Clicking the same file again finds the one saved
+    before rather than making another. Never executable, whatever the sandbox made it."""
+    import filecmp
+    folder = folder or pathlib.Path.home() / "Downloads"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem, suffix = copy.stem, copy.suffix
+    for n in range(1, 1000):
+        target = folder / (copy.name if n == 1 else f"{stem} ({n}){suffix}")
+        if target.is_symlink():
+            continue
+        if target.is_file() and filecmp.cmp(copy, target, shallow=False):
+            return target
+        if not target.exists():
+            try:
+                with open(target, "xb") as out, open(copy, "rb") as src:
+                    shutil.copyfileobj(src, out)
+            except FileExistsError:
+                continue
+            os.chmod(target, 0o644)
+            return target
+    raise OSError("no free name in Downloads")

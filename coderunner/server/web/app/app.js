@@ -1200,8 +1200,10 @@ function showEvent(e) {
 
 // A file an answer links to: opened on this computer by the assistant (only from the shared folders).
 document.addEventListener("open-file", async (event) => {
-  try { await api("/api/files/open", {method: "POST", body: JSON.stringify({path: event.detail.path})}); }
-  catch (err) { notice(err.message); }
+  try {
+    const done = await api("/api/files/open", {method: "POST", body: JSON.stringify({path: event.detail.path})});
+    if (done?.saved) notice(`Saved to Downloads: ${done.saved.split("/").pop()}`);
+  } catch (err) { notice(err.message); }
 });
 
 function listen() {
