@@ -581,13 +581,37 @@ def admin_app(svc, daemon) -> Starlette:
         only a file in the shared folders. Documents, pictures, sound and video open in their usual app; anything
         that could run (an app, a script, code) is shown in Finder instead, so a link written by a model never
         starts a program. A folder (search finds those too) is shown in Finder: an app is a folder as well."""
+        from ..files import attached
         index = svc.files
         try:
             body = await request.json()
-            path = pathlib.Path(os.path.expanduser(str(body.get("path") or ""))).resolve()
+            asked = str(body.get("path") or "")
+            path = pathlib.Path(os.path.expanduser(asked)).resolve()
         except Exception:
             return JSONResponse({"error": "Which file?"}, status_code=400)
-        if index is None or not (path.is_file() or path.is_dir()) or not index.folders.inside(str(path)):
+        # A file a task made: in the outputs folder, by its path in the sandbox or here. The sandbox writes that
+        # folder, so what is opened is a copy taken without following links (attached.snapshot_output).
+        relative = None
+        sandbox_outputs = attached.SANDBOX_DIR.rsplit("/", 1)[0]
+        if asked.startswith(sandbox_outputs + "/"):
+            relative = asked[len(sandbox_outputs) + 1:]
+        else:
+            plain = os.path.normpath(os.path.expanduser(asked))
+            for base in {os.path.normpath(str(attached.outputs_dir())), str(attached.outputs_dir().resolve())}:
+                if plain.startswith(base + os.sep):
+                    relative = plain[len(base) + 1:]
+        made = False
+        if relative is not None:
+            copy = await asyncio.to_thread(attached.snapshot_output, relative)
+            if copy is None:
+                return JSONResponse({"error": "That file is not in the assistant's outputs folder."}, status_code=404)
+            path, made = copy, True
+        shared = not made and index is not None and (path.is_file() or path.is_dir()) and \
+            index.folders.inside(str(path))
+        if not (made or shared):
+            if asked.startswith(("/workspace", "/app/", "/root", "/home/box", "/tmp")):
+                return JSONResponse({"error": "That file is inside the assistant's computer. Ask it to save the "
+                                              "file to its outputs folder."}, status_code=404)
             return JSONResponse({"error": "That file is not in your shared folders."}, status_code=404)
         from ..files.kinds import AUDIO, DATA, DOCS, IMAGES, PROSE, VIDEO
         opens = (path.is_file() and path.suffix.lower() in PROSE | DATA | DOCS | IMAGES | AUDIO | VIDEO
