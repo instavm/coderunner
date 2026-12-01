@@ -311,8 +311,8 @@ class ChromeCacheTests(unittest.TestCase):
     def test_the_desktop_browser_button_drops_the_sandbox_the_same_way(self):
         script = (ROOT / "desktop-setup.sh").read_text()
         helper = script.split("cat > /usr/local/bin/coderunner-browser <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
-        self.assertIn("unshare --user true", helper)
-        self.assertIn("$sandbox --no-first-run", helper)
+        self.assertLess(helper.index("unshare --user true"), helper.index("exec "))     # before either launch
+        self.assertEqual(helper.count('$sandbox'), 2)
 
 
 class StartTidyTests(unittest.TestCase):

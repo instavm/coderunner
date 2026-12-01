@@ -33,14 +33,15 @@ echo '{"CommandLineFlagSecurityWarningsEnabled": false}' > /etc/opt/chrome/polic
 # relay (desktop.py starts it with --remote-debugging-pipe).
 cat > /usr/local/bin/coderunner-browser <<'EOF'
 #!/bin/sh
-profile="$HOME/.config/coderunner-chrome"
-if pgrep -u "$(id -u)" -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
-    exec /usr/bin/google-chrome-stable --user-data-dir="$profile" "$@"
-fi
-# As in desktop.py: under Docker's seccomp profile Chrome gets no user namespace for its sandbox and quits.
+# As in desktop.py: under Docker's seccomp profile Chrome gets no user namespace for its sandbox and quits, also
+# when it only hands the link to a Chrome already running (it sets up its sandbox before that).
 sandbox=
 if command -v unshare >/dev/null 2>&1 && ! unshare --user true >/dev/null 2>&1; then
     sandbox=--no-sandbox
+fi
+profile="$HOME/.config/coderunner-chrome"
+if pgrep -u "$(id -u)" -f -- "--user-data-dir=$profile" >/dev/null 2>&1; then
+    exec /usr/bin/google-chrome-stable --user-data-dir="$profile" $sandbox "$@"
 fi
 exec /usr/bin/google-chrome-stable --user-data-dir="$HOME/.config/coderunner-chrome-owner" $sandbox --no-first-run "$@"
 EOF
