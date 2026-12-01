@@ -299,6 +299,23 @@ def _short_address(url: str, longest: int = 40) -> str:
     return base + "?" + "&".join(parts)
 
 
+def slug_query(url: str) -> str:
+    """A web search for the page a missing address meant, from the words in its path: fortuneindia.com's
+    /features/beyond-the-menu-regional-food/123 searches site:fortuneindia.com beyond the menu regional food. Empty
+    for a home page or a path without words."""
+    from .recovery import reg_host
+    parts = urllib.parse.urlsplit(url or "")
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    best = ""
+    for segment in parts.path.split("/"):
+        stem = segment.rsplit(".", 1)[0]
+        words = [w for w in re.split(r"[-_+]+", stem) if w.isalpha() and len(w) > 1]
+        if len(words) >= 2 and len(" ".join(words)) > len(best):
+            best = " ".join(words)
+    return f"site:{reg_host(url)} {best}" if best else ""
+
+
 def browser_tools(svc) -> list[Tool]:
     b = svc.browser
 
@@ -686,6 +703,14 @@ def browser_tools(svc) -> list[Tool]:
             else:
                 hint = " (use browser_open for this URL)" if item.get("needs_browser") else ""
                 out_parts.append(f"url: {url}\nError: {item.get('error', 'could not read')}{hint}")
+        missing = next((item.get("url") or "" for item in results if item.get("status") in (404, 410)), "")
+        query = slug_query(missing)
+        if query:
+            # An article address written from memory, not there: the search the model would ask for next, done in
+            # this step (a model turn saved; 18 of a day's 73 failed reads were such addresses).
+            found = await search({"query": query}, ctx)
+            if isinstance(found, str) and "main list" in found:
+                out_parts.append(f"Searched for that page instead ({query}); open the right result:\n{found}")
         return "\n\n---\n\n".join(out_parts)
 
     tools.append(Tool(
@@ -1181,6 +1206,8 @@ def build_registry(svc) -> ToolRegistry:
         tools += schedule_tools(svc)
     if getattr(svc, "files", None) is not None:
         tools += file_tools(svc)
+    from .research import research_tools
+    tools += research_tools(svc)
     tools += connector_tools(svc)
     tools += channel_tools(svc)
     return ToolRegistry(svc, tools)
