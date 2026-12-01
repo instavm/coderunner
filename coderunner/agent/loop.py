@@ -453,6 +453,7 @@ class RunContext:
     said: list[str] = field(default_factory=list)      # the status lines and findings, for a full conversation
     read: list[str] = field(default_factory=list)      # result-list items read (browser_list), for the same
     unanswered: int = 0                                 # approvals the owner let expire in this run (safety.policy)
+    expired: list[str] = field(default_factory=list)    # and what they asked for (reminded later: server.tracker)
     incomplete: bool = False                            # the answer says the task was not done (UNDONE)
     # What this run may name without inventing it: addresses and numbers the owner wrote or their contacts
     # returned (tools.handles), and the paths its own file searches found.
