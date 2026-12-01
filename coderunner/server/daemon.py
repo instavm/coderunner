@@ -69,6 +69,7 @@ class Services:
     driver: Any = None              # agent.driver.Driver: a screenshot-driven model for browser tasks
     hardware: Any = None            # detected Hardware profile (used for tiered slots and memory policies)
     pool: Any = None                # models.pool.ModelPool: role routing and indexing-yield policy
+    tasks: Any = None               # server.tasks.Tasks, once the daemon serves: research parts run as tasks
 
 
 class _Server(uvicorn.Server):
@@ -812,6 +813,7 @@ class Daemon:
         from .tasks import EventBus, Tasks
         self.bus = EventBus(svc.store)
         self.tasks = Tasks(self, self.bus)
+        svc.tasks = self.tasks
         from ..voice.narrator import TaskSpeaker, attach_bus
         self.speaker = TaskSpeaker(self)
         attach_bus(self.bus, self.speaker)
