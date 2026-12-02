@@ -5,11 +5,13 @@ import io
 import os
 import pathlib
 import tempfile
+import tracemalloc
 import types
 import unittest
 from unittest import mock
 
 import httpx
+import shell_session
 
 from coderunner.agent import RunContext, build_registry
 from coderunner.agent.tools import file_tools, sandbox_tools
@@ -108,6 +110,20 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sandbox_files.resolve("x.txt"), "/workspace/x.txt")
         self.assertEqual(sandbox_files.resolve("/app/uploads/outputs/a.pdf", "/workspace"), "/app/uploads/outputs/a.pdf")
 
+    async def test_a_first_relative_write_lands_where_a_new_shell_runs(self):
+        # No command has said where the shell is yet: write_file("app.py") and a new shell's "cat app.py" agree.
+        self.assertEqual(sandbox_files.WORKSPACE, shell_session.WORKSPACE)
+        env = {k: v for k, v in os.environ.items() if k != "CODERUNNER_SHELL_HOME"}
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(self.dir)), \
+                mock.patch.object(shell_session, "WORKSPACE", str(self.dir)), \
+                mock.patch.dict(os.environ, env, clear=True):
+            said = await self.tools["write_file"].handler({"path": "app.py", "content": "print('ran')\n"}, context())
+            shells = shell_session.Shells(jobs=str(self.dir / "jobs"))
+            self.addAsyncCleanup(shells.reset, "s")
+            result = await shells.run("s", "cat app.py")
+        self.assertEqual(said, f"Created {self.dir / 'app.py'} (1 lines).")
+        self.assertEqual((result.output.strip(), result.cwd), ("print('ran')", str(self.dir)))
+
     async def test_files_are_not_written_without_approval(self):
         self.svc.policy.check = mock.AsyncMock(return_value=False)
         path = self.dir / "no.txt"
@@ -129,6 +145,34 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         await self.tools["write_file"].handler({"path": str(path), "content": "a" * (sandbox_files.SHOWN + 10)}, ctx)
         self.assertEqual(len(ctx.seen[-1]["body"]), sandbox_files.SHOWN)
         self.assertTrue(ctx.seen[-1]["cut"])
+
+    async def test_a_large_file_is_read_in_pieces_and_only_its_preview_is_kept(self):
+        path = self.dir / "huge.log"
+        line = "a" + "é" * 99 + "\n"                   # an odd number of bytes, so pieces split a character
+        with path.open("w", encoding="utf-8") as f:
+            for _ in range(200):
+                f.write(line * 1000)                   # 200,000 lines, 20,200,000 characters, about 40 MB
+        tracemalloc.start()
+        try:
+            found = await sandbox_files.run(Kernel(), "read", path=str(path), shown=sandbox_files.READ_MOST)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 16_000_000)               # the whole file would take 40 MB, its text more
+        self.assertEqual((found["lines"], found["size"], found["cut"]), (200_000, 20_200_000, True))
+        self.assertEqual(found["body"], (line * 4000)[:sandbox_files.READ_MOST])
+        self.assertNotIn("\ufffd", found["body"])
+
+    async def test_a_binary_file_is_found_from_its_start_without_reading_it_all(self):
+        path = self.dir / "blob.bin"
+        path.write_bytes(b"\x7fELF\x00\x01" + b"x" * 5_000_000)
+        with mock.patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("read whole")):
+            found = await sandbox_files.run(Kernel(), "read", path=str(path), shown=sandbox_files.READ_MOST)
+        self.assertEqual(found, {"error": "binary", "size": 5_000_006})
+        empty = self.dir / "empty.txt"
+        empty.write_bytes(b"")
+        self.assertEqual(await sandbox_files.run(Kernel(), "read", path=str(empty), shown=10),
+                         {"lines": 0, "size": 0, "body": "", "cut": False})
 
     async def test_files_a_command_made_in_the_workspace_are_named_to_the_app_and_not_to_the_model(self):
         workspace = self.dir / "workspace"
@@ -202,10 +246,19 @@ class OwnServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await broker._vet("http://127.0.0.1:8765/doom.html", chosen=True),
                          ("http://127.0.0.1:8765/doom.html", "127.0.0.1"))
         await broker._vet("http://localhost:5173/", chosen=True)
-        # Its pages may lead to other pages of that server, and only that one.
-        await broker._vet("http://127.0.0.1:8765/level2.html")
+        # Only once the owner's rules allowed it may that tab's pages lead to other pages of that same origin.
         with self.assertRaises(BrowserError):
-            await broker._vet("http://127.0.0.1:9000/")
+            await broker._vet("http://127.0.0.1:8765/level2.html", target="T1")
+        broker._grant("T1", "http://127.0.0.1:8765/doom.html", "127.0.0.1")
+        await broker._vet("http://127.0.0.1:8765/level2.html", target="T1")
+        for url, tab in (("http://127.0.0.1:9000/", "T1"), ("https://127.0.0.1:8765/", "T1"),
+                         ("http://localhost:8765/", "T1"), ("http://127.0.0.1:8765/level2.html", "T2"),
+                         ("http://127.0.0.1:8765/level2.html", None)):
+            with self.assertRaises(BrowserError, msg=(url, tab)):
+                await broker._vet(url, target=tab)
+        broker._forget_target("T1")
+        with self.assertRaises(BrowserError):
+            await broker._vet("http://127.0.0.1:8765/level2.html", target="T1")
 
     async def test_the_sandbox_s_own_services_and_other_networks_stay_closed(self):
         broker = self.broker("computer")

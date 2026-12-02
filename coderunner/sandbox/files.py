@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 
 SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
-WORKSPACE = "/workspace"
+WORKSPACE = "/workspace"        # where a new shell starts (shell_session.WORKSPACE), so a relative path means one place
 SHOWN = 64_000                  # characters of a file the app gets with a change (the event is kept with the thread)
 READ_MOST = 400_000             # characters the Code tab reads of a file a command made
 CHANGED_MOST = 40               # files a command made or changed that are named to the app
@@ -20,7 +20,7 @@ IMAGE_SIDE = 1600
 # Run in the kernel as one function, so nothing it names is left behind there.
 SCRIPT = r'''
 def _coderunner_file(a):
-    import base64, io, json, os, pathlib, time
+    import base64, codecs, io, json, os, pathlib, time
     out = {}
     p = pathlib.Path(a.get("path") or "/")
     try:
@@ -62,12 +62,25 @@ def _coderunner_file(a):
                 buffer = io.BytesIO()
                 image.save(buffer, "JPEG", quality=85)
             return {"jpeg": base64.b64encode(buffer.getvalue()).decode()}
-        raw = p.read_bytes()
-        if a["op"] == "read" and b"\0" in raw[:8192]:
-            return {"error": "binary", "size": len(raw)}
-        body = raw.decode("utf-8", errors="replace")
-        out.update(lines=body.count("\n") + (1 if body and not body.endswith("\n") else 0), size=len(body),
-                   body=body[:a["shown"]], cut=len(body) > a["shown"])
+        # Read in pieces, keeping only what is shown: a large file must not fill the sandbox's memory.
+        with open(p, "rb") as f:
+            chunk = f.read(8192)
+            if a["op"] == "read" and b"\0" in chunk:
+                return {"error": "binary", "size": os.fstat(f.fileno()).st_size}
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            kept, size, lines, last = [], 0, 0, ""
+            while True:
+                text = decoder.decode(chunk, final=not chunk)
+                if text:
+                    room = a["shown"] - sum(map(len, kept))
+                    if room > 0:
+                        kept.append(text[:room])
+                    size, lines, last = size + len(text), lines + text.count("\n"), text[-1]
+                if not chunk:
+                    break
+                chunk = f.read(1 << 20)
+        out.update(lines=lines + (1 if size and last != "\n" else 0), size=size, body="".join(kept),
+                   cut=size > a["shown"])
         return out
     except FileNotFoundError:
         return {"error": "missing"}
