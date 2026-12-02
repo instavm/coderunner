@@ -272,10 +272,10 @@ def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> path
             return target
         if not target.exists():
             try:
+                # A new file, as a browser saves one: read-write under the umask, never executable.
                 with open(target, "xb") as out, open(copy, "rb") as src:
                     shutil.copyfileobj(src, out)
             except FileExistsError:
                 continue
-            os.chmod(target, 0o644)
             return target
     raise OSError("no free name in Downloads")

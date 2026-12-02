@@ -298,6 +298,8 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ran, [["open", pdf], ["open", pdf], ["open", "-R", str(downloads / "setup (2).sh")]])
         self.assertEqual(sorted(p.name for p in downloads.iterdir()),
                          ["regional-restaurants-india.pdf", "setup (2).sh", "setup.sh"])
+        # The sandbox made the script executable; the copy in Downloads is not.
+        self.assertFalse(os.stat(downloads / "setup (2).sh").st_mode & 0o111)
         self.assertEqual((downloads / "regional-restaurants-india.pdf").read_bytes(), b"%PDF")
         self.assertEqual((downloads / "setup.sh").read_text(), "someone else's")
         self.assertFalse(os.access(downloads / "setup (2).sh", os.X_OK))
