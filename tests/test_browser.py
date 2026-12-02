@@ -1725,6 +1725,58 @@ class NavigationGuardTests(BrokerTestCase):
         self.assertTrue((await self.broker.navigate("http://127.0.0.1:9000/"))["ok"])
 
 
+class OwnServerTests(BrokerTestCase):
+    """On the sandbox's own desktop (computer mode) the assistant may open a server it runs there: in that one tab,
+    on that one origin, once the owner's rules allowed it, and only while the tab stays there."""
+    rules = [{"kind": "browser.navigate", "target": "*", "decision": "ask"}]
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        computer = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        computer.start()
+        self.addCleanup(computer.stop)
+
+    async def requests(self, *asked):
+        browser = self.launcher.browser
+        before = len(browser.sent("Fetch.failRequest"))
+        for request_id, url, frame in asked:
+            browser.emit("Fetch.requestPaused", {"requestId": request_id, "request": {"url": url},
+                                                 "frameId": frame, "resourceType": "Document"})
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        return sorted(p["requestId"] for p in browser.sent("Fetch.failRequest")[before:])
+
+    async def test_a_denied_navigation_leaves_no_way_in(self):
+        result = await self.broker.open("http://127.0.0.1:8765/")
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.broker._built, {})
+        self.answers["browser.navigate"] = True
+        await self.broker.open("https://shop.example/")
+        tab = self.broker._active
+        self.assertEqual(await self.requests(("1", "http://127.0.0.1:8765/", tab)), ["1"])
+
+    async def test_only_the_tab_it_opened_in_reaches_that_origin_while_it_stays_there(self):
+        self.answers["browser.navigate"] = True
+        self.assertTrue((await self.broker.open("http://127.0.0.1:8765/doom.html"))["ok"])
+        game = self.broker._active
+        await self.broker.open("https://shop.example/")
+        shop = self.broker._active
+        self.assertEqual(await self.requests(("same", "http://127.0.0.1:8765/level2.html", game),
+                                             ("other-tab", "http://127.0.0.1:8765/level2.html", shop),
+                                             ("https", "https://127.0.0.1:8765/", game),
+                                             ("port", "http://127.0.0.1:9000/", game),
+                                             ("frame", "http://127.0.0.1:8765/level2.html", "SUBFRAME")),
+                         ["frame", "https", "other-tab", "port"])
+        # A page that leads elsewhere takes the tab off its server: coming back is asked for again.
+        self.launcher.browser.emit("Page.frameNavigated", {"frame": {"id": game, "url": "https://elsewhere.example/"}},
+                                   "S-" + game)
+        self.assertEqual(await self.requests(("back", "http://127.0.0.1:8765/", game)), ["back"])
+        self.assertTrue((await self.broker.navigate("http://127.0.0.1:8765/", tab=self.broker._tab_id(game)))["ok"])
+        self.assertEqual(self.broker._built, {game: "http://127.0.0.1:8765"})
+        await self.broker.close_tab(self.broker._tab_id(game))
+        self.assertEqual(self.broker._built, {})
+
+
 class MessagingClientTests(BrokerTestCase):
     browser_config = {"allow": ["web.whatsapp.com", "app.slack.com"]}
     rules = [{"kind": "browser.interact", "target": "*", "decision": "allow"}]

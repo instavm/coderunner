@@ -202,10 +202,19 @@ class OwnServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await broker._vet("http://127.0.0.1:8765/doom.html", chosen=True),
                          ("http://127.0.0.1:8765/doom.html", "127.0.0.1"))
         await broker._vet("http://localhost:5173/", chosen=True)
-        # Its pages may lead to other pages of that server, and only that one.
-        await broker._vet("http://127.0.0.1:8765/level2.html")
+        # Only once the owner's rules allowed it may that tab's pages lead to other pages of that same origin.
         with self.assertRaises(BrowserError):
-            await broker._vet("http://127.0.0.1:9000/")
+            await broker._vet("http://127.0.0.1:8765/level2.html", target="T1")
+        broker._grant("T1", "http://127.0.0.1:8765/doom.html", "127.0.0.1")
+        await broker._vet("http://127.0.0.1:8765/level2.html", target="T1")
+        for url, tab in (("http://127.0.0.1:9000/", "T1"), ("https://127.0.0.1:8765/", "T1"),
+                         ("http://localhost:8765/", "T1"), ("http://127.0.0.1:8765/level2.html", "T2"),
+                         ("http://127.0.0.1:8765/level2.html", None)):
+            with self.assertRaises(BrowserError, msg=(url, tab)):
+                await broker._vet(url, target=tab)
+        broker._forget_target("T1")
+        with self.assertRaises(BrowserError):
+            await broker._vet("http://127.0.0.1:8765/level2.html", target="T1")
 
     async def test_the_sandbox_s_own_services_and_other_networks_stay_closed(self):
         broker = self.broker("computer")

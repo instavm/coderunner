@@ -433,7 +433,7 @@ class BrowserBroker:
         self._new_tabs: dict[str, list[str]] = {}         # tab -> popups it opened during the action
         self._screens_only = 0          # while a model that reads screenshots acts: no page text after actions
         self._dns: dict[str, tuple[float, str | None]] = {}
-        self._built: set[str] = set()   # loopback origins the assistant opened: a server it runs (computer mode)
+        self._built: dict[str, str] = {}   # tab -> loopback origin it was allowed to open: a server the assistant runs
         self._fronted: str | None = None            # the tab last brought to the front of the screen
 
     @property
@@ -1072,7 +1072,8 @@ class BrowserBroker:
         for table in (self._refs, self._retired, self._ref_urls, self._numbers, self._lines, self._read_urls,
                       self._snapshots, self._shots, self._marks, self._near, self._more,
                       self._dialogs, self._dismissed, self._blocked,
-                      self._committed, self._page_targets, self._spawned, self._new_tabs, self._expected):
+                      self._committed, self._page_targets, self._spawned, self._new_tabs, self._expected,
+                      self._built):
             table.pop(target, None)
         self._opened.discard(target)
         self._tab_owner.pop(target, None)
@@ -1216,7 +1217,7 @@ class BrowserBroker:
             raise BrowserError(f"Tab {self._tab_id(target)} shows a browser page ({scheme}:), not a web page; "
                                "open a web page first")
         if host != "about:blank":
-            await self._vet(url)
+            await self._vet(url, target=target)
         return url, host
 
     async def _result(self, target: str, **extra: Any) -> dict:
@@ -1285,31 +1286,40 @@ class BrowserBroker:
     def _allowed_local(self, host: str) -> bool:
         return any(_matches(pattern, host) for pattern in self.config.get("browser.allow", []) or [])
 
-    def _own_server(self, url: str, host: str, chosen: bool) -> bool:
-        """A page the assistant serves on its own computer, to check what it built. With browser.mode "computer"
-        Chrome runs on the sandbox's desktop, so its loopback is the sandbox, not the owner's Mac or network. The
-        assistant may open such an address itself (chosen); a page may then go on to other pages of that same
-        server, never to another loopback port, and the sandbox's own services stay closed."""
+    def _own_origin(self, url: str, host: str) -> str | None:
+        """scheme://host:port of a server the assistant may run on its own computer, else None. With browser.mode
+        "computer" Chrome runs on the sandbox's desktop, so its loopback is the sandbox, not the owner's Mac or
+        network; the sandbox's own services stay closed."""
         if self.mode != "computer" or host not in LOOPBACK:
-            return False
+            return None
         parts = urllib.parse.urlsplit(url)
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        if port in SANDBOX_PORTS:
-            return False
-        origin = f"{host}:{port}"
-        if chosen:
-            self._built.add(origin)
-        return origin in self._built
+        return None if port in SANDBOX_PORTS else f"{parts.scheme}://{host}:{port}"
 
-    async def _vet(self, url: str, chosen: bool = False) -> tuple[str, str]:
+    def _own_server(self, url: str, host: str, chosen: bool, target: str | None) -> bool:
+        """The assistant may ask to open such an address itself (chosen). Once that is allowed, its tab may go
+        on to other pages of that same origin, until the tab closes or leaves it (see _grant)."""
+        origin = self._own_origin(url, host)
+        return origin is not None and (chosen or (target is not None and self._built.get(target) == origin))
+
+    def _grant(self, target: str, url: str, host: str) -> None:
+        """After an allowed navigation: the tab's own server, if it opens one, is the one it may stay on."""
+        origin = self._own_origin(url, host)
+        if origin:
+            self._built[target] = origin
+        else:
+            self._built.pop(target, None)
+
+    async def _vet(self, url: str, chosen: bool = False, target: str | None = None) -> tuple[str, str]:
         """parse_url plus the local-network checks; returns (url, host) or raises. chosen: the assistant wrote
-        this address itself (browser_open, browser_navigate), rather than a page leading there."""
+        this address itself (browser_open, browser_navigate), rather than a page leading there. target: the tab
+        it opens in, if known."""
         url, host = parse_url(url)
         if host == "about:blank":
             return url, host
         if local_problem(host) and self._admin_port(url):
             raise BrowserError("Blocked: the CodeRunner admin interface is never opened in the assistant's browser")
-        if self._allowed_local(host) or self._own_server(url, host, chosen):
+        if self._allowed_local(host) or self._own_server(url, host, chosen, target):
             return url, host
         problem = local_problem(host) or await self._dns_problem(host)
         if problem:
@@ -1404,7 +1414,11 @@ class BrowserBroker:
         frame = params.get("frame") or {}
         target = self._targets.get(sid or "")
         if target and frame.get("id") == target and not frame.get("parentId"):
-            self._committed[target] = frame.get("url", "")
+            url = self._committed[target] = frame.get("url", "")
+            host = page_host(url)
+            if target in self._built and host not in (None, "about:blank") and \
+                    self._own_origin(url, host) != self._built[target]:
+                del self._built[target]             # it left its own server: going back there is asked again
             self._refs.pop(target, None)            # element refs belong to the old document
             self._retired.pop(target, None)         # and so do the numbers it had retired
             self._ref_urls.pop(target, None)
@@ -1425,7 +1439,7 @@ class BrowserBroker:
                 self._on_target((await self._cdp.send("Target.getTargetInfo", {"targetId": frame}))["targetInfo"])
         try:
             if urllib.parse.urlsplit(url).scheme in ("http", "https"):
-                _, host = await self._vet(url)
+                _, host = await self._vet(url, target=frame)
                 if self.policy.evaluate(Action("browser.read", host, url)) is Decision.DENY:
                     reason = f"{host} is blocked by policy"
                 elif frame in self._page_targets:     # a tab's main frame (its frame id is the target id)
@@ -1593,6 +1607,7 @@ class BrowserBroker:
         cdp = await self._ensure()
         await self._trim_tabs(MAX_TABS - 1)
         target = (await cdp.send("Target.createTarget", self._new_tab()))["targetId"]
+        self._grant(target, url, host)
         self._opened.add(target)
         self._active = target
         return await self._goto(target, url, host, tainted)
@@ -1603,7 +1618,9 @@ class BrowserBroker:
         url, host = await self._vet(url, chosen=True)
         # chosen: the model wrote this URL, so it could carry data out (see Policy._leak_destination).
         await self._allow("browser.navigate", host, f"Open {url}", tainted, url=url, chosen=True)
-        return await self._goto(await self._target(tab), url, host, tainted)
+        target = await self._target(tab)
+        self._grant(target, url, host)
+        return await self._goto(target, url, host, tainted)
 
     async def _back(self, tab: str | None, tainted: bool) -> dict:
         target = await self._target(tab)
@@ -1613,7 +1630,7 @@ class BrowserBroker:
         if index <= 0:
             raise BrowserError("There is no previous page in this tab")
         entry = history["entries"][index - 1]
-        url, host = await self._vet(entry.get("url", ""))
+        url, host = await self._vet(entry.get("url", ""), target=target)
         await self._allow("browser.navigate", host, f"Go back to {url}", tainted, url=url)
         async with self._acting(target, sid, tainted):
             self._expected[target] = host
