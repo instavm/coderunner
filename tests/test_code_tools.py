@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 import httpx
+import shell_session
 
 from coderunner.agent import RunContext, build_registry
 from coderunner.agent.tools import file_tools, sandbox_tools
@@ -108,6 +109,20 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sandbox_files.resolve("../x", "/workspace/game"), "/workspace/x")
         self.assertEqual(sandbox_files.resolve("x.txt"), "/workspace/x.txt")
         self.assertEqual(sandbox_files.resolve("/app/uploads/outputs/a.pdf", "/workspace"), "/app/uploads/outputs/a.pdf")
+
+    async def test_a_first_relative_write_lands_where_a_new_shell_runs(self):
+        # No command has said where the shell is yet: write_file("app.py") and a new shell's "cat app.py" agree.
+        self.assertEqual(sandbox_files.WORKSPACE, shell_session.WORKSPACE)
+        env = {k: v for k, v in os.environ.items() if k != "CODERUNNER_SHELL_HOME"}
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(self.dir)), \
+                mock.patch.object(shell_session, "WORKSPACE", str(self.dir)), \
+                mock.patch.dict(os.environ, env, clear=True):
+            said = await self.tools["write_file"].handler({"path": "app.py", "content": "print('ran')\n"}, context())
+            shells = shell_session.Shells(jobs=str(self.dir / "jobs"))
+            self.addAsyncCleanup(shells.reset, "s")
+            result = await shells.run("s", "cat app.py")
+        self.assertEqual(said, f"Created {self.dir / 'app.py'} (1 lines).")
+        self.assertEqual((result.output.strip(), result.cwd), ("print('ran')", str(self.dir)))
 
     async def test_files_are_not_written_without_approval(self):
         self.svc.policy.check = mock.AsyncMock(return_value=False)
