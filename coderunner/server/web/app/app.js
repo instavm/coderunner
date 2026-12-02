@@ -427,7 +427,7 @@ class TaskView {
         this.items = this.say(itemCards(this.shown, picture));
         break;
       case "plan": this.showPlan(e.steps); break;
-      case "file": case "files_changed": codeSaw(e, state.running.has(this.id)); break;
+      case "file": case "files_changed": codeSaw(e, state.running.has(this.id), this.id); break;
       case "routine": this.say(routineLine(e)); break;
       case "tool": {
         if (e.name === "plan_update" || e.name === "tell_owner" || e.name === "show_items") break;
@@ -1993,7 +1993,7 @@ function codeReset(conversation) {
   if (view === "code") setView("screen", false);
 }
 
-function codeSaw(e, live) {
+function codeSaw(e, live, task) {
   if (e.conversation && e.conversation !== code.conversation) codeReset(e.conversation);
   const paths = e.type === "file" ? [e.path] : (e.paths || []);
   for (const path of paths) {
@@ -2008,6 +2008,7 @@ function codeSaw(e, live) {
   if (e.type === "file" && (!code.picked || !live)) code.open = e.path;
   else if (!code.open && paths.length) code.open = paths[0];
   if (view === "code") drawCode();
+  else if (e.type === "file" && live) followTo("write_file", task);   // its tool event came first, with nothing to show yet
 }
 
 async function drawCode() {
@@ -2031,9 +2032,10 @@ async function drawCode() {
     const wanted = code.open;
     try {
       const got = await api(`/api/sandbox/file?path=${encodeURIComponent(wanted)}`);
+      if (code.files.get(wanted) !== file) return;   // a newer write of the file came while it was read
       Object.assign(file, {body: got.body, lines: got.lines, cut: got.cut});
     } catch (err) {
-      if (code.open === wanted) box.replaceChildren(el("div", "code-note", err.message));
+      if (code.open === wanted && code.files.get(wanted) === file) box.replaceChildren(el("div", "code-note", err.message));
       return;
     }
     if (code.open !== wanted) return;
