@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import importlib.util
 import io
 import os
 import pathlib
@@ -159,6 +160,8 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(registry.tools["edit_file"].sandbox_output)
 
 
+# The sandbox's image script uses Pillow; the sandbox image has it, the host test environment may not.
+@unittest.skipUnless(importlib.util.find_spec("PIL"), "needs Pillow, as the sandbox has")
 class OwnPictureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from PIL import Image
