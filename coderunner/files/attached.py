@@ -259,23 +259,66 @@ async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> t
 def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> pathlib.Path:
     """A file a task made, saved where a browser saves a download: the owner's Downloads folder, under its own
     name, or "name (2).ext" beside a different file of that name. Clicking the same file again finds the one saved
-    before rather than making another. Never executable, whatever the sandbox made it."""
+    before rather than making another. Never executable, whatever the sandbox made it, and never half-written:
+    the name is taken only once the whole file is there."""
     import filecmp
     folder = folder or pathlib.Path.home() / "Downloads"
     folder.mkdir(parents=True, exist_ok=True)
     stem, suffix = copy.stem, copy.suffix
-    for n in range(1, 1000):
-        target = folder / (copy.name if n == 1 else f"{stem} ({n}){suffix}")
-        if target.is_symlink():
-            continue
-        if target.is_file() and filecmp.cmp(copy, target, shallow=False):
-            return target
-        if not target.exists():
+    tmp = None
+    try:
+        for n in range(1, 1000):
+            target = folder / (copy.name if n == 1 else f"{stem} ({n}){suffix}")
+            if target.is_symlink():
+                continue
+            if target.is_file():
+                # The same file saved before, unless that one could run.
+                if not target.stat().st_mode & 0o111 and filecmp.cmp(copy, target, shallow=False):
+                    return target
+                continue
+            if target.exists():
+                continue
+            if tmp is None:
+                tmp = _hidden_copy(copy, folder)
             try:
-                # A new file, as a browser saves one: read-write under the umask, never executable.
-                with open(target, "xb") as out, open(copy, "rb") as src:
-                    shutil.copyfileobj(src, out)
+                _claim(tmp, target)
             except FileExistsError:
                 continue
             return target
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
     raise OSError("no free name in Downloads")
+
+
+def _hidden_copy(copy: pathlib.Path, folder: pathlib.Path) -> pathlib.Path:
+    """The whole file, copied under a hidden name in the folder it is saved to: owner read-write only."""
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".coderunner-", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as out, open(copy, "rb") as src:
+            shutil.copyfileobj(src, out)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+        raise
+    return pathlib.Path(name)
+
+
+def _claim(tmp: pathlib.Path, target: pathlib.Path) -> None:
+    """Give the finished copy its name, never over a file already there (FileExistsError)."""
+    try:
+        os.link(tmp, target)
+        return
+    except FileExistsError:
+        raise
+    except OSError:             # a disk without hard links: hold the name, then put the copy in its place
+        pass
+    with open(target, "xb"):
+        pass
+    try:
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(target)
+        raise
