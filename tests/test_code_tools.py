@@ -5,6 +5,7 @@ import io
 import os
 import pathlib
 import tempfile
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -129,6 +130,34 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         await self.tools["write_file"].handler({"path": str(path), "content": "a" * (sandbox_files.SHOWN + 10)}, ctx)
         self.assertEqual(len(ctx.seen[-1]["body"]), sandbox_files.SHOWN)
         self.assertTrue(ctx.seen[-1]["cut"])
+
+    async def test_a_large_file_is_read_in_pieces_and_only_its_preview_is_kept(self):
+        path = self.dir / "huge.log"
+        line = "a" + "é" * 99 + "\n"                   # an odd number of bytes, so pieces split a character
+        with path.open("w", encoding="utf-8") as f:
+            for _ in range(200):
+                f.write(line * 1000)                   # 200,000 lines, 20,200,000 characters, about 40 MB
+        tracemalloc.start()
+        try:
+            found = await sandbox_files.run(Kernel(), "read", path=str(path), shown=sandbox_files.READ_MOST)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 16_000_000)               # the whole file would take 40 MB, its text more
+        self.assertEqual((found["lines"], found["size"], found["cut"]), (200_000, 20_200_000, True))
+        self.assertEqual(found["body"], (line * 4000)[:sandbox_files.READ_MOST])
+        self.assertNotIn("\ufffd", found["body"])
+
+    async def test_a_binary_file_is_found_from_its_start_without_reading_it_all(self):
+        path = self.dir / "blob.bin"
+        path.write_bytes(b"\x7fELF\x00\x01" + b"x" * 5_000_000)
+        with mock.patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("read whole")):
+            found = await sandbox_files.run(Kernel(), "read", path=str(path), shown=sandbox_files.READ_MOST)
+        self.assertEqual(found, {"error": "binary", "size": 5_000_006})
+        empty = self.dir / "empty.txt"
+        empty.write_bytes(b"")
+        self.assertEqual(await sandbox_files.run(Kernel(), "read", path=str(empty), shown=10),
+                         {"lines": 0, "size": 0, "body": "", "cut": False})
 
     async def test_files_a_command_made_in_the_workspace_are_named_to_the_app_and_not_to_the_model(self):
         workspace = self.dir / "workspace"
