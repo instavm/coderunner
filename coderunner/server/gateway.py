@@ -599,7 +599,7 @@ def admin_app(svc, daemon) -> Starlette:
 
     async def open_file(request: Request):
         """A file an answer links to, or the search box found, opened on this computer when the owner clicks it:
-        only a file in the shared folders. Documents, pictures, sound and video open in their usual app; anything
+        a file in the shared folders, or one a task made (saved to Downloads first). Documents, pictures, sound and video open in their usual app; anything
         that could run (an app, a script, code) is shown in Finder instead, so a link written by a model never
         starts a program. A folder (search finds those too) is shown in Finder: an app is a folder as well."""
         from ..files import attached
@@ -626,7 +626,11 @@ def admin_app(svc, daemon) -> Starlette:
             copy = await asyncio.to_thread(attached.snapshot_output, relative)
             if copy is None:
                 return JSONResponse({"error": "That file is not in the assistant's outputs folder."}, status_code=404)
-            path, made = copy, True
+            # Clicked, it is the owner's: saved to Downloads like a browser download, then opened or shown there.
+            try:
+                path, made = await asyncio.to_thread(attached.to_downloads, copy), True
+            except OSError:
+                return JSONResponse({"error": "It could not be saved to your Downloads folder."}, status_code=500)
         shared = not made and index is not None and (path.is_file() or path.is_dir()) and \
             index.folders.inside(str(path))
         if not (made or shared):
@@ -641,11 +645,17 @@ def admin_app(svc, daemon) -> Starlette:
             argv = ["open", str(path)] if opens else ["open", "-R", str(path)]
         else:
             argv = ["xdg-open", str(path if opens else path.parent)]
-        done = await asyncio.to_thread(subprocess.run, argv, capture_output=True, timeout=20)
+        try:
+            failed = (await asyncio.to_thread(subprocess.run, argv, capture_output=True, timeout=20)).returncode
+        except (OSError, subprocess.TimeoutExpired):    # no opener here (xdg-open missing), or it hung
+            failed = True
         svc.audit.write("file.opened", path=str(path), shown=not opens, origin=principal(request))
-        if done.returncode:
+        saved = {"saved": str(path)} if made else {}
+        if failed:
+            if made:
+                return JSONResponse({"opened": False, "shown": False, **saved})
             return JSONResponse({"error": "It could not be opened."}, status_code=500)
-        return JSONResponse({"opened": opens, "shown": not opens})
+        return JSONResponse({"opened": opens, "shown": not opens, **saved})
 
     async def files(request: Request):
         """GET without `q`: the index's status. GET with `q`: the files that answer it, best first (`kind` keeps

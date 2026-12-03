@@ -395,5 +395,109 @@ class RouteTests(Home):
             self.assertEqual(empty.status_code, 400)
 
 
+class DownloadsTests(unittest.TestCase):
+    """A file a task made, saved into a Downloads folder (a temporary one here)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name).resolve()
+        self.made, self.folder = root / "outputs", root / "Downloads"
+        self.made.mkdir()
+        self.folder.mkdir()
+
+    def make(self, name, data, mode=0o600):
+        path = self.made / name
+        path.write_bytes(data)
+        os.chmod(path, mode)
+        return path
+
+    def names(self):
+        return sorted(p.name for p in self.folder.iterdir())
+
+    def test_a_failed_copy_leaves_nothing_behind_and_a_retry_takes_the_name(self):
+        report = self.make("report.txt", b"hello world, the whole report")
+        real = attached.shutil.copyfileobj
+
+        def half(src, out, *args):
+            out.write(src.read(5))
+            out.flush()
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(attached.shutil, "copyfileobj", half):
+            with self.assertRaises(OSError):
+                attached.to_downloads(report, self.folder)
+        self.assertEqual(self.names(), [])
+        with mock.patch.object(attached.shutil, "copyfileobj", real):
+            saved = attached.to_downloads(report, self.folder)
+        self.assertEqual(saved, self.folder / "report.txt")
+        self.assertEqual(saved.read_bytes(), report.read_bytes())
+        self.assertEqual(self.names(), ["report.txt"])
+
+    def test_a_saved_file_is_never_executable(self):
+        script = self.make("setup.sh", b"echo hi", 0o700)
+        saved = attached.to_downloads(script, self.folder)
+        self.assertEqual(saved, self.folder / "setup.sh")
+        self.assertFalse(saved.stat().st_mode & 0o111)
+
+    def test_the_same_file_already_there_but_executable_is_not_handed_back(self):
+        script = self.make("setup.sh", b"echo hi")
+        (self.folder / "setup.sh").write_bytes(b"echo hi")
+        os.chmod(self.folder / "setup.sh", 0o700)
+        saved = attached.to_downloads(script, self.folder)
+        self.assertEqual(saved, self.folder / "setup (2).sh")
+        self.assertFalse(saved.stat().st_mode & 0o111)
+        self.assertEqual(saved.read_bytes(), b"echo hi")
+        # Saved again: the copy made just now, not a third one.
+        self.assertEqual(attached.to_downloads(script, self.folder), saved)
+        self.assertEqual(self.names(), ["setup (2).sh", "setup.sh"])
+
+    def test_the_same_file_is_found_again_and_a_different_one_gets_a_number(self):
+        pdf = self.make("plan.pdf", b"%PDF-1")
+        first = attached.to_downloads(pdf, self.folder)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), first)
+        pdf.write_bytes(b"%PDF-2")
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertEqual((self.folder / "plan.pdf").read_bytes(), b"%PDF-1")
+        self.assertEqual(self.names(), ["plan (2).pdf", "plan.pdf"])
+
+    def test_a_link_of_that_name_is_passed_over(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        elsewhere = self.made / "elsewhere.pdf"
+        elsewhere.write_bytes(b"%PDF")
+        (self.folder / "plan.pdf").symlink_to(elsewhere)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertTrue((self.folder / "plan.pdf").is_symlink())
+        self.assertEqual(elsewhere.read_bytes(), b"%PDF")
+
+    def test_a_disk_without_hard_links_says_so_and_leaves_nothing(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        with mock.patch.object(attached.os, "link", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaises(OSError):
+                attached.to_downloads(pdf, self.folder)
+        self.assertEqual(self.names(), [])
+
+    def test_two_clicks_at_once_save_one_copy(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        real = os.link
+
+        def other_click_first(src, dst):
+            # The other click links its whole copy to the name between this one's look and its link.
+            (self.folder / "plan.pdf").write_bytes(b"%PDF")
+            os.chmod(self.folder / "plan.pdf", 0o600)
+            return real(src, dst)
+        with mock.patch.object(attached.os, "link", other_click_first):
+            self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan.pdf")
+        self.assertEqual(self.names(), ["plan.pdf"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_a_file_of_that_name_that_cannot_be_read_is_passed_over(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        locked = self.folder / "plan.pdf"
+        locked.write_bytes(b"%PDX")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o600)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertEqual(self.names(), ["plan (2).pdf", "plan.pdf"])
+
 if __name__ == "__main__":
     unittest.main()
