@@ -397,8 +397,16 @@ class RoomTests(unittest.IsolatedAsyncioTestCase):
             fake.script = [step(n) for n in range(24)] + [{"role": "assistant", "content": "The Sony WH-CH720N, from two sites."}]
             # No summary to be had (agent.compaction), and results too short for the trim to let go of.
             fake.summary = lambda body: {"_status": 500, "error": "Compute error."}
-            rooms = iter([100000] * 24 + [6000] * 5)
-            with mock.patch.object(agent, "_room", side_effect=lambda context, conversation: next(rooms)):
+            # Full after 24 steps: a room that holds the instructions and request twice over and a little more, so
+            # what makes way is the steps, however long the instructions grow.
+            calls = []
+
+            def room(context, conversation):
+                calls.append(1)
+                if len(calls) <= 24:
+                    return 100000
+                return 2 * agent._size(fake.requests[0]["messages"][:3], [0, 0]) + 1000
+            with mock.patch.object(agent, "_room", side_effect=room):
                 ctx = RunContext(conversation="app:full")
                 reply = await agent.run(ctx, "Best headphones?")
             self.assertEqual(reply, "The Sony WH-CH720N, from two sites.")

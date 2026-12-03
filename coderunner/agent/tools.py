@@ -8,9 +8,11 @@ actions need fresh approval.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
@@ -152,6 +154,9 @@ class ToolRegistry:
 
 # ---- sandbox -------------------------------------------------------------
 
+# Where the assistant's own computer keeps what it makes: never the owner's shared folders.
+SANDBOX_ROOTS = ("/workspace/", "/app/", "/tmp/", "/root/")
+
 SANDBOX_DOWN = ("Error: the sandbox is not running, so run_python and run_shell cannot be used now. Do this step "
                 "without them (work out simple dates and sums directly) and tell the owner if the task needs code.")
 
@@ -225,12 +230,74 @@ def sandbox_tools(svc) -> list[Tool]:
         return (result.get("stdout", "") + (("\n" + result["stderr"]) if result.get("stderr") else "")).strip() \
             or "(no output)"
 
+    cwds: dict[str, str] = {}           # each shell session's directory, for a relative path in write_file
+
+    async def file_op(op: str, ctx, **args) -> dict | str:
+        """One file operation in the sandbox (sandbox.files), the VM brought back once if it did not answer."""
+        from ..sandbox import files as sandbox_files
+        for last in (False, True):
+            try:
+                return await sandbox_files.run(svc.sandbox, op, **args)
+            except (httpx.TransportError, OSError):
+                if last or not await brought_back():
+                    return SANDBOX_DOWN
+        return SANDBOX_DOWN
+
+    def show_file(ctx, path: str, found: dict, **extra) -> None:
+        """The file as it now is, for the app's Code tab, which shows it while the task goes on."""
+        ctx.emit({"type": "file", "path": path, "body": found.get("body", ""), "lines": found.get("lines", 0),
+                  "cut": bool(found.get("cut")), **extra})
+
+    async def write_file(args, ctx):
+        from ..sandbox import files as sandbox_files
+        session = own(ctx)
+        path = sandbox_files.resolve(in_sandbox(args["path"]), cwds.get(session))
+        content = str(args.get("content") or "")
+        if not await approved(f"Write {path} in the sandbox ({len(content)} characters)", session, ctx):
+            return "Error: the owner did not approve writing this file."
+        found = await file_op("write", ctx, path=path, content=content)
+        if isinstance(found, str):
+            return found
+        if found.get("error"):
+            return sandbox_files.problem(path, found)
+        show_file(ctx, path, found, op="created" if found.get("created") else "written")
+        return f"{'Created' if found.get('created') else 'Wrote'} {path} ({found.get('lines', 0)} lines)."
+
+    async def edit_file(args, ctx):
+        from ..sandbox import files as sandbox_files
+        session = own(ctx)
+        path = sandbox_files.resolve(in_sandbox(args["path"]), cwds.get(session))
+        old, new = str(args.get("old") or ""), str(args.get("new") or "")
+        if not old:
+            return "Error: old is empty; give the exact text to replace (write_file writes a whole file)."
+        if not await approved(f"Edit {path} in the sandbox", session, ctx):
+            return "Error: the owner did not approve editing this file."
+        found = await file_op("edit", ctx, path=path, old=old, new=new, all=bool(args.get("all")))
+        if isinstance(found, str):
+            return found
+        if found.get("error"):
+            return sandbox_files.problem(path, found)
+        line = int(found.get("line") or 1)
+        show_file(ctx, path, found, op="edited", line=line, until=line + new.count("\n"))
+        times = f" ({found['count']} places)" if found.get("count", 1) > 1 else ""
+        return (f"Edited {path} at line {line}{times}; it has {found.get('lines', 0)} lines now:\n"
+                + sandbox_files.excerpt(found.get("body", ""), line, new))
+
+    async def made_by(command_started: float, ctx) -> None:
+        """Files a command made or changed in the workspace, named to the app's Code tab (not to the model)."""
+        from ..sandbox import files as sandbox_files
+        found = await file_op("changed", ctx, root=sandbox_files.WORKSPACE, since=command_started - 1,
+                              skip=list(sandbox_files.SKIP_DIRS), most=sandbox_files.CHANGED_MOST)
+        if isinstance(found, dict) and found.get("paths"):
+            ctx.emit({"type": "files_changed", "paths": found["paths"], "more": found.get("more", 0)})
+
     async def run_shell(args, ctx):
         command, session = in_sandbox(args["command"]), args.get("session") or own(ctx)
         timeout = max(1, min(int(args.get("timeout") or 120), 3600))
         if not await approved(f"Run in the sandbox shell:\n{command}", session, ctx):
             return "Error: the owner did not approve running this command."
         await owner_pause(ctx)
+        started = time.time()
         for last in (False, True):
             try:
                 result = await svc.sandbox.shell(command, session, timeout, bool(args.get("background")))
@@ -248,6 +315,11 @@ def sandbox_tools(svc) -> list[Tool]:
         if "job" in result:
             return (f"Started job {result['job']} in {result.get('cwd', '')}; it keeps running on its own. "
                     f"See its output with shell_job.\n{_fit(result.get('output', ''), limit)}").strip()
+        if result.get("cwd"):
+            cwds[session] = result["cwd"]
+        if str(result.get("cwd") or "").startswith("/workspace"):
+            with contextlib.suppress(Exception):     # the Code tab's list only: never the command's result
+                await made_by(started, ctx)
         notes = [f"exit code {result.get('exit_code')}", f"cwd {result.get('cwd', '')}"]
         if result.get("timed_out"):
             notes.append(f"stopped after {timeout} s; the shell lives on (for long work use background=true)")
@@ -276,6 +348,13 @@ def sandbox_tools(svc) -> list[Tool]:
              "with shell_job. timeout (seconds, default 120) stops a foreground command, not the shell.",
              _params({"command": STR, "session": STR, "timeout": INT, "background": {"type": "boolean"}},
                      ["command"]), run_shell, sandbox_output=True),
+        Tool("write_file", "Write a whole text file in your VM (code, HTML, config); folders are made as needed. "
+             "A relative path starts in the shell's directory.",
+             _params({"path": STR, "content": STR}, ["path", "content"]), write_file, sandbox_output=True),
+        Tool("edit_file", "Change a file in your VM: old is exact text from it, found once (all=true: every "
+             "place), new replaces it.",
+             _params({"path": STR, "old": STR, "new": STR, "all": {"type": "boolean"}}, ["path", "old", "new"]),
+             edit_file, sandbox_output=True),
         Tool("shell_job", "Status and latest output of a background job from run_shell; stop=true stops it.",
              _params({"job": STR, "stop": {"type": "boolean"}}, ["job"]), shell_job, sandbox_output=True),
         Tool("run_python", "Run a complete Python script in the sandbox VM (for quick calculations and data work; "
@@ -1010,7 +1089,27 @@ def file_tools(svc) -> list[Tool]:
         end = min(start - 1 + count, len(lines))
         return f"{path} (lines {start}-{end} of {len(lines)}):\n" + "\n".join(lines[start - 1:end])
 
+    async def view_own(path: str, ctx) -> str:
+        """A picture the assistant made on its own computer (a screenshot of a page it built, a chart), read in
+        the sandbox: those paths are not the owner's shared folders."""
+        from ..sandbox import files as sandbox_files
+        if not svc.vision:
+            return "The current model cannot see images."
+        try:
+            found = await sandbox_files.run(svc.sandbox, "image", path=path, side=sandbox_files.IMAGE_SIDE)
+        except (httpx.TransportError, OSError):
+            return SANDBOX_DOWN
+        if found.get("error"):
+            return sandbox_files.problem(path, found) if found["error"] != "other" else \
+                f"Error: {path} could not be opened as a picture ({found.get('detail', '')})."
+        ctx.images.append(("image/jpeg", found["jpeg"]))
+        return f"{os.path.basename(path)} is attached to the next message."
+
     async def view(args, ctx):
+        wanted = str(args.get("path") or "").strip()
+        if wanted.startswith(SANDBOX_ROOTS) and getattr(svc, "sandbox", None) is not None and \
+                not files.folders.inside(wanted):
+            return await view_own(wanted, ctx)
         path = await open_file(args, ctx, "Look at")
         kind = kind_of(path)
         if kind not in ("image", "video"):
@@ -1045,7 +1144,8 @@ def file_tools(svc) -> list[Tool]:
         Tool("file_read", "Read a text, code or document file (PDF, Word, RTF) from the shared folders, or an indexed "
              "mail, message, note or event by its address.",
              _params({"path": STR, "start_line": INT, "lines": INT}, ["path"]), read, untrusted=True),
-        Tool("file_view", "Look at an image, or a video frame at `at` seconds, from the shared folders.",
+        Tool("file_view", "Look at an image, or a video frame at `at` seconds, from the shared folders, or a "
+             "picture you made in your VM (/workspace).",
              _params({"path": STR, "at": {"type": "number"}}, ["path"]), view, untrusted=True),
         Tool("file_listen", "Transcribe the speech in an audio or video file from the shared folders.",
              _params({"path": STR}, ["path"]), listen, untrusted=True),

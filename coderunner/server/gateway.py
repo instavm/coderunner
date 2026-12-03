@@ -576,6 +576,27 @@ def admin_app(svc, daemon) -> Starlette:
                                                  request.path_params["name"], body.get("arguments", {}))
         return JSONResponse({"result": result, "images": images})
 
+    async def sandbox_file(request: Request):
+        """A file on the assistant's own computer, as text, for the Code tab: one a command made or changed, which no
+        edit event carried. Read-only and read in the sandbox; the app shows it as text, never runs or renders it."""
+        from ..sandbox import files as sandbox_files
+        path = str(request.query_params.get("path") or "")
+        if not path.startswith("/") or "\0" in path:
+            return JSONResponse({"error": "Which file?"}, status_code=400)
+        if svc.sandbox is None:
+            return JSONResponse({"error": "The assistant's computer is not running."}, status_code=503)
+        path = sandbox_files.resolve(path)
+        try:
+            found = await sandbox_files.run(svc.sandbox, "read", path=path, shown=sandbox_files.READ_MOST)
+        except (httpx.TransportError, OSError):
+            return JSONResponse({"error": "The assistant's computer is not running."}, status_code=503)
+        if found.get("error"):
+            words = {"missing": "That file is gone.", "directory": "That is a folder.",
+                     "binary": "That file is not text."}.get(found["error"], "That file could not be read.")
+            return JSONResponse({"error": words, "kind": found["error"]}, status_code=404)
+        return JSONResponse({"path": path, "body": found.get("body", ""), "lines": found.get("lines", 0),
+                             "cut": bool(found.get("cut"))})
+
     async def open_file(request: Request):
         """A file an answer links to, or the search box found, opened on this computer when the owner clicks it:
         only a file in the shared folders. Documents, pictures, sound and video open in their usual app; anything
@@ -1302,6 +1323,7 @@ def admin_app(svc, daemon) -> Starlette:
         Route("/api/schedules", schedules, methods=["GET", "POST"]),
         Route("/api/files", files, methods=["GET", "POST"]),
         Route("/api/files/open", open_file, methods=["POST"]),
+        Route("/api/sandbox/file", sandbox_file, methods=["GET"]),
         Route("/api/schedules/{id:int}", delete_schedule, methods=["DELETE", "PATCH"]),
         Route("/api/pair", pair_start, methods=["POST"]),
         Route("/api/devices", devices, methods=["GET"]),

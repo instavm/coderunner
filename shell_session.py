@@ -26,6 +26,9 @@ DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 3600
 HEAD = 64 * 1024            # bytes kept from the start of a long output
 TAIL = 448 * 1024           # and from its end, where errors and results usually are
+# Where a new shell starts when the sandbox has it. The file tools on the host (coderunner/sandbox/files.py,
+# WORKSPACE) take a relative path from here too, so write_file("app.py") and "python app.py" mean the same file.
+WORKSPACE = "/workspace"
 QUIET = {"TERM": "dumb", "PAGER": "cat", "GIT_PAGER": "cat", "DEBIAN_FRONTEND": "noninteractive",
          "PYTHONUNBUFFERED": "1", "PIP_PROGRESS_BAR": "off", "NO_COLOR": "1"}
 
@@ -214,13 +217,15 @@ class Shells:
     """The shells of all sessions, and the jobs started from them."""
 
     def __init__(self, home: str | None = None, jobs: str | None = None):
-        self.home = home or os.environ.get("CODERUNNER_SHELL_HOME") or os.path.expanduser("~")
+        self.home = home or os.environ.get("CODERUNNER_SHELL_HOME")
         self.jobs = pathlib.Path(jobs or os.environ.get("CODERUNNER_JOBS", "/tmp/coderunner-jobs"))
         self.shells: dict[str, Shell] = {}
 
     def shell(self, session: str) -> Shell:
         if session not in self.shells:
-            self.shells[session] = Shell(self.home)
+            # Looked for when a shell starts: the workspace may be set up after the server.
+            home = self.home or (WORKSPACE if os.path.isdir(WORKSPACE) else os.path.expanduser("~"))
+            self.shells[session] = Shell(home)
         return self.shells[session]
 
     async def run(self, session: str, command: str, timeout: float = DEFAULT_TIMEOUT,
