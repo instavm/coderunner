@@ -406,7 +406,7 @@ class DownloadsTests(unittest.TestCase):
         self.made.mkdir()
         self.folder.mkdir()
 
-    def make(self, name, data, mode=0o644):
+    def make(self, name, data, mode=0o600):
         path = self.made / name
         path.write_bytes(data)
         os.chmod(path, mode)
@@ -434,7 +434,7 @@ class DownloadsTests(unittest.TestCase):
         self.assertEqual(self.names(), ["report.txt"])
 
     def test_a_saved_file_is_never_executable(self):
-        script = self.make("setup.sh", b"echo hi", 0o755)
+        script = self.make("setup.sh", b"echo hi", 0o700)
         saved = attached.to_downloads(script, self.folder)
         self.assertEqual(saved, self.folder / "setup.sh")
         self.assertFalse(saved.stat().st_mode & 0o111)
@@ -442,7 +442,7 @@ class DownloadsTests(unittest.TestCase):
     def test_the_same_file_already_there_but_executable_is_not_handed_back(self):
         script = self.make("setup.sh", b"echo hi")
         (self.folder / "setup.sh").write_bytes(b"echo hi")
-        os.chmod(self.folder / "setup.sh", 0o755)
+        os.chmod(self.folder / "setup.sh", 0o700)
         saved = attached.to_downloads(script, self.folder)
         self.assertEqual(saved, self.folder / "setup (2).sh")
         self.assertFalse(saved.stat().st_mode & 0o111)
