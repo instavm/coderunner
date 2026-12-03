@@ -261,7 +261,6 @@ def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> path
     name, or "name (2).ext" beside a different file of that name. Clicking the same file again finds the one saved
     before rather than making another. Never executable, whatever the sandbox made it, and never half-written:
     the name is taken only once the whole file is there."""
-    import filecmp
     folder = folder or pathlib.Path.home() / "Downloads"
     folder.mkdir(parents=True, exist_ok=True)
     stem, suffix = copy.stem, copy.suffix
@@ -269,20 +268,17 @@ def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> path
     try:
         for n in range(1, 1000):
             target = folder / (copy.name if n == 1 else f"{stem} ({n}){suffix}")
-            if target.is_symlink():
-                continue
-            if target.is_file():
-                # The same file saved before, unless that one could run.
-                if not target.stat().st_mode & 0o111 and filecmp.cmp(copy, target, shallow=False):
+            if target.is_symlink() or target.exists():
+                if _saved_before(copy, target):
                     return target
-                continue
-            if target.exists():
                 continue
             if tmp is None:
                 tmp = _hidden_copy(copy, folder)
             try:
-                _claim(tmp, target)
+                os.link(tmp, target)        # the name, given only to the whole file and never over another
             except FileExistsError:
+                if _saved_before(copy, target):     # a click at the same moment saved the same file
+                    return target
                 continue
             return target
     finally:
@@ -305,20 +301,12 @@ def _hidden_copy(copy: pathlib.Path, folder: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(name)
 
 
-def _claim(tmp: pathlib.Path, target: pathlib.Path) -> None:
-    """Give the finished copy its name, never over a file already there (FileExistsError)."""
+def _saved_before(copy: pathlib.Path, target: pathlib.Path) -> bool:
+    """target is this same file saved before: a plain file, not executable, with the same bytes. One that cannot
+    be read is someone else's."""
+    import filecmp
     try:
-        os.link(tmp, target)
-        return
-    except FileExistsError:
-        raise
-    except OSError:             # a disk without hard links: hold the name, then put the copy in its place
-        pass
-    with open(target, "xb"):
-        pass
-    try:
-        os.replace(tmp, target)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(target)
-        raise
+        return not target.is_symlink() and target.is_file() and not target.stat().st_mode & 0o111 and \
+            filecmp.cmp(copy, target, shallow=False)
+    except OSError:
+        return False

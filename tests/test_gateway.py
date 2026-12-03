@@ -304,6 +304,28 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((downloads / "setup.sh").read_text(), "someone else's")
         self.assertFalse(os.access(downloads / "setup (2).sh", os.X_OK))
 
+    async def test_a_saved_file_is_still_named_when_nothing_here_can_open_it(self):
+        import subprocess
+        import tempfile
+        from unittest import mock
+        outputs = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (outputs / "report.pdf").write_bytes(b"%PDF")
+        user = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.svc.files = None
+        admin = {"Authorization": "Bearer " + ADMIN}
+        for problem in (FileNotFoundError(2, "No such file or directory: 'xdg-open'"),
+                        subprocess.TimeoutExpired(["xdg-open"], 20)):
+            with mock.patch("coderunner.server.gateway.subprocess.run", side_effect=problem), \
+                    mock.patch("coderunner.server.gateway.sys.platform", "linux"), \
+                    mock.patch("coderunner.files.attached.outputs_dir", return_value=outputs), \
+                    mock.patch("coderunner.core.paths.home", return_value=pathlib.Path(tempfile.mkdtemp())), \
+                    mock.patch("pathlib.Path.home", return_value=user):
+                async with self.client() as client:
+                    got = await client.post("/api/files/open", json={"path": "/app/uploads/outputs/report.pdf"},
+                                            headers=admin)
+            self.assertEqual((got.status_code, got.json()),
+                             (200, {"opened": False, "shown": False, "saved": str(user / "Downloads" / "report.pdf")}))
+
     def test_a_copy_is_taken_without_following_a_link_at_any_step(self):
         import os
         import tempfile

@@ -469,16 +469,35 @@ class DownloadsTests(unittest.TestCase):
         self.assertTrue((self.folder / "plan.pdf").is_symlink())
         self.assertEqual(elsewhere.read_bytes(), b"%PDF")
 
-    def test_a_disk_without_hard_links_still_gets_the_whole_file(self):
+    def test_a_disk_without_hard_links_says_so_and_leaves_nothing(self):
         pdf = self.make("plan.pdf", b"%PDF")
-        (self.folder / "plan.pdf").write_bytes(b"other")
         with mock.patch.object(attached.os, "link", side_effect=PermissionError(1, "Operation not permitted")):
-            saved = attached.to_downloads(pdf, self.folder)
-        self.assertEqual(saved, self.folder / "plan (2).pdf")
-        self.assertEqual(saved.read_bytes(), b"%PDF")
-        self.assertEqual((self.folder / "plan.pdf").read_bytes(), b"other")
-        self.assertEqual(self.names(), ["plan (2).pdf", "plan.pdf"])
+            with self.assertRaises(OSError):
+                attached.to_downloads(pdf, self.folder)
+        self.assertEqual(self.names(), [])
 
+    def test_two_clicks_at_once_save_one_copy(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        real = os.link
+
+        def other_click_first(src, dst):
+            # The other click links its whole copy to the name between this one's look and its link.
+            (self.folder / "plan.pdf").write_bytes(b"%PDF")
+            os.chmod(self.folder / "plan.pdf", 0o600)
+            return real(src, dst)
+        with mock.patch.object(attached.os, "link", other_click_first):
+            self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan.pdf")
+        self.assertEqual(self.names(), ["plan.pdf"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_a_file_of_that_name_that_cannot_be_read_is_passed_over(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        locked = self.folder / "plan.pdf"
+        locked.write_bytes(b"%PDX")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o600)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertEqual(self.names(), ["plan (2).pdf", "plan.pdf"])
 
 if __name__ == "__main__":
     unittest.main()

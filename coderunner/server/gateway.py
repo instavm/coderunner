@@ -624,10 +624,13 @@ def admin_app(svc, daemon) -> Starlette:
             argv = ["open", str(path)] if opens else ["open", "-R", str(path)]
         else:
             argv = ["xdg-open", str(path if opens else path.parent)]
-        done = await asyncio.to_thread(subprocess.run, argv, capture_output=True, timeout=20)
+        try:
+            failed = (await asyncio.to_thread(subprocess.run, argv, capture_output=True, timeout=20)).returncode
+        except (OSError, subprocess.TimeoutExpired):    # no opener here (xdg-open missing), or it hung
+            failed = True
         svc.audit.write("file.opened", path=str(path), shown=not opens, origin=principal(request))
         saved = {"saved": str(path)} if made else {}
-        if done.returncode:
+        if failed:
             if made:
                 return JSONResponse({"opened": False, "shown": False, **saved})
             return JSONResponse({"error": "It could not be opened."}, status_code=500)
