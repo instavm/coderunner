@@ -13,7 +13,9 @@ The sandbox also serves your own agents: Claude Code, Codex and others can run c
 
 Models run on your machine. What leaves it is what the assistant looks up on the web for a task. A remote model or a chat channel gets data only after you turn it on.
 
-![The CodeRunner app: a research task on the left, the assistant's screen on the right](docs/images/workspace-overview.png)
+![CodeRunner opening NHK World Japan, reading its top three stories and answering with a summary and link for each (4x speed)](docs/images/demo-nhk-world.gif)
+
+<sub>A real task at 4x speed: the assistant opens NHK World Japan in its own browser, reads the top three stories and answers with a line and a link for each.</sub>
 
 ## Quick start
 
@@ -49,6 +51,8 @@ The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderu
 ## What it does
 
 **Tasks.** You ask in the app. The assistant plans, browses and runs code on its own computer, a Linux VM with a desktop and Chrome. The app shows that screen live and you can take control at any point. You can attach files, dictate, and schedule a task to repeat.
+
+![The CodeRunner app: a research task on the left, the assistant's screen on the right](docs/images/workspace-overview.png)
 
 **A model chosen for your hardware.** Setup reads the chip and memory, picks a model that fits, downloads it, and checks tool calls and vision before using it. Settings → Models & Mac shows what was chosen and can time it on your machine (`coderunner models bench` does the same). You can instead use your own OpenAI-compatible model server, or Claude with your own Anthropic key (`coderunner claude on`). The app says it is not private while Claude is on.
 
