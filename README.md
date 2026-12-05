@@ -13,7 +13,25 @@ The sandbox also serves your own agents: Claude Code, Codex and others can run c
 
 Models run on your machine. What leaves it is what the assistant looks up on the web for a task. A remote model or a chat channel gets data only after you turn it on.
 
-![The CodeRunner app: a research task on the left, the assistant's screen on the right](docs/images/workspace-overview.png)
+![CodeRunner opening NHK World Japan, reading its top three stories and answering with a summary and link for each (4x speed)](docs/images/demo-nhk-world.gif)
+
+<sub>A real task at 4x speed: the assistant opens NHK World Japan in its own browser, reads the top three stories and answers with a line and a link for each.</sub>
+
+### More tasks
+
+Each clip is one real run, sped up, with long waits shortened.
+
+**Research to a PDF.** The assistant reads the National Park Service pages and Wikipedia for the five most visited US national parks, then writes a one-page report with a table and a numbered source list (5 minutes, shown at about 6x).
+
+![The assistant reading park pages and writing a PDF report with a table and sources](docs/images/demo-research-pdf.gif)
+
+**A web app in the sandbox.** It writes a small weather page for five Japanese cities from the Open-Meteo API, serves it in the VM and opens it in its browser to check it (2.5 minutes, shown at 4x).
+
+![The assistant building a weather web app in the sandbox and opening it in its browser](docs/images/demo-coding-webapp.gif)
+
+**A spreadsheet, analysed and charted.** Given a year of café sales as a CSV, it finds the fastest-growing product and the best and worst months, and draws a chart. Running code on your file's data asks for your approval first (2 minutes, shown at 3x).
+
+![The assistant analysing an attached CSV and answering with a revenue chart](docs/images/demo-data-chart.gif)
 
 ## Quick start
 
@@ -49,6 +67,8 @@ The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderu
 ## What it does
 
 **Tasks.** You ask in the app. The assistant plans, browses and runs code on its own computer, a Linux VM with a desktop and Chrome. The app shows that screen live and you can take control at any point. You can attach files, dictate, and schedule a task to repeat.
+
+![The CodeRunner app: a research task on the left, the assistant's screen on the right](docs/images/workspace-overview.png)
 
 **A model chosen for your hardware.** Setup reads the chip and memory, picks a model that fits, downloads it, and checks tool calls and vision before using it. Settings → Models & Mac shows what was chosen and can time it on your machine (`coderunner models bench` does the same). You can instead use your own OpenAI-compatible model server, or Claude with your own Anthropic key (`coderunner claude on`). The app says it is not private while Claude is on.
 
