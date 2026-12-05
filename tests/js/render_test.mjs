@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 
 class Node_ {
-  constructor(tag) { this.tagName = tag.toUpperCase(); this.childNodes = []; this.className = ""; this.attrs = {}; this._text = null; }
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.childNodes = []; this.className = ""; this.attrs = {}; this._text = null; this.dataset = {}; }
+  addEventListener() {}
   appendChild(child) { this.childNodes.push(child); return child; }
   append(...kids) { for (const kid of kids) this.appendChild(kid); }
   get classList() { const self = this; return {add(name) { self.className = (self.className + " " + name).trim(); }}; }
@@ -37,6 +38,23 @@ assert.equal(a.href, "https://www.amazon.in/dp/B0X");
 assert.equal(a.textContent, "ASony WH-CH520");                        // the mark's letter, then the name
 assert.equal(a.all((n) => n.className === "site-mark")[0].textContent, "A");
 assert.equal(inline(el("p"), "[x](javascript:alert(1))").all(tag("a")).length, 0);
+// A picture of an output file, ![Chart](/path), is the file's link with no stray "!" (the picture itself is the
+// produced file's card); a link or address in angle brackets loses its brackets.
+const pictured = inline(el("p"), "![Chart](/app/uploads/outputs/monthly-revenue.png)");
+assert.equal(pictured.textContent, "Chart");
+assert.equal(pictured.all(tag("a"))[0].dataset.path, "/app/uploads/outputs/monthly-revenue.png");
+const bracketed = inline(el("p"), "<[monthly-revenue.png](/app/uploads/outputs/monthly-revenue.png)>");
+assert.equal(bracketed.textContent, "monthly-revenue.png");
+assert.equal(bracketed.all(tag("a")).length, 1);
+const auto = inline(el("p"), "See <https://www.nps.gov/zion/index.htm> for hours.");
+assert.equal(auto.all(tag("a"))[0].href, "https://www.nps.gov/zion/index.htm");
+assert.ok(!auto.textContent.includes("<") && !auto.textContent.includes(">"));
+const webPicture = inline(el("p"), "![Zion](https://www.nps.gov/zion.jpg)");
+assert.equal(webPicture.all(tag("a"))[0].href, "https://www.nps.gov/zion.jpg");
+assert.ok(!webPicture.textContent.startsWith("!"));
+assert.equal(inline(el("p"), "![x](javascript:alert(1))").all(tag("a")).length, 0);
+assert.equal(inline(el("p"), "<[x](javascript:alert(1))>").all(tag("a")).length, 0);
+assert.equal(inline(el("p"), "3 < 4 and 5 > 2").textContent, "3 < 4 and 5 > 2");
 // A link in bold is a link, in bold.
 const bold = inline(el("p"), "Headline: **[ICC vows to protect court](https://www3.nhk.or.jp/nhkworld/news/1/)** today");
 assert.equal(bold.all(tag("strong")).length, 1);
