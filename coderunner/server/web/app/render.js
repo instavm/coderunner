@@ -75,13 +75,19 @@ export function richText(node, text) {
 
 export function inline(node, text) {
   // A file's path may hold spaces when written in angle brackets: [Lease.pdf](</Users/me/My Files/Lease.pdf>).
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/|file:\/\/|\/|~\/)[^\s)]+\)|\[[^\]]+\]\(<(?:file:\/\/|\/|~\/)[^>]+>\))/g;
-  for (const part of String(text).split(pattern)) {
+  // A picture written as ![Chart](/app/uploads/outputs/chart.png) is the same link without its "!": the picture
+  // itself is shown once, as the produced file's card. A link or address in angle brackets, <[name](...)> or
+  // <https://...>, is the link without its brackets.
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|<\[[^\]]+\]\((?:https?:\/\/|file:\/\/|\/|~\/)[^\s)>]+\)>|<https?:\/\/[^\s<>]+>|!?\[[^\]]+\]\((?:https?:\/\/|file:\/\/|\/|~\/)[^\s)]+\)|!?\[[^\]]+\]\(<(?:file:\/\/|\/|~\/)[^>]+>\))/g;
+  for (let part of String(text).split(pattern)) {
     if (!part) continue;
     // Bold may wrap a link (**[headline](https://...)**, as a routine's answer gave it): its inside is read too.
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) inline(node.appendChild(el("strong", "")), part.slice(2, -2));
     else if (part.startsWith("`") && part.endsWith("`") && part.length > 2) node.appendChild(el("code", "", part.slice(1, -1)));
+    else if (/^<https?:\/\/[^\s<>]+>$/.test(part)) richText(node, part.slice(1, -1));
     else {
+      if (/^<\[.*\)>$/.test(part)) part = part.slice(1, -1);
+      else if (/^!\[/.test(part)) part = part.slice(1);
       const m = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
       const f = !m && (part.match(/^\[([^\]]+)\]\(<([^>]+)>\)$/) || part.match(/^\[([^\]]+)\]\(([^\s)]+)\)$/));
       if (m) node.appendChild(link(m[2], m[1].replace(/\*\*/g, ""), true));      // the page's name is the link
