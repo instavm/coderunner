@@ -315,7 +315,7 @@ def cmd_check(args, config: Config) -> int:
         shown = _admin(config, "GET", "/api/check")
         result = (shown["real"]["result"] if args.real else shown.get("research") if args.research
                   else shown.get("world") if args.world else shown.get("everyday") if args.everyday
-                  else shown.get("build") if args.build
+                  else shown.get("picks") if args.picks else shown.get("build") if args.build
                   else shown.get("check") or shown.get("result"))
         if not result:
             print("No check has been run yet.")
@@ -324,7 +324,8 @@ def cmd_check(args, config: Config) -> int:
     try:
         _admin(config, "POST", "/api/check", {"names": args.names, "long": args.long, "real": args.real,
                                               "suite": "research" if args.research else "world" if args.world
-                                              else "everyday" if args.everyday else "build" if args.build else "",
+                                              else "everyday" if args.everyday else "picks" if args.picks
+                                              else "build" if args.build else "",
                                               "minutes": args.minutes})
     except RuntimeError as exc:
         try:
@@ -1096,6 +1097,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fourteen things people ask a personal assistant for (a dentist or a table booked up to the "
                         "owner's details, a job application up to the CV, dinners turned into a priced shopping list, "
                         "subscriptions found in a bank statement, a morning brief and price watches set up as routines)")
+    p.add_argument("--picks", action="store_true",
+                   help="six requests for the best of something (ramen in Osaka, budget headphones), asked with no "
+                        "number of sources and graded on reading several sites")
     p.add_argument("--build", action="store_true",
                    help="six small programs written, served from the sandbox and checked in the browser (an "
                         "animated canvas, a 3D scene, a keyboard game, a to-do app, a JSON API with its page, a "

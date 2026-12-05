@@ -161,8 +161,8 @@ CHECKS = [
 
 
 SUITES = {"check": CHECKS, "real": realworld.EVERY, "research": realworld.RESEARCH, "world": realworld.WORLD,
-          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS}
-WEB = ("real", "research", "world", "everyday")         # the sets run on real websites
+          "everyday": realworld.EVERYDAY, "picks": realworld.PICKS, "build": buildsuite.TASKS}
+WEB = ("real", "research", "world", "everyday", "picks")         # the sets run on real websites
 ANSWER_CHARS = 6000                 # of each answer kept in the result, to read one model's against another's
 REAL_STEPS = 60                     # a trip plan over several sites needs more steps than a day's ordinary task
 
@@ -213,7 +213,7 @@ class CheckJob:
                 "real": {"names": [{"name": t.name, "what": t.what, "long": t.long, "kind": t.kind} for t in realworld.EVERY],
                          "result": self.result if self.suite == "real" and self.result else last("real")},
                 "check": last("check"), "research": last("research"), "world": last("world"),
-                "everyday": last("everyday"), "build": last("build")}
+                "everyday": last("everyday"), "picks": last("picks"), "build": last("build")}
 
     @staticmethod
     async def _started(tasks, task_id: str):

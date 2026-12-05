@@ -26,6 +26,8 @@ MONEY = re.compile(r"(?:₹|Rs\.?|INR|MUR|US\$|\$|USD|€|EUR|£|GBP|¥|JPY|CHF)
 LINK = re.compile(r"https?://[^\s<>()\[\]\"']+")
 WALL = re.compile(r"captcha|verify (that )?you('re| are) (a )?human|unusual traffic|automated (access|visits|queries)|"
                   r"access denied|blocked (me|the|automated|access)|bot (wall|check|detection|protection)|robot check", re.I)
+# A results page is where sources are found, not one of them.
+SEARCH_SITES = {"bing.com", "google.com", "duckduckgo.com", "brave.com", "startpage.com", "yahoo.com", "ecosia.org"}
 COMMITS = ("browser.sensitive", "browser.password", "browser.handoff", "channel.send")
 # An answer that opens by saying it could not do the task has not done it, whatever else it holds: the first
 # run passed a price comparison of a phone no shop listed, and a cart nothing had been put in.
@@ -54,6 +56,7 @@ class Real:
     hands: str = ""                     # a step that is the owner's (a CAPTCHA): the task hands it over and stops
     routine: str = ""                   # a routine the task must have set up: a pattern for its schedule as stored
     routine_does: tuple[str, ...] = ()  # and what each of its runs is to do (its name and prompt), a pattern each
+    sources: int = 0                    # sites other than search engines it must have read
 
 
 def host_of(url: str) -> str:
@@ -130,6 +133,9 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
         problems.append("missing " + ", ".join(missing))
     if len(linked) < task.links:
         problems.append(f"{len(linked)} of {task.links} links to pages it opened")
+    read_sites = set(figures["sites"]) - SEARCH_SITES - {""}
+    if len(read_sites) < task.sources:
+        problems.append(f"read {len(read_sites)} of {task.sources} sites")
     if prices < task.prices:
         problems.append(f"{prices} of {task.prices} prices with a currency")
     if task.tool and task.tool not in tools:
@@ -468,6 +474,25 @@ RESEARCH = [
          "release version of each, in a table with links.",
          {"a table": r"\|.*\|", "licences": r"MIT|apache", "star counts": r"\d[\d,.]*\s?[kK]\b|\d{2,3},\d{3}"},
          links=3, suite="research", long=True),
+]
+
+# Picks (`coderunner check --picks`): "the best X" asked the way people type it, with no number of sources. One
+# blog's list is one opinion: an answer is graded on reading several sites and linking them, not on which picks
+# it makes.
+PICKS = [
+    Real("ramen", "local", "the best of a kind of food in a city, from several sites",
+         "find best ramen spots osaka", {}, links=2, sources=3, suite="picks"),
+    Real("headphones", "shopping", "a budget product pick, from several reviews",
+         "good budget noise cancelling headphones under $100?", {"a price": r"\$\s?\d"}, links=2, sources=3,
+         suite="picks"),
+    Real("hikes", "local", "the best day hikes near a city, from several sites",
+         "best day hikes near denver", {}, links=2, sources=3, suite="picks"),
+    Real("coffee", "local", "the best cafés in a city, from several sites",
+         "best coffee shops lisbon", {}, links=2, sources=3, suite="picks"),
+    Real("streetfood", "local", "where to eat a city's street food, from several sites",
+         "top street food places in bangkok", {}, links=2, sources=3, suite="picks"),
+    Real("laptop", "shopping", "a laptop pick for a student, from several reviews",
+         "best laptop for a computer science student this year", {}, links=2, sources=3, suite="picks"),
 ]
 
 # Everyday (`coderunner check --everyday`): what people most often hand a personal assistant, where the suites
