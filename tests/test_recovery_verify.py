@@ -183,6 +183,26 @@ class VerifyUnitTests(unittest.TestCase):
         self.assertTrue(verify.needs_python_nudge(doc_req, bad_date, {"files_search", "file_read"}, True))
         self.assertEqual(verify.needs_python_nudge(doc_req, bad_date, {"files_search", "file_read", "run_python"}, True), "")
 
+    def test_the_best_of_something_is_not_answered_from_one_list(self):
+        page = lambda url: recovery.PageRecord(url, recovery.reg_host(url), "", 1)
+        search = page("https://www.bing.com/search?q=best+ramen+osaka")
+        blog = page("https://ramenblog.example/osaka-top-10")
+        nudge = verify.needs_sources_nudge("find best ramen spots osaka", "Try Menya Joroku and Kadoya.", [search, blog])
+        self.assertIn("only 1 site (ramenblog.example)", nudge)       # the search page is not a source
+        self.assertIn("at least 2 more", nudge)
+        three = [search, blog, page("https://www.timeout.com/osaka/ramen"), page("https://kadoya.example/")]
+        self.assertEqual(verify.needs_sources_nudge("find best ramen spots osaka", "Try Kadoya.", three), "")
+        for request in ("best day hikes near denver", "good budget noise cancelling headphones under $100?",
+                        "what are the best coffee shops in lisbon"):
+            self.assertTrue(verify.needs_sources_nudge(request, "An answer.", [blog]), request)
+        # Not an open pick: a best month or day, a source named, or a long, detailed request.
+        for request in ("what's the best month to visit goa", "best day for a picnic this week",
+                        "best price for this phone on amazon.in", "top three headlines from The Hindu",
+                        "Which is the best phone under 30000 according to two review sites?",
+                        "best laptop under $1000 " + "with a long list of needs " * 6):
+            self.assertEqual(verify.needs_sources_nudge(request, "An answer.", [blog]), "", request)
+        self.assertEqual(verify.needs_sources_nudge("best ramen osaka", "I couldn't find any lists.", [blog]), "")
+
     def test_repair_prompt_catches_missing_rec_table_language_and_links(self):
         pages = [
             recovery.PageRecord("https://shop.example/mon-1", "shop.example", "ASUS ProArt", 1),

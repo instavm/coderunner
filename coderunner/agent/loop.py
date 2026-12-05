@@ -1226,6 +1226,7 @@ class Agent:
         escalate_think = False                      # soft setback (404, bot wall, repeat, pivot): reason next step
         nudged_extract = False                      # at most one tool-enabled nudge to read results / run_python
         nudged_python = False
+        nudged_sources = False                      # and one to read more sites before naming the best of something
         auto_continues = 0                          # partial-update auto-continues when model tries to give up early
         late_repeats = 0                            # repeated searches and pages after WRAP_FROM steps
         slow_turns = 0                              # consecutive local turns below 30% of calibrated speed
@@ -1445,6 +1446,15 @@ class Agent:
                         self.svc.audit.write("agent.nudge_python", conversation=ctx.conversation, step=step)
                         ctx.emit({"type": "activity", "event": "agent.verify", "reason": "Verifying calculations in Python"})
                         continue
+                    src_nudge = "" if nudged_sources or ctx.wrap_now else verify.needs_sources_nudge(
+                        text, candidate, monitor.verified_pages(ctx.trail))
+                    if src_nudge:
+                        nudged_sources = True
+                        messages.append({"role": "assistant", "content": candidate})
+                        messages.append({"role": "user", "content": src_nudge})
+                        self.svc.audit.write("agent.nudge_sources", conversation=ctx.conversation, step=step)
+                        ctx.emit({"type": "activity", "event": "agent.verify", "reason": "Reading more sources before choosing"})
+                        continue
                     # Do not stop prematurely on a partial/incomplete answer while we still have budget & time:
                     # post the partial findings as a live interim update and push to pivot via alternative sources.
                     premature_giveup = bool(
@@ -1480,7 +1490,7 @@ class Agent:
                     followed = self._follow_up(ctx, messages, text, final)
                     if followed is not None:        # the owner wrote while it answered: their next turn, here
                         text, answered, nudged = followed, False, False
-                        nudged_extract = nudged_python = False
+                        nudged_extract = nudged_python = nudged_sources = False
                         commit(step)
                         continue
                 break
