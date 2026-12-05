@@ -349,6 +349,19 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("scores of 90% or more", realworld.grade(world["streaming"], films.replace("96%", "86%")
                                                                .replace("100%", "88%"), [], [], [])[1])
 
+    def test_a_pick_of_the_best_is_graded_on_several_sites_read(self):
+        from coderunner.server import realworld
+        ramen = next(t for t in realworld.PICKS if t.name == "ramen")
+        answer = ("Try [Menya Joroku](https://tabelog.com/osaka/a) and [Kadoya Shokudo](https://www.timeout.com/osaka/b), "
+                  "both on more than one list.")
+        one = ["https://www.bing.com/search?q=ramen", "https://tabelog.com/osaka/a"]
+        state, why, _ = realworld.grade(ramen, answer, one, [], [])
+        self.assertEqual(state, "failed")
+        self.assertIn("read 1 of 3 sites", why)         # the search page is not a source
+        three = one + ["https://www.timeout.com/osaka/b", "https://www.japan-guide.com/r"]
+        state, why, _ = realworld.grade(ramen, answer, three, [], [])
+        self.assertEqual(state, "passed", why)
+
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF
         from coderunner.server import realworld

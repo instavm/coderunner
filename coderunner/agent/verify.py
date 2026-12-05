@@ -152,6 +152,37 @@ def needs_extraction_nudge(request: str, final: str, read_pages: bool) -> str:
     return ""
 
 
+# "best ramen spots osaka", "good budget headphones under $100?": the best of something, asked with nothing said
+# about where from. Not "the best month" of a sheet or "the top three headlines from The Hindu".
+OPEN_PICK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:find|show|suggest|recommend|list|give|tell|research)\s+(?:me\s+)?|"
+    r"(?:what|which|where)(?:'s|\s+is|\s+are)?\s+|any\s+)?(?:the\s+|some\s+)?"
+    r"(?:best|top|good|great|nice|must[- ]try)\b(?!\s+(?:(?:day|month|time|week|season)s?\s+(?:to|for|of|in)|way|deal|price)\b)", re.I)
+NAMED_SOURCE_RE = re.compile(
+    r"\b(?:according to|sites?|websites?|reviews?\s+sites?|cite|sources?|links?|attached|sheet|file)\b|"
+    r"\b(?:from|on)\s+(?:the\s+)?[A-Z]|\b[\w-]+\.(?:com|org|net|in|co|io|gov|uk)\b")
+PICK_SITES = 3
+
+
+def needs_sources_nudge(request: str, final: str, pages: Iterable[PageRecord]) -> str:
+    """Catch the best of something answered from one list: a single blog's top ten is one opinion, so a request
+    like "best coffee shops lisbon" sends the task back to read sites of other kinds before it answers."""
+    text = (request or "").strip()
+    if not final or GAVE_UP_RE.search(final[:450]) or len(text) > 160:
+        return ""
+    if not OPEN_PICK_RE.search(text) or NAMED_SOURCE_RE.search(text):
+        return ""
+    sites = sorted({reg_host(p.url) for p in pages
+                    if p.url.startswith(("http://", "https://")) and not is_search_url(p.url)} - {""})
+    if len(sites) >= PICK_SITES:
+        return ""
+    read = f"only {len(sites)} site{'' if len(sites) == 1 else 's'} ({', '.join(sites)})" if sites else "no site yet"
+    return (f"[Not a new request] Before answering: you have read {read}. For the best of something, one list is one "
+            f"opinion. Open at least {PICK_SITES - len(sites)} more sites of other kinds (a guide, a review site, the "
+            "places' or products' own pages), then answer with the picks more than one of them backs, each linked to "
+            "its own page where you opened one.")
+
+
 def needs_python_nudge(request: str, final: str, tools_used: set[str], has_python: bool) -> str:
     """Catch tasks that asked for Python, multi-item totals, or date/duration math where the model computed in its head."""
     if not has_python or "run_python" in tools_used or not final or GAVE_UP_RE.search(final):
