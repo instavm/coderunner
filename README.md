@@ -17,6 +17,22 @@ Models run on your machine. What leaves it is what the assistant looks up on the
 
 <sub>A real task at 4x speed: the assistant opens NHK World Japan in its own browser, reads the top three stories and answers with a line and a link for each.</sub>
 
+### More tasks
+
+Each clip is one real run, sped up, with long waits shortened.
+
+**Research to a PDF.** The assistant reads the National Park Service pages and Wikipedia for the five most visited US national parks, then writes a one-page report with a table and a numbered source list (5 minutes, shown at about 6x).
+
+![The assistant reading park pages and writing a PDF report with a table and sources](docs/images/demo-research-pdf.gif)
+
+**A web app in the sandbox.** It writes a small weather page for five Japanese cities from the Open-Meteo API, serves it in the VM and opens it in its browser to check it (2.5 minutes, shown at 4x).
+
+![The assistant building a weather web app in the sandbox and opening it in its browser](docs/images/demo-coding-webapp.gif)
+
+**A spreadsheet, analysed and charted.** Given a year of café sales as a CSV, it finds the fastest-growing product and the best and worst months, and draws a chart. Running code on your file's data asks for your approval first (2 minutes, shown at 3x).
+
+![The assistant analysing an attached CSV and answering with a revenue chart](docs/images/demo-data-chart.gif)
+
 ## Quick start
 
 ### The assistant (macOS 26 on Apple silicon, or Linux with Docker)
