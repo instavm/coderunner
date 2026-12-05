@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import os
 import re
 import time
@@ -22,6 +23,8 @@ from .digest import Readings, cut_level, digest, is_cut, let_go, normal_url, req
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
 from .tools import ToolRegistry, progress_line
+
+log = logging.getLogger(__name__)
 
 SYSTEM = """You are a private assistant running entirely on {owner}'s own computer.
 
@@ -984,15 +987,18 @@ class Agent:
         """With agent.transcript on, keep every message of the run (page text included) for debugging, locally."""
         if not self.svc.config.get("agent.transcript", False):
             return
-        folder = paths.assistant_dir() / "logs" / "transcripts"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        name = re.sub(r"[^\w.-]", "_", ctx.conversation)[:100] or "run"
-        # Readable by the owner alone: a transcript holds whatever the pages and files of the run said.
-        with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
-            for message in messages:
-                if isinstance(message.get("content"), list):
-                    message = {**message, "content": "[message with images]"}
-                out.write(json.dumps(message, ensure_ascii=False) + "\n")
+        try:
+            folder = paths.assistant_dir() / "logs" / "transcripts"
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            name = re.sub(r"[^\w.-]", "_", ctx.conversation)[:100] or "run"
+            # Readable by the owner alone: a transcript holds whatever the pages and files of the run said.
+            with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+                for message in messages:
+                    if isinstance(message.get("content"), list):
+                        message = {**message, "content": "[message with images]"}
+                    out.write(json.dumps(message, ensure_ascii=False) + "\n")
+        except OSError as exc:      # a debugging record never fails the task (a full disk, a folder it cannot make)
+            log.warning("transcript not written: %s", exc)
 
     async def run(self, ctx: RunContext, text: str, images: list[tuple[str, str]] | None = None) -> str:
         token = current_run.set(ctx)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import contextlib
+import errno
 import json
 import secrets
 import shutil
@@ -504,10 +505,14 @@ class Tasks:
             status, reply = "failed", NOT_STARTED.format(str(exc) or "no reason given")
         except Exception as exc:        # the app shows the failure instead of waiting for ever
             # Said as a person would say it. What went wrong is in the audit trail for whoever looks.
-            self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
+            with contextlib.suppress(OSError):      # the audit file needs room too: the reply is set either way
+                self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
             log.exception("task %s failed", task_id)       # where it broke, for whoever reads the daemon log
-            status, reply = "failed", ("I couldn't finish this: something went wrong on my side partway through. "
-                                       "Anything said above still stands. You can ask again.")
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                status, reply = "failed", "I couldn't finish this: the disk is full. Free some space and ask again."
+            else:
+                status, reply = "failed", ("I couldn't finish this: something went wrong on my side partway through. "
+                                           "Anything said above still stands. You can ask again.")
         finally:
             emit.inbox = None                   # it reads no more: what the owner sends now is a new task
             if emit.hard is not None:
