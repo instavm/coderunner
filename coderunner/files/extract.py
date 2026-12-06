@@ -81,11 +81,12 @@ class Piece:
 
 class Locked(RuntimeError):
     """A password-protected PDF that did not open: no password was given (wrong False), or the one given is not
-    its password (wrong True)."""
+    its password (wrong True). asked: the owner was asked for it on a card (agent.tools password_for)."""
 
-    def __init__(self, message: str, wrong: bool = False):
+    def __init__(self, message: str, wrong: bool = False, asked: bool = False):
         super().__init__(message)
         self.wrong = wrong
+        self.asked = asked
 
 
 def encrypted(path: pathlib.Path) -> bool:

@@ -6,15 +6,22 @@
 //   files-helper pdf <path> <max> <0|1>  -> {"pages": [...], "total": n}; 1 reads scanned pages with OCR
 //   files-helper unlock <path> <out>     -> {"written": out, "total": n}: a copy without the password
 //   files-helper watch <folder>...       -> {"paths": [...]} as files change; exits when stdin closes
+//   files-helper keychain get <account>  -> {"password": p} or {"missing": true}
+//   files-helper keychain set <account>  the password on stdin -> {"kept": true}
+//   files-helper keychain delete <account> -> {"deleted": true | false}
+//   files-helper keychain list           -> {"accounts": [...]}
 //
 // pdf and unlock read a locked PDF's password from stdin, never from the arguments, which any process can list.
-// A locked PDF they cannot open answers {"error", "locked": "no password" | "wrong password"}.
+// A locked PDF they cannot open answers {"error", "locked": "no password" | "wrong password"}. keychain keeps the
+// passwords the owner asked to remember in the login Keychain, as generic passwords of one service: the account is
+// the file's or folder's path, the password goes in on stdin and comes out on stdout.
 
 import AppKit
 import CoreServices
 import Foundation
 import ImageIO
 import PDFKit
+import Security
 import Vision
 
 func emit(_ object: [String: Any]) {
@@ -218,6 +225,72 @@ func watch(_ folders: [String]) {
     dispatchMain()
 }
 
+let keychainService = "CodeRunner file password"
+
+func keychainQuery(_ account: String?) -> [String: Any] {
+    var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: keychainService]
+    if let account = account { query[kSecAttrAccount as String] = account }
+    return query
+}
+
+func keychain(_ action: String, _ account: String?) {
+    // Never a dialog: an item this build of the helper may not read without asking (a rebuilt helper is another
+    // program to the Keychain) reads as an error, and the owner is asked for the password in the app instead.
+    SecKeychainSetUserInteractionAllowed(false)
+    switch (action, account) {
+    case ("get", let account?):
+        var query = keychainQuery(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var found: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        if status == errSecSuccess, let data = found as? Data {
+            emit(["password": String(decoding: data, as: UTF8.self)])
+        } else if status == errSecItemNotFound {
+            emit(["missing": true])
+        } else {
+            emit(["error": "the Keychain answered \(status)"])
+        }
+    case ("set", let account?):
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard !data.isEmpty else {
+            emit(["error": "no password on stdin"])
+            return
+        }
+        var status = SecItemUpdate(keychainQuery(account) as CFDictionary,
+                                   [kSecValueData as String: data] as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            // Kept by an earlier build that this one may not change: replaced.
+            SecItemDelete(keychainQuery(account) as CFDictionary)
+            status = errSecItemNotFound
+        }
+        if status == errSecItemNotFound {
+            var item = keychainQuery(account)
+            item[kSecValueData as String] = data
+            item[kSecAttrLabel as String] = keychainService
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        emit(status == errSecSuccess ? ["kept": true] : ["error": "the Keychain answered \(status)"])
+    case ("delete", let account?):
+        emit(["deleted": SecItemDelete(keychainQuery(account) as CFDictionary) == errSecSuccess])
+    case ("list", _):
+        var query = keychainQuery(nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var found: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        let items = status == errSecSuccess ? (found as? [[String: Any]] ?? []) : []
+        if status != errSecSuccess && status != errSecItemNotFound {
+            emit(["error": "the Keychain answered \(status)"])
+            return
+        }
+        emit(["accounts": items.compactMap { $0[kSecAttrAccount as String] as? String }.sorted()])
+    default:
+        emit(["error": "keychain get|set|delete <account> or keychain list"])
+    }
+}
+
 setvbuf(stdout, nil, _IOLBF, 0)
 let arguments = CommandLine.arguments
 switch arguments.count > 1 ? arguments[1] : "" {
@@ -230,8 +303,10 @@ case "unlock" where arguments.count >= 4:
     unlock(arguments[2], to: arguments[3])
 case "watch" where arguments.count >= 3:
     watch(Array(arguments.dropFirst(2)))
+case "keychain" where arguments.count >= 3:
+    keychain(arguments[2], arguments.count > 3 ? arguments[3] : nil)
 default:
     FileHandle.standardError.write(("usage: files-helper ocr | pdf <path> <max> <0|1> | unlock <path> <out> | "
-        + "watch <folder>...\n").data(using: .utf8)!)
+        + "watch <folder>... | keychain get|set|delete <account> | keychain list\n").data(using: .utf8)!)
     exit(2)
 }

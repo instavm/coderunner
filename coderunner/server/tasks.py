@@ -771,6 +771,8 @@ class Tasks:
                 shot.unlink(missing_ok=True)
         for upload_id in files:
             shutil.rmtree(attached.attached_dir() / upload_id, ignore_errors=True)
+        from ..safety import file_passwords
+        file_passwords.RECENT.forget(conversation)          # passwords that opened its files, held in memory
         sandbox = getattr(self.daemon.svc, "sandbox", None)
         if copied and sandbox is not None:
             # The copies of shared files its tasks put in the sandbox (files_copy), unlocked PDFs among them, go with

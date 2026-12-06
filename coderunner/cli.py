@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import getpass
 import json
@@ -454,6 +455,14 @@ def cmd_browser(args, config: Config) -> int:
 # ---- chat --------------------------------------------------------------------
 
 def _approval_prompt(config: Config, approval: dict) -> None:
+    if approval["kind"] == "files.password":
+        # Typed here, hidden, and sent to the waiting call only (safety.policy SECRET_KINDS).
+        password = getpass.getpass(f"\n🔐 {approval['summary']} ({approval['target']}), Enter to skip: ")
+        try:
+            _admin(config, "POST", f"/api/approvals/{approval['id']}", {"allow": bool(password), "password": password})
+        except RuntimeError as exc:
+            print(f"   ({exc})")
+        return
     print(f"\n🔐 Approval needed: {approval['summary']}\n   ({approval['kind']} · {approval['target']})")
     choices = "[o]nce, [n]o" if approval["risk"] == "high" else "[o]nce, [s]ession, [d]ay, [a]lways, [n]o"
     answer = input(f"   Allow? {choices}: ").strip().lower()[:1]
@@ -746,8 +755,14 @@ def cmd_models(args, config: Config) -> int:
 # ---- secrets -----------------------------------------------------------------
 
 def cmd_secrets(args, config: Config) -> int:
+    from .safety import file_passwords
     from .safety.secrets_store import SecretStore
     store = SecretStore()
+    kept = file_passwords.default(store)
+    files = asyncio.run(kept.labels())          # file passwords the owner asked to remember, named by their path
+    if args.action == "delete" and args.name in files:
+        print("Forgotten." if asyncio.run(kept.drop(args.name)) else "It could not be forgotten.")
+        return 0
     if args.action == "set":
         if not args.host:
             print("Name at least one --host the secret may be sent to.")
@@ -766,7 +781,12 @@ def cmd_secrets(args, config: Config) -> int:
         config.save()
         print("Deleted.")
     else:
-        _print({name: (config.get("secrets", {}) or {}).get(name, {}) for name in store.names()})
+        _print({name: (config.get("secrets", {}) or {}).get(name, {}) for name in store.names()
+                if not name.startswith(file_passwords.STORE_PREFIX)})
+        if files:
+            print(f"File passwords kept in the {kept.where} (coderunner secrets delete <path> forgets one):")
+            for label in files:
+                print(f"  {label}" + ("  (the folder)" if label.endswith("/") else ""))
     return 0
 
 
@@ -1159,7 +1179,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--forget", action="store_true", help="off: also delete the kept key")
     p.set_defaults(func=cmd_claude)
 
-    p = sub.add_parser("secrets", help="Secrets injected at the network boundary, never shown to the sandbox")
+    p = sub.add_parser("secrets", help="Secrets injected at the network boundary, never shown to the sandbox, "
+                       "and the file passwords you asked to remember")
     p.add_argument("action", choices=["list", "set", "delete"], nargs="?", default="list")
     p.add_argument("name", nargs="?")
     p.add_argument("--host", action="append", help="Host allowed to receive this secret (repeatable)")

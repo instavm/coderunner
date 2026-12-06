@@ -26,7 +26,7 @@ from ..safety.egress import EgressGuard, EgressProxy
 from .gateway import admin_app, sandbox_app
 from ..safety.guard import Guard
 from ..core.llm import LLM
-from ..safety.policy import Approval, Policy
+from ..safety.policy import SECRET_KINDS, Approval, Policy
 from ..sandbox import SandboxClient, driver_for
 from ..sandbox.owner_terminal import OwnerTerminal
 from ..safety.secrets_store import SecretStore
@@ -72,6 +72,7 @@ class Services:
     pool: Any = None                # models.pool.ModelPool: role routing and indexing-yield policy
     tasks: Any = None               # server.tasks.Tasks, once the daemon serves: research parts run as tasks
     tracker: Any = None             # server.tracker.Tracker: outcomes kept an eye on after a task answered
+    kept_passwords: Any = None      # safety.file_passwords.KeptPasswords: file passwords the owner asked to remember
 
 
 class _Server(uvicorn.Server):
@@ -403,6 +404,8 @@ class Daemon:
                        policy=Policy(self.config, store, audit), secrets=SecretStore(),
                        api_token=paths.api_token, admin_token=paths.admin_token)
         svc.egress = EgressGuard(self.config, svc.policy, audit)
+        from ..safety import file_passwords
+        svc.kept_passwords = file_passwords.default(svc.secrets)
 
         from ..models import manager, pool as model_pool, remote, runtimes as model_runtimes
         svc.hardware = manager._hardware(self.config, None)
@@ -684,6 +687,8 @@ class Daemon:
     async def _announce_approval(self, approval: Approval) -> None:
         if self.config.get("owner.desktop_notifications", True):
             await notify_desktop("CodeRunner needs approval", approval.summary)
+        if approval.kind in SECRET_KINDS:
+            return              # typed in the app only: a chat would carry the password in its messages
         for channel in self.svc.channels.values():
             try:
                 await channel.notify_approval(approval)

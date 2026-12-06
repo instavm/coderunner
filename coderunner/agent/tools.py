@@ -22,7 +22,7 @@ import httpx
 
 from ..browser.broker import KEYS
 from .driver import SEARCH
-from ..safety.policy import Action
+from ..safety.policy import Action, asks_owner_to_type
 from ..sandbox.client import ShellUnsupported
 
 if TYPE_CHECKING:
@@ -1021,15 +1021,104 @@ DATA_SUFFIXES = {".pdf", ".csv", ".tsv", ".xlsx", ".xls", ".numbers", ".json"}
 COPY_HINT = "\n[Several files to add up: files_copy puts them in your VM, to compute there.]"
 
 
-async def password_for(svc, args: dict, path, ctx) -> str:
-    """The password for this protected file, or "". It is the one the model passes, which the owner gave it in
-    the request. A store of the owner's file passwords or a prompt that asks the owner can answer here instead,
-    so the password never reaches the model."""
-    return str(args.get("password") or "")
+PASSWORD_TRIES = 3              # passwords the owner may type on one card before the file is left locked
 
 
-def locked_line(name: str, wrong: bool) -> str:
+async def password_for(svc, args: dict, path, ctx, attempt: Callable[[str], Awaitable[Any]]) -> Any:
+    """Open a protected file: attempt(password) runs with one password after another until one opens the file,
+    and its result is returned. The password the call carries (the owner typed it in the request) is the only one
+    tried when there is one. Without it: none at all (a PDF locked only against changes opens so); one that opened
+    another file of the same folder in this conversation; one the owner keeps for the file or its folder; and one
+    the owner types on a card in the app, up to PASSWORD_TRIES times. Raises Locked when none opens it, asked when
+    the owner was asked. Only a password the model passed itself has ever been in its conversation: the others
+    stay in this function, the card's approval (Policy.secret) and the Keychain."""
+    from ..files.extract import Locked
+    from ..safety import file_passwords
+    recent, conversation = file_passwords.RECENT, str(getattr(ctx, "conversation", "") or "")
+    given = str(args.get("password") or "")
+    if given:
+        result = await attempt(given)
+        recent.note(conversation, path, given)
+        return result
+    try:
+        return await attempt("")
+    except Locked:
+        pass
+    tried = set()
+    known = recent.get(conversation, path)
+    if known:
+        try:
+            return await attempt(known)
+        except Locked:
+            tried.add(known)
+    owner = getattr(ctx, "origin_is_owner", True)
+    kept = getattr(svc, "kept_passwords", None) if owner else None
+    folder_failed = False               # a password kept for the folder does not open this one: kept for the file
+    for account, password in (await kept.find(path) if kept is not None else []):
+        if password not in tried:
+            try:
+                result = await attempt(password)
+            except Locked:
+                tried.add(password)
+            else:
+                recent.note(conversation, path, password)
+                return result
+        if account == file_passwords.file_account(path):
+            await kept.drop(account)                # it stopped opening its file: the owner is asked again
+        else:
+            folder_failed = True                    # other files of the folder may still open with it
+    # Asked once a folder in a task: a decline is not asked again for each of the folder's other statements.
+    declined = getattr(ctx, "_passwords_declined", None)
+    if declined is None:
+        declined = ctx._passwords_declined = set()
+    folder = file_passwords.folder_account(path)
+    if folder in declined or not owner or not asks_owner_to_type(str(getattr(ctx, "origin", ""))):
+        raise Locked("the PDF is password protected", asked=folder in declined)
+    started = time.monotonic()
+    asked = Action("files.password", str(path), f"Password for {path.name}",
+                   {"name": path.name, "folder": str(path.parent)}, tainted=getattr(ctx, "tainted", False))
+    approval = await svc.policy.ask_secret(asked, origin=ctx.origin)
+    if approval is None:                # an owner rule says never to ask
+        raise Locked("the PDF is password protected")
+    ended = False
+    try:
+        for tries in range(1, PASSWORD_TRIES + 1):
+            answer = await svc.policy.secret(approval.id)
+            if answer is None:
+                ended = True
+                declined.add(folder)
+                raise Locked("the owner did not give the password", asked=True)
+            password, remember = answer
+            try:
+                result = await attempt(password)
+            except Locked:
+                if tries < PASSWORD_TRIES:
+                    svc.policy.again(approval.id, tries)
+                    continue
+                svc.policy.settle(approval.id, opened=False)
+                ended = True
+                declined.add(folder)
+                raise Locked("the passwords the owner gave do not open it", wrong=True, asked=True) from None
+            svc.policy.settle(approval.id, opened=True)
+            ended = True
+            recent.note(conversation, path, password)
+            if remember and kept is not None:
+                await kept.keep(path, password, folder=not folder_failed)
+            return result
+    finally:
+        if not ended:
+            svc.policy.close(approval.id)
+        if callable(getattr(ctx, "pause", None)):
+            ctx.pause(time.monotonic() - started)       # the owner's time at the card is not the task's
+    raise Locked("the PDF is password protected", asked=True)       # not reached: the loop returns or raises
+
+
+def locked_line(name: str, wrong: bool, asked: bool = False) -> str:
     """What a file that stayed locked tells the model: which way, and what to do."""
+    if asked:
+        if wrong:
+            return f"The passwords the owner typed do not open {name}. Say so; do not guess."
+        return f"{name} is password-protected; the owner was asked and did not give one. Say so; do not guess."
     if wrong:
         return f"The password given does not open {name}. Tell the owner and ask for the right one; do not guess."
     return f"{name} is password-protected. Ask the owner for its password (do not guess), then pass it as password."
@@ -1123,12 +1212,15 @@ def file_tools(svc) -> list[Tool]:
         if source:
             return await read_entry(str(args["path"]), source, ctx)
         path = await open_file(args, ctx, "Read")
-        password = await password_for(svc, args, path, ctx)
         try:
-            lines = (await files.media.text(path, password=password)).splitlines()
+            if path.suffix.lower() == ".pdf" and encrypted(path):
+                text = await password_for(svc, args, path, ctx, lambda password: files.media.text(path, password))
+            else:
+                text = await files.media.text(path, password=str(args.get("password") or ""))
         except Locked as exc:
             # Not an error: the calls after it in the same reply (the other statements) still run.
-            return locked_line(path.name, exc.wrong)
+            return locked_line(path.name, exc.wrong, exc.asked)
+        lines = text.splitlines()
         start = max(1, int(args.get("start_line", 1)))
         count = max(1, min(int(args.get("lines", 400)), 2000))
         end = min(start - 1 + count, len(lines))
@@ -1174,24 +1266,25 @@ def file_tools(svc) -> list[Tool]:
             if used + path.stat().st_size > MAX_COPY_BYTES:
                 notes.append(f"{path.name} was left out: one call copies up to {MAX_COPY_BYTES >> 20} MB.")
                 continue
+
+            async def unlocked(password: str, path=path) -> tuple[bytes, str, str]:
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        out = pathlib.Path(tmp) / "unlocked.pdf"
+                        await files.media.unlock(path, password, out)
+                        return out.read_bytes(), path.name, " (unlocked copy)"
+                except Locked:
+                    raise
+                except Exception:
+                    return ((await files.media.text(path, password=password)).encode(), path.name + ".txt",
+                            " (its text: no unlocked copy could be made here)")
             try:
                 if path.suffix.lower() == ".pdf" and encrypted(path):
-                    password = await password_for(svc, args, path, ctx)
-                    try:
-                        with tempfile.TemporaryDirectory() as tmp:
-                            out = pathlib.Path(tmp) / "unlocked.pdf"
-                            await files.media.unlock(path, password, out)
-                            data = out.read_bytes()
-                        how = " (unlocked copy)"
-                    except Locked:
-                        raise
-                    except Exception:
-                        data = (await files.media.text(path, password=password)).encode()
-                        name, how = name + ".txt", " (its text: no unlocked copy could be made here)"
+                    data, name, how = await password_for(svc, args, path, ctx, unlocked)
                 else:
                     data = path.read_bytes()
             except Locked as exc:
-                notes.append(locked_line(path.name, exc.wrong))
+                notes.append(locked_line(path.name, exc.wrong, exc.asked))
                 locked = True
                 continue
             except Exception as exc:
