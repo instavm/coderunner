@@ -5,13 +5,15 @@ facts it held: on the owner's server a 27B went back to the same product pages a
 another four) for figures it had read. So a cut result keeps its key lines in its place, picked without a model
 call: a page's address and title and its lines with prices, ratings, dates, sizes, headings and the request's
 own words; other output its first and last lines and those with numbers. The same key lines answer a page the
-task opens again (Readings), unless the model asks for it fresh or acted on it."""
+task opens again while the conversation still holds its reading (Readings); once that reading is cut, the page's
+whole text kept from it is given back, once. Neither when the model asks for it fresh or acted on it."""
 
 from __future__ import annotations
 
 import json
 import re
 import urllib.parse
+from typing import Callable
 
 from ..browser.page import CELL_GAP, ELEMENT
 
@@ -245,6 +247,18 @@ def let_go(text: str, step: int) -> str:
 
 REVISIT = ("You read this page at step {step}; here is what it said (the browser stayed where it was). Open it "
            "with fresh=true if it may have changed or you need to act on it.")
+# A page whose reading was cut to its key lines (or let go with a compaction) is given back whole once, from the
+# text kept of it: answered with its key lines alone, a model that opened one news release four times had a table
+# row's figure without its column and never saw the paragraph under the table, and re-opening it gave the same
+# key lines again. Once only, and only while the conversation no longer holds that text, so a model going round
+# the same page (one product page five times on the owner's server) costs one page of room, not one per visit.
+GIVEN_AGAIN = ("\nNote: this is the page as you read it at step {step}, given again whole from what was kept (the "
+               "browser stayed where it was). Open it with fresh=true if it may have changed or you need to act on it.")
+KEY_LINES_ONLY = ("\nThese are only its key lines. For a detail they do not show, open it with fresh=true, then "
+                  "browser_find searches it and browser_snapshot start=<text> reads on from a line.")
+TEXT_PAGES = 30             # pages whose whole text is kept for that, the latest
+TEXT_CHARS = 250_000        # and characters of it in all; the oldest go first and are answered with key lines
+TIMES_GIVEN = 1             # a reading given back whole at most this many times
 ACTIONS = frozenset({"browser_click", "browser_type", "browser_select", "browser_press", "browser_batch",
                      "browser_scroll"})
 # Actions that, made in place, may change a site's other pages (a cart); typing and scrolling change only the page.
@@ -264,20 +278,30 @@ def _result_url(result: str) -> str:
 
 
 class Readings:
-    """The pages one task has read, by address, with the step and key lines of the latest reading. A page the
-    model acted on (typed, clicked, filtered there) is never answered from here: it may have changed. A change
-    made in place (one that did not move to another page: a filter, an add-to-cart button) lets go of what was
-    read of the same site before it, since its other pages (a cart) may show it."""
+    """The pages one task has read, by address, with the step, key lines and whole text of the latest reading. A
+    page the model acted on (typed, clicked, filtered there) is never answered from here: it may have changed. A
+    change made in place (one that did not move to another page: a filter, an add-to-cart button) lets go of what
+    was read of the same site before it, since its other pages (a cart) may show it."""
 
     def __init__(self, words: frozenset[str] = frozenset()):
         self.words = words
         self.pages: dict[str, tuple[int, str]] = {}
+        self.texts: dict[str, str] = {}     # the whole text of a reading, the oldest first (TEXT_PAGES, TEXT_CHARS)
+        self.given: dict[str, int] = {}     # times a reading was given back whole (TIMES_GIVEN)
         self.acted: set[str] = set()
         self.alias: dict[str, str] = {}     # an address asked for and the one it ended at (a redirect)
         self.current = ""
+        # How the last call was answered: "" not from here, "short" key lines while its reading is above,
+        # "whole" its whole text given back, "key_lines" key lines while its whole text is not above.
+        self.answered = ""
 
-    def kept(self, name: str, args: dict, step: int) -> str:
-        """For a call that would read a page this task has read and not acted on since: what it said, or ""."""
+    def kept(self, name: str, args: dict, step: int, held: Callable[[str], bool] | None = None) -> str:
+        """For a call that would read a page this task has read and not acted on since: what it said, or "".
+        held(text) says whether the conversation still holds a result that starts with that text unchanged (not
+        cut to key lines, not let go); without it the conversation is taken to hold it. While it does, the answer
+        is the page's key lines and the step it was read at; once it does not, the page's whole text, once
+        (TIMES_GIVEN), then its key lines and how to get a detail."""
+        self.answered = ""
         if not isinstance(args, dict) or args.get("fresh") is True:
             return ""
         if name == "browser_open":
@@ -291,12 +315,44 @@ class Readings:
         at, said = self.pages[url]
         if name == "browser_snapshot" and step - at < SNAPSHOT_GAP:
             return ""
-        return REVISIT.format(step=at) + "\n" + said
+        short = REVISIT.format(step=at) + "\n" + said
+        page = self.alias.get(url, url)         # the whole text is kept once, for the address a redirect ended at
+        text = self.texts.get(page, "")
+        if not text or held is None or held(text):
+            self.answered = "short"
+            return short
+        if self.given.get(page, 0) < TIMES_GIVEN:
+            self.given[page] = self.given.get(page, 0) + 1
+            self.answered = "whole"
+            return text + GIVEN_AGAIN.format(step=at)
+        self.answered = "key_lines"
+        return short + KEY_LINES_ONLY
+
+    def _keep(self, url: str, step: int, result: str, whole: bool = True) -> None:
+        """A reading's key lines, and its whole text unless `whole` is false (an address that redirected to
+        another, whose own entry keeps it)."""
+        self.pages[url] = (step, digest(result, step, self.words))
+        if not whole:
+            return
+        self.texts.pop(url, None)
+        self.given.pop(url, None)               # a new reading may be given back whole again
+        self.texts[url] = result
+        total = sum(len(text) for text in self.texts.values())
+        while self.texts and (len(self.texts) > TEXT_PAGES or total > TEXT_CHARS):
+            oldest = next(iter(self.texts))
+            total -= len(self.texts.pop(oldest))
+
+    def _forget(self, url: str) -> None:
+        self.pages.pop(url, None)
+        self.texts.pop(url, None)
+        self.given.pop(url, None)
 
     def record(self, name: str, args: dict, result: str, step: int) -> None:
         """After a browser call that worked: where the browser is now, and what it read there."""
         if name in ELSEWHERE:
             self.pages.clear()
+            self.texts.clear()
+            self.given.clear()
             self.current = ""
             return
         if not name.startswith("browser_"):
@@ -307,11 +363,11 @@ class Readings:
             before = self.current
             if before:
                 self.acted.add(before)
-                self.pages.pop(before, None)
+                self._forget(before)
                 if not moved and name in SITE_CHANGES:
                     host = _host(before)
-                    for other in [u for u in self.pages if _host(u) == host]:
-                        del self.pages[other]
+                    for other in [u for u in set(self.pages) | set(self.texts) if _host(u) == host]:
+                        self._forget(other)
         if not url:
             return
         self.current = url
@@ -322,6 +378,6 @@ class Readings:
             asked = normal_url(str(args["url"]))
             if asked != url and asked not in self.acted:
                 self.alias[asked] = url
-                self.pages[asked] = (step, digest(result, step, self.words))
+                self._keep(asked, step, result, whole=False)
         if whole and url not in self.acted:
-            self.pages[url] = (step, digest(result, step, self.words))
+            self._keep(url, step, result)

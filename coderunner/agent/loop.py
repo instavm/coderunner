@@ -129,6 +129,9 @@ REPEAT_OPEN = "\nNote: you opened this page at step {step} already."
 # five times and another four, its readings trimmed away. Said on the second return, not only after three late ones.
 REVISITED = ("\nNote: this is visit {times} to this page (first at step {step}). What it says is above: use it and "
              "move on, or answer with what you have.")
+# The same when what is above is only the page's key lines (its whole text was given back once and cut since).
+REVISITED_KEY_LINES = ("\nNote: this is visit {times} to this page (first at step {step}). Its key lines are above: "
+                       "use them and move on, or answer with what you have.")
 # The same call giving back the same thing: a 27B read one Wikipedia section with browser_snapshot 78 times,
 # scrolling between, for a score that was in its first reading.
 SAME_RESULT = ("\nNote: this gave back exactly what it gave at step {step}. Reading it again will not change it: use "
@@ -156,9 +159,9 @@ class Repeats:
         self.pages: dict[str, list[int]] = {}
         self.results: dict[tuple[str, str], tuple[int, int]] = {}
 
-    def check(self, name: str, arguments: Any, step: int, kept: bool = False) -> str:
+    def check(self, name: str, arguments: Any, step: int, kept: bool = False, partial: bool = False) -> str:
         """A note for a call that repeats an earlier one, or "". kept: the call is answered with what the page
-        said before (Readings), which says when it was read."""
+        said before (Readings), which says when it was read; partial: with its key lines only."""
         try:
             args = json.loads(arguments) if isinstance(arguments, str) else arguments
         except ValueError:
@@ -175,7 +178,7 @@ class Repeats:
             seen = self.pages.setdefault(normal_url(args["url"]), [])
             seen.append(step)
             if len(seen) > 2:
-                return REVISITED.format(times=len(seen), step=seen[0] + 1)
+                return (REVISITED_KEY_LINES if partial else REVISITED).format(times=len(seen), step=seen[0] + 1)
             if len(seen) == 2 and not kept:
                 return REPEAT_OPEN.format(step=seen[0] + 1)
         return ""
@@ -220,6 +223,13 @@ def dropped(text: str) -> str:
 
 def shrunk(text: str) -> bool:
     return text.endswith(DROPPED) or is_cut(text)
+
+
+def holds(messages: list[dict], text: str) -> bool:
+    """Whether a tool result in the conversation starts with `text` unchanged: a page's reading not cut to its key
+    lines, not cut short to fit, not let go with a compaction (notes added after it are fine)."""
+    return any(m.get("role") == "tool" and isinstance(m.get("content"), str) and m["content"].startswith(text)
+               for m in messages)
 
 
 def cut_down(text: str, step: int, words: frozenset[str]) -> str:
@@ -1230,7 +1240,7 @@ class Agent:
         late_repeats = 0                            # repeated searches and pages after WRAP_FROM steps
         slow_turns = 0                              # consecutive local turns below 30% of calibrated speed
         words = request_words(text)
-        readings = Readings(words)                  # the pages read, answered again from their key lines
+        readings = Readings(words)                  # the pages read, answered again from what was kept of them
         acts = 0                                    # the model's replies with tool calls: its steps, from 1
         # Speed-adaptive repeat threshold: slower local models check for loops sooner instead of waiting 15+ min.
         expected_tok_s = 0.0
@@ -1525,8 +1535,10 @@ class Agent:
                         ctx.emit({"type": "tool", "id": call.get("id", ""), "name": name, "arguments": arguments})
                         args = parsed(arguments)
                         dead_block = monitor.precheck_open(str(args.get("url") or "")) if name == "browser_open" else ""
-                        kept = "" if dead_block else readings.kept(name, args, acts)
-                        again = "" if dead_block else repeats.check(name, arguments, acts - 1, kept=bool(kept))
+                        kept = "" if dead_block else readings.kept(name, args, acts,
+                                                                   held=lambda text: holds(messages, text))
+                        again = "" if dead_block else repeats.check(name, arguments, acts - 1, kept=bool(kept),
+                                                                    partial=readings.answered == "key_lines")
                         if dead_block:
                             result = dead_block
                         elif kept:
@@ -1535,7 +1547,7 @@ class Agent:
                             if said:
                                 ctx.said.append(said)
                                 ctx.emit({"type": "note", "text": said})
-                            self.svc.audit.write("agent.page_kept", tool=name, step=acts)
+                            self.svc.audit.write("agent.page_kept", tool=name, step=acts, how=readings.answered)
                             result = kept
                         else:
                             if journal is not None:
