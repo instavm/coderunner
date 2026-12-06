@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from ..agent.loop import HARD_STOP
@@ -35,7 +35,7 @@ from ..files import attached
 from ..models import sites as fixtures
 from ..models import tasks as sample
 from ..safety.policy import current_run
-from . import buildsuite, realworld
+from . import buildsuite, filesuite, realworld
 
 FIXTURES = pathlib.Path(sample.__file__).parent / "fixtures"
 SAMPLE = {task.name: task for task in sample.TASKS}
@@ -62,6 +62,7 @@ class Check:
 class Run:
     site: fixtures.Sites
     tools: list[str]                    # the tools the current task called, in order
+    before: dict = field(default_factory=dict)      # what a task that says how (its before()) noted as it started
 
 
 def _has(answer: str, *patterns: str) -> list[str]:
@@ -161,7 +162,7 @@ CHECKS = [
 
 
 SUITES = {"check": CHECKS, "real": realworld.EVERY, "research": realworld.RESEARCH, "world": realworld.WORLD,
-          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS}
+          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS, "files": filesuite.TASKS}
 WEB = ("real", "research", "world", "everyday")         # the sets run on real websites
 ANSWER_CHARS = 6000                 # of each answer kept in the result, to read one model's against another's
 REAL_STEPS = 60                     # a trip plan over several sites needs more steps than a day's ordinary task
@@ -213,7 +214,7 @@ class CheckJob:
                 "real": {"names": [{"name": t.name, "what": t.what, "long": t.long, "kind": t.kind} for t in realworld.EVERY],
                          "result": self.result if self.suite == "real" and self.result else last("real")},
                 "check": last("check"), "research": last("research"), "world": last("world"),
-                "everyday": last("everyday"), "build": last("build")}
+                "everyday": last("everyday"), "build": last("build"), "files": last("files")}
 
     @staticmethod
     async def _started(tasks, task_id: str):
@@ -235,8 +236,9 @@ class CheckJob:
     def start(self, names: list[str] | None = None, long: bool = False, suite: str = "check", minutes: int = 0) -> str:
         """Start a run; returns "" or why it was not started. suite "real": the tasks on real websites; "research":
         questions answered from several pages; "world": tasks abroad; "everyday": bookings stopped before they
-        commit, routines, and the owner's own file. minutes: one time limit for every task (to compare models of
-        different speeds on what they can do, not on how fast)."""
+        commit, routines, and the owner's own file; "build": programs made in the sandbox; "files": the owner's
+        statements and papers in a shared folder, opened and added up. minutes: one time limit for every task (to
+        compare models of different speeds on what they can do, not on how fast)."""
         if suite not in SUITES:
             return "There is no such set of checks."
         pool = SUITES[suite]
@@ -249,8 +251,8 @@ class CheckJob:
         unknown = [n for n in names or [] if n not in {c.name for c in pool}]
         if unknown:
             return f"No such check: {', '.join(unknown)}. There are: {', '.join(c.name for c in pool)}."
-        chosen = [c for c in pool if (c.name in names if names else long or suite in WEB or suite == "build"
-                                      or not c.long)]
+        chosen = [c for c in pool if (c.name in names if names else long or suite in WEB
+                                      or suite in ("build", "files") or not c.long)]
         self.state, self.lines, self.result, self.suite, self.minutes = "running", [], None, suite, max(0, int(minutes or 0))
         self.tasks = [{"name": c.name, "what": c.what, "kind": getattr(c, "kind", ""), "state": "waiting", "why": "",
                        "seconds": None, "steps": None,
@@ -352,6 +354,19 @@ class CheckJob:
                 if problem:
                     able["sandbox"] = problem
                 config.set("browser.allow", allow_before + buildsuite.hosts())
+            if self.suite == "files" and not able["search"]:
+                # The owner's papers in a Documents folder shared with file search, found there by the tasks.
+                staged = filesuite.stage(documents)
+                where = filesuite.prepare(getattr(self.daemon, "driver", None))
+                if where:
+                    self._say(where)
+                svc.files.add_root(str(documents))
+                shared = True
+                self._say("Getting the test papers into file search…")
+                if not await filesuite.indexed(svc.files, staged, INDEX_S):
+                    paused = str(getattr(svc.files, "paused", "") or "")
+                    able["search"] = (f"file search is paused: {paused}" if paused else
+                                      f"the test papers were not all indexed after {INDEX_S // 60} minutes")
             if "search" in needs and not able["search"]:
                 fixtures.write_documents(documents)
                 svc.files.add_root(str(documents))
@@ -384,6 +399,8 @@ class CheckJob:
             config.set("browser.allow", allow_before)
             if self.suite == "build":
                 await buildsuite.tidy(svc)
+            if self.suite == "files":
+                filesuite.prepare(None)
             config.set("agent.max_steps", steps_before)
             config.set("agent.site_recipes", recipes_before)
             self._drop_routines()
@@ -453,6 +470,7 @@ class CheckJob:
                 yield path.read_bytes()
             ids.append((await attached.save(chunks(), name, 1 << 30))["id"])
         conversation = f"app:check-{check.name}-{secrets.token_hex(3)}"
+        run.before = check.before() if hasattr(check, "before") else {}     # the outputs folder, for what it makes
         row.update(state="running", conversation=conversation)
         self._say(f"{check.name}: {check.what}…")
         start, since, self._asked, self._approvals = time.monotonic(), tasks.bus.latest(), 0, []

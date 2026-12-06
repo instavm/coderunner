@@ -315,7 +315,7 @@ def cmd_check(args, config: Config) -> int:
         shown = _admin(config, "GET", "/api/check")
         result = (shown["real"]["result"] if args.real else shown.get("research") if args.research
                   else shown.get("world") if args.world else shown.get("everyday") if args.everyday
-                  else shown.get("build") if args.build
+                  else shown.get("build") if args.build else shown.get("files") if args.files
                   else shown.get("check") or shown.get("result"))
         if not result:
             print("No check has been run yet.")
@@ -324,7 +324,8 @@ def cmd_check(args, config: Config) -> int:
     try:
         _admin(config, "POST", "/api/check", {"names": args.names, "long": args.long, "real": args.real,
                                               "suite": "research" if args.research else "world" if args.world
-                                              else "everyday" if args.everyday else "build" if args.build else "",
+                                              else "everyday" if args.everyday else "build" if args.build
+                                              else "files" if args.files else "",
                                               "minutes": args.minutes})
     except RuntimeError as exc:
         try:
@@ -1100,6 +1101,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="six small programs written, served from the sandbox and checked in the browser (an "
                         "animated canvas, a 3D scene, a keyboard game, a to-do app, a JSON API with its page, a "
                         "broken tip calculator to fix), graded on the running page")
+    p.add_argument("--files", action="store_true",
+                   help="four requests about papers in a shared folder (card statements that are password-protected "
+                        "PDFs totalled by category with a chart, the same read month by month, invoices and receipts "
+                        "added up per vendor, a statement the given password does not open), graded on the figures")
     p.add_argument("--minutes", type=int, default=0, help="one time limit for every task, in minutes")
     p.set_defaults(func=cmd_check)
 
