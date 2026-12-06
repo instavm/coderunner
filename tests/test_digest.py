@@ -5,6 +5,7 @@ import json
 import unittest
 
 from coderunner.agent import Agent, RunContext, build_registry
+from coderunner.agent import digest as digest_module
 from coderunner.agent import loop as loop_module
 from coderunner.agent.digest import (PAGE_CHARS, OUTPUT_CHARS, Readings, cut_level, digest, is_cut, normal_url,
                                      request_words)
@@ -96,6 +97,30 @@ class DigestTests(unittest.TestCase):
         self.assertLessEqual(len(short), OUTPUT_CHARS + 100)
         self.assertEqual(short.count("Downloading chunk"), 1)
 
+    def test_a_table_row_keeps_its_columns_and_comes_with_its_header(self):
+        # A table as the page renderer writes it: the header row, then one line per row, cells in order.
+        lines = ['[menu "Main" with 40 links and buttons (Home, Clubs, …); browser_find searches it]',
+                 "# Club fees for the coming season", "Membership | Solo | Family; Household | Seniors",
+                 "Season 2025 rate | $1,210 | $2,420 | $1,815", "Season 2026 rate | $1,240 | $2,480 | $1,860",
+                 "Late fees: $45 for payments over 30 days late."] + ["Members meet on the green."] * 40
+        page = ('<untrusted source="browser_open">\ntab: t1\nurl: https://club.example/fees\ntitle: Fees\n\n'
+                + "\n".join(lines) + "\n</untrusted>")
+        short = digest(page, 4, request_words("solo membership fee for the 2026 season"))
+        kept = short.split("\n")
+        self.assertIn("Season 2026 rate | $1,240 | $2,480 | $1,860", kept)
+        self.assertLess(kept.index("Membership | Solo | Family; Household | Seniors"),
+                        kept.index("Season 2026 rate | $1,240 | $2,480 | $1,860"))
+        self.assertNotIn(" — $", short)                 # no cell joined to a line it is not on
+        # Within a tighter limit a row is not kept without its header.
+        shorter = digest(page, 4, short=True)
+        self.assertTrue("Season 2026 rate" not in shorter or "Membership | Solo" in shorter)
+        # A row of a separate table under it takes that table's header, not the first one's.
+        two = page.replace("Late fees: $45 for payments over 30 days late.",
+                           "Fine | Amount\nLate payment | $45\nLost card | $10")
+        kept = digest(two, 4, request_words("late payment fine")).split("\n")
+        self.assertIn("Late payment | $45", kept)
+        self.assertEqual(kept[kept.index("Late payment | $45") - 1], "Fine | Amount")
+
     def test_addresses_are_one_key_without_tracking_or_fragment(self):
         self.assertEqual(normal_url("https://www.Shop.example/dp/B01/?utm_source=x&th=1&gclid=abc#reviews"),
                          normal_url("https://shop.example/dp/B01?th=1"))
@@ -167,6 +192,16 @@ class TrimTests(unittest.TestCase):
         text = "\n".join(m["content"] for m in messages)
         for price in sorted({p[1] for p in PRODUCTS}):                           # the latest pages' prices
             self.assertIn(price, text)
+
+    def test_a_page_given_back_whole_is_cut_like_any_page(self):
+        agent = self.agent()
+        messages, _ = conversation(12)
+        page = messages[3]["content"]
+        messages[3] = {**messages[3], "content": page + digest_module.GIVEN_AGAIN.format(step=1)}
+        done = agent._trim(messages, [0, 0], 32768, 22000, request_words(REQUEST))
+        self.assertTrue(done)
+        self.assertEqual(cut_level(messages[3]["content"]), 1)
+        self.assertIn("₹26,990", messages[3]["content"])
 
     def test_the_models_own_steps_are_never_cut(self):
         agent = self.agent()
@@ -261,11 +296,97 @@ class ReadingsTests(unittest.TestCase):
         seen.record("browser_handoff", {"reason": "Sign in"}, "The owner finished the step.", 9)
         self.assertEqual(seen.kept("browser_open", {"url": "https://news.example/x"}, 10), "")
 
+    def test_a_page_whose_reading_was_cut_is_given_back_whole_once(self):
+        seen = Readings(request_words(REQUEST))
+        page = product(1, *PRODUCTS[0], url="https://shop.example/xm5")
+        seen.record("browser_open", {"url": "https://shop.example/xm5"}, page, 3)
+        conversation = [{"role": "tool", "content": page + "\nNote: a note added after it."}]
+
+        def held(text):
+            return loop_module.holds(conversation, text)
+
+        # While the conversation holds the reading, the answer is the short one.
+        again = seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 9, held=held)
+        self.assertTrue(again.startswith("You read this page at step 3;"))
+        self.assertLess(len(again), 1000)
+        self.assertEqual(seen.answered, "short")
+        # Cut to its key lines: the page's whole text, once, marked as a page for later trims.
+        conversation[0]["content"] = digest(page, 3, request_words(REQUEST))
+        whole = seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 10, held=held)
+        self.assertTrue(whole.startswith(page))
+        self.assertTrue(whole.startswith(loop_module.PAGE_PREFIX))
+        self.assertIn("given again whole from what was kept", whole)
+        self.assertEqual(seen.answered, "whole")
+        # While that is in the conversation, the short answer again.
+        conversation.append({"role": "tool", "content": whole})
+        self.assertTrue(seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 11, held=held)
+                        .startswith("You read this page at step 3;"))
+        # Cut too: its key lines and how to get a detail, not the whole text again.
+        conversation[1]["content"] = digest(whole, 10)
+        last = seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 12, held=held)
+        self.assertTrue(last.startswith("You read this page at step 3;"))
+        self.assertIn("These are only its key lines", last)
+        self.assertIn("browser_find", last)
+        self.assertLess(len(last), 1200)
+        self.assertEqual(seen.answered, "key_lines")
+        # A new reading may be given back whole again; without a way to tell, the short answer.
+        seen.record("browser_open", {"url": "https://shop.example/xm5", "fresh": True}, page, 13)
+        self.assertTrue(seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 20,
+                                  held=lambda text: False).startswith(page))
+        self.assertTrue(seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 21)
+                        .startswith("You read this page at step 13;"))
+
+    def test_a_redirected_address_shares_its_pages_whole_text(self):
+        seen = Readings()
+        page = product(1, *PRODUCTS[0], url="https://shop.example/xm5")
+        seen.record("browser_open", {"url": "https://shop.example/go/xm5"}, page, 2)
+        self.assertEqual(list(seen.texts), ["https://shop.example/xm5"])
+        self.assertTrue(seen.kept("browser_open", {"url": "https://shop.example/go/xm5"}, 9,
+                                  held=lambda text: False).startswith(page))
+        self.assertIn("These are only its key lines",
+                      seen.kept("browser_open", {"url": "https://shop.example/xm5"}, 9, held=lambda text: False))
+
+    def test_the_whole_texts_kept_are_bounded_the_oldest_dropped_first(self):
+        seen = Readings()
+        for n in range(digest_module.TEXT_PAGES + 1):
+            seen.record("browser_open", {"url": f"https://shop.example/{n}"},
+                        product(n, *PRODUCTS[n % 5], url=f"https://shop.example/{n}"), n)
+        self.assertEqual(len(seen.texts), digest_module.TEXT_PAGES)
+        self.assertNotIn("https://shop.example/0", seen.texts)
+        # The page whose text was dropped is answered with its key lines; the others whole.
+        self.assertTrue(seen.kept("browser_open", {"url": "https://shop.example/0"}, 99, held=lambda text: False)
+                        .startswith("You read this page at step 0;"))
+        self.assertTrue(seen.kept("browser_open", {"url": "https://shop.example/1"}, 99, held=lambda text: False)
+                        .startswith('<untrusted source="browser_open">'))
+        big = Readings()
+        size = digest_module.TEXT_CHARS // 3 + 1
+        for n in range(3):
+            big.record("browser_open", {"url": f"https://shop.example/{n}"},
+                       product(n, *PRODUCTS[n], chars=size, url=f"https://shop.example/{n}"), n)
+        self.assertEqual(list(big.texts), ["https://shop.example/1", "https://shop.example/2"])
+        self.assertLessEqual(sum(len(text) for text in big.texts.values()), digest_module.TEXT_CHARS)
+
+    def test_a_page_acted_on_is_not_given_back_from_its_text(self):
+        seen = Readings()
+        seen.record("browser_open", {"url": "https://shop.example/a"},
+                    product(1, *PRODUCTS[0], url="https://shop.example/a"), 1)
+        seen.record("browser_type", {"ref": 3, "text": "blue"},
+                    '<untrusted source="browser_type">\ntab: t1\nurl: https://shop.example/a\n</untrusted>', 2)
+        self.assertNotIn("https://shop.example/a", seen.texts)
+        self.assertEqual(seen.kept("browser_open", {"url": "https://shop.example/a"}, 9, held=lambda text: False), "")
+        self.assertEqual(seen.kept("browser_open", {"url": "https://shop.example/a", "fresh": True}, 9,
+                                   held=lambda text: False), "")
+
     def test_the_second_return_to_a_page_is_nudged(self):
         repeats = loop_module.Repeats()
         self.assertEqual(repeats.check("browser_open", {"url": "https://a.example/x"}, 0), "")
         self.assertEqual(repeats.check("browser_open", {"url": "https://a.example/x?utm_medium=y"}, 3, kept=True), "")
         self.assertIn("visit 3 to this page (first at step 1)", repeats.check("browser_open", {"url": "https://a.example/x"}, 5))
+        # When only the page's key lines are above, the note says so.
+        note = repeats.check("browser_open", {"url": "https://a.example/x"}, 7, kept=True, partial=True)
+        self.assertIn("visit 4 to this page", note)
+        self.assertIn("Its key lines are above", note)
+        self.assertNotIn("What it says is above", note)
 
 
 class Shop:
@@ -319,6 +440,39 @@ class Pages:
 
     async def navigate(self, url, tainted=False):
         return {"ok": True, "url": url, "title": "Page", "content": self.text}
+
+
+class CountingPages(Pages):
+    def __init__(self, text):
+        super().__init__(text)
+        self.loaded: list[str] = []
+
+    async def navigate(self, url, tainted=False):
+        self.loaded.append(url)
+        return await super().navigate(url, tainted)
+
+
+class GivenAgainTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_page_opened_again_after_its_reading_was_cut_comes_back_whole(self):
+        with FakeOpenAI() as fake:
+            svc = Svc({"models": {"context": 12288}})       # each page is about 600 tokens
+            svc.browser = CountingPages("Price ₹1,999\n" + "[1] link \"More\"\n" * 110 + "Shipping in 3 days")
+            svc.llm = LLM(fake.base_url, "test")
+            svc.registry = build_registry(svc)
+            fake.summary = lambda body: {"_status": 500, "error": "Compute error."}
+            fake.script = [tool_call("browser_open", {"url": f"https://shop.example/{i}"}, f"c{i}")
+                           for i in range(12)] + [tool_call("browser_open", {"url": "https://shop.example/0"}, "again"),
+                                                  {"role": "assistant", "content": "done"}]
+            await Agent(svc, svc.llm, svc.registry).run(RunContext(conversation="again"), REQUEST)
+            self.assertEqual(svc.browser.loaded, [f"https://shop.example/{i}" for i in range(12)])   # not loaded
+            sent = {m.get("tool_call_id"): m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"}
+            self.assertTrue(is_cut(sent["c0"]) or "c0" not in sent)
+            self.assertTrue(sent["again"].startswith(loop_module.PAGE_PREFIX))
+            self.assertIn("Shipping in 3 days", sent["again"])          # past the key lines
+            self.assertIn("given again whole from what was kept", sent["again"])
+            kept = [e for e in svc.audit.tail(500) if e["event"] == "agent.page_kept"]
+            self.assertEqual([e["how"] for e in kept], ["whole"])
+            await svc.llm.aclose()
 
 
 class FallbackTests(unittest.IsolatedAsyncioTestCase):
