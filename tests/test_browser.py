@@ -17,10 +17,10 @@ from coderunner.core.audit import AuditLog
 from coderunner.browser import BrowserBroker, BrowserError
 from coderunner.browser import broker as broker_module
 from coderunner.browser import launcher
-from coderunner.browser.broker import CHALLENGE_JS
+from coderunner.browser.broker import CHALLENGE_JS, date_value
 from coderunner.browser.page import cut_address, fit, link_target, page_changes, render_ax, short_url
-from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DESCRIBE_JS, OPTIONS_JS, SCROLL_JS, SELECT_OPTION_JS,
-                                        SETTLE_JS)
+from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, OPTIONS_JS, SCROLL_JS,
+                                        SELECT_OPTION_JS, SETTLE_JS)
 from coderunner.browser.urls import parse_url
 from coderunner.browser.cdp import CDPError, CDPPipe
 from coderunner.core.config import Config
@@ -397,6 +397,29 @@ class RenderTests(unittest.TestCase):
                  ax(5, "StaticText", "9,995", parent=4)]           # only repeats the name
         content, _ = render_ax(nodes)
         self.assertEqual(content.splitlines(), ["SpiceJet", "INR9,995"])
+
+    def test_a_browsers_own_date_field_is_one_numbered_field(self):
+        # Only its day, month and year parts were numbered, and typed text reached none of them.
+        nodes = [ax(1, "RootWebArea", "Fares", children=[2, 7], backend=1),
+                 ax(2, "Date", "Return date", parent=1, children=[3, 4, 5], backend=20),
+                 ax(3, "spinbutton", "Day", parent=2, backend=30, value="0"),
+                 ax(4, "spinbutton", "Month", parent=2, backend=40, value="0"),
+                 ax(5, "spinbutton", "Year", parent=2, backend=50, value="0"),
+                 ax(7, "InputTime", "Leave at", parent=1, backend=70)]
+        content, refs = render_ax(nodes)
+        self.assertEqual(content.splitlines(), ['[1] date "Return date"', '[2] time "Leave at"'])
+        self.assertEqual((refs[1]["backend"], refs[1]["role"]), (20, "date"))
+
+    def test_typed_dates_and_times_in_the_form_the_browsers_own_fields_take(self):
+        for kind, typed, value in (("date", "2031-03-14", "2031-03-14"), ("date", "14/03/2031", "2031-03-14"),
+                                   ("date", "03/14/2031", "2031-03-14"), ("date", "14.3.2031", "2031-03-14"),
+                                   ("date", "4/4/2031", "2031-04-04"), ("date", "03/04/2031", None),   # either way
+                                   ("date", "31/02/2031", None), ("date", "14 March", None),
+                                   ("time", "7:30 pm", "19:30"), ("time", "07:05", "07:05"), ("time", "25:00", None),
+                                   ("datetime-local", "14/03/2031 07:30", "2031-03-14T07:30"),
+                                   ("month", "03/2031", "2031-03"), ("week", "2031-W11", "2031-W11")):
+            with self.subTest(kind=kind, typed=typed):
+                self.assertEqual(date_value(kind, typed), value)
 
     def test_calendar_days_drawn_as_grid_cells_are_numbered(self):
         # Day buttons given the grid cell role were read as text with no number, and the model guessed one.
@@ -1169,6 +1192,27 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertTrue(result["ok"], result)
         self.assertIn("nothing new appeared", result["note"])
         self.assertEqual(browser.sent("Input.insertText"), [])
+
+    async def test_a_browsers_own_date_field_is_set_to_the_typed_date(self):
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "date", "min", "2031-01-01"]}
+        handle, set_to = browser.handle, []
+
+        def page(method, params, sid):
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == DATE_FIELD_JS:
+                set_to.append(params["arguments"][0]["value"])
+                return {"result": {"value": {"ok": True, "value": set_to[-1], "valid": True}}}
+            return handle(method, params, sid)
+        browser.handle = page
+        result = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(set_to, ["2031-03-14"])
+        self.assertEqual(browser.sent("Input.insertText"), [])
+        self.assertIn("now holds 2031-03-14", result["note"])
+        self.assertEqual(self.asked, [])                                  # checked as typing is: allowed here
+        either = await self.broker.type(self.ref("Search"), "03/04/2031")       # March 4 or April 3: asked
+        self.assertIn("is a date field: type it as 2031-03-14 (year-month-day)", either["error"])
+        self.assertEqual(set_to, ["2031-03-14"])
 
     async def test_typing_into_a_dropdown_list_chooses_the_option(self):
         # A day list typed "15" into failed as "did not go into"; a person's keys choose the option.

@@ -15,6 +15,9 @@ INTERACTIVE = frozenset({
     "link", "button", "textbox", "searchbox", "combobox", "checkbox", "radio", "menuitem",
     "menuitemcheckbox", "menuitemradio", "tab", "option", "switch", "slider", "spinbutton", "listbox",
 })
+# A browser's own date and time fields, by their accessibility roles, and the role each is shown with. Left out,
+# only their parts were numbered (day, month and year boxes), which take no typed text.
+PICKERS = {"Date": "date", "DateTime": "datetime", "InputTime": "time"}
 INLINE = frozenset({"strong", "emphasis", "mark", "subscript", "superscript", "time", "code", "abbr",
                     "insertion", "deletion"})
 CHECKABLE = frozenset({"checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"})
@@ -392,14 +395,15 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
                     level = 1
                 emit("#" * level + " " + name, name)
             descend(node_id, name)
-        elif role in INTERACTIVE and node.get("backendDOMNodeId"):
+        elif (role in INTERACTIVE or role in PICKERS) and node.get("backendDOMNodeId"):
             flush()
             props = {p.get("name"): ax_value(p.get("value")) for p in node.get("properties", [])}
+            role = PICKERS.get(role, role)
             ref = number(node["backendDOMNodeId"], role, name)
             if role == "link" and props.get("url"):
                 refs[ref]["url"] = str(props["url"])
             emit(_element_line(ref, role, name, node, props, page_url, node["backendDOMNodeId"] in secret), name)
-            if role not in ("textbox", "searchbox") and not props.get("editable"):
+            if role not in ("textbox", "searchbox", *PICKERS.values()) and not props.get("editable"):
                 descend(node_id, name)      # the value is already shown; skip editor internals
         elif node.get("backendDOMNodeId") and role not in ("StaticText", "InlineTextBox", "RootWebArea") and \
                 (drawn := _drawn_control(by_id, node, {p.get("name"): ax_value(p.get("value"))

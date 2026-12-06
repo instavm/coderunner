@@ -98,6 +98,17 @@ SLIDER_JS = r"""function(value) {
           max: number(range ? (this.max || '100') : aria('valuemax')),
           text: aria('valuetext') || ''};
 }"""
+# A browser's own date or time field takes its value in one fixed form (2031-03-14, 07:30), set through the
+# element's own setter with the events typing sends; typed text does not reach its day, month and year parts.
+DATE_FIELD_JS = r"""function(value) {
+  if (this.tagName !== 'INPUT') return {ok: false, value: ''};
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  set.call(this, value);
+  if (this.value !== value) return {ok: false, value: this.value, min: this.min, max: this.max};
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return {ok: true, value: this.value, valid: this.validity ? this.validity.valid : true, min: this.min, max: this.max};
+}"""
 # The text of a field and of the focused element, to tell whether typed text went in anywhere.
 FIELD_TEXT_JS = r"""function() {
   const read = e => !e ? '' : (typeof e.value === 'string' && /^(INPUT|TEXTAREA)$/.test(e.tagName) ? e.value : e.innerText || '');

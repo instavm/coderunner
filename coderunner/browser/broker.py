@@ -29,6 +29,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -48,8 +49,8 @@ from .cdp import CDPError, CDPPipe
 from .errors import HEADLESS_HANDOFF, BrowserError
 from .links import plain_link
 from .page import PAGE_CHARS, ax_value, cut, fit, page_changes, render_ax, short_url, squash
-from .scripts import (ANCESTORS_JS, CONTAINS_JS, DESCRIBE_JS, FIELD_TEXT_JS, FOCUSED_JS, LIST_JS, OPTIONS_JS,
-                      SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
+from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_TEXT_JS, FOCUSED_JS, LIST_JS,
+                      OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
 from .urls import is_local_ip, local_problem, page_host, parse_url, same_site
 from .walls import WALL_JS, classify
 
@@ -269,6 +270,79 @@ DAY_ROLES = frozenset({"button", "gridcell", "link", "option"})
 CALENDAR_DAYS = 7
 YEAR_TEXT = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
 PICKER_CONTROLS = 6         # other controls of an opened picker named in the note (month buttons, a month list)
+
+
+# A browser's own date and time fields (input types), and the form each takes its value in.
+DATE_FORMS = {"date": "2031-03-14 (year-month-day)", "datetime-local": "2031-03-14 07:30", "time": "07:30",
+              "month": "2031-03", "week": "2031-W11"}
+
+
+def input_type(node: dict) -> str:
+    """An input's type from a DOM.describeNode result ('' for anything else)."""
+    if node.get("nodeName", "").upper() != "INPUT":
+        return ""
+    raw = node.get("attributes") or []
+    return {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}.get("type", "text").lower()
+
+
+def _day(text: str) -> str | None:
+    """A date as year-month-day from 2031-03-14, 2031/3/14, 14/03/2031, 14.3.2031 or 03/14/2031; None where
+    the day and month could be either way round (03/04/2031) or it is no date."""
+    found = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
+    if found:
+        year, month, day = (int(part) for part in found.groups())
+    else:
+        found = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", text)
+        if not found:
+            return None
+        first, second, year = (int(part) for part in found.groups())
+        if first > 12 or first == second:
+            day, month = first, second
+        elif second > 12:
+            month, day = first, second
+        else:
+            return None
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _clock(text: str) -> str | None:
+    """A time of day as HH:MM from 07:30, 7:30, 19:30 or 7:30 pm."""
+    found = re.fullmatch(r"(\d{1,2})[:.h](\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?", text.lower())
+    if not found:
+        return None
+    hour, minute, half = int(found.group(1)), int(found.group(2)), found.group(3)
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half.startswith("p") else 0)
+    return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else None
+
+
+def date_value(kind: str, text: str) -> str | None:
+    """Typed text in the one form a browser's own date or time field takes (DATE_FORMS), or None."""
+    text = " ".join(str(text).split())
+    if kind == "date":
+        return _day(text)
+    if kind == "time":
+        return _clock(text)
+    if kind == "datetime-local":
+        day, _, clock = text.replace("T", " ").partition(" ")
+        day, clock = _day(day), _clock(clock.strip())
+        return f"{day}T{clock}" if day and clock else None
+    if kind == "month":
+        found = re.fullmatch(r"(\d{4})[-/.](\d{1,2})|(\d{1,2})[-/.](\d{4})", text)
+        if not found:
+            return None
+        year, month = (int(found.group(1)), int(found.group(2))) if found.group(1) else \
+            (int(found.group(4)), int(found.group(3)))
+        return f"{year:04d}-{month:02d}" if 1 <= month <= 12 else None
+    if kind == "week":
+        found = re.fullmatch(r"(\d{4})-?w(\d{1,2})", text.lower())
+        return f"{found.group(1)}-W{int(found.group(2)):02d}" if found and 1 <= int(found.group(2)) <= 53 else None
+    return None
 
 
 def field_kind(node: dict) -> str | None:
@@ -2470,6 +2544,8 @@ class BrowserBroker:
         async with self._acting(target, sid, tainted):
             if element["role"] == "slider":
                 return await self._slide(target, sid, backend, text, tainted)
+            if input_type(node) in DATE_FORMS and text:
+                return await self._set_date(target, sid, backend, ref, input_type(node), text, tainted)
             try:
                 await self._send(sid, "DOM.focus", {"backendNodeId": backend})
             except CDPError:
@@ -2573,6 +2649,28 @@ class BrowserBroker:
                 + f". Click the day you want: days are [{days[0]}] to [{days[-1]}], each named by its day"
                 + (f"; its other controls (another month's button among them): {controls}" if controls else "")
                 + (f" (a month list is set with browser_select [{lists[0]}])" if lists else "") + ".")
+
+    async def _set_date(self, target: str, sid: str, backend: int, ref: int, kind: str, text: str,
+                        tainted: bool) -> dict:
+        """A browser's own date or time field is set, not typed into: typed text did not reach its day, month and
+        year parts, and nothing changed. The typed date is put in the field's one form first."""
+        value = date_value(kind, text)
+        if value is None:
+            raise BrowserError(f"[{ref}] is a {kind.replace('-local', '')} field: type it as {DATE_FORMS[kind]}")
+        obj = await self._object(sid, backend, await self._world(sid, target))
+        watch = self._watch_navigation(sid, target)
+        state = await self._call(sid, obj, DATE_FIELD_JS, {"value": value}) or {}
+        if not state.get("ok"):
+            raise BrowserError(f"[{ref}] did not take {value}"
+                               + (f" (it takes {state.get('min') or 'any'} to {state.get('max') or 'any'})"
+                                  if state.get("min") or state.get("max") else ""))
+        navigated = await self._settle(sid, watch)
+        result = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
+                                     "load" if navigated else "type")
+        result["note"] = f"The field now holds {value}." + (
+            "" if state.get("valid", True) else
+            f" The page counts it as not allowed (from {state.get('min') or 'any'} to {state.get('max') or 'any'}).")
+        return result
 
     async def _slide(self, target: str, sid: str, backend: int, text: str, tainted: bool) -> dict:
         """Typing a number into a slider sets it (a price filter's "Max."): typed text, clicks and arrow keys
