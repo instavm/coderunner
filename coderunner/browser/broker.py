@@ -254,6 +254,23 @@ def takes_text(node: dict) -> bool:
     return tag == "TEXTAREA" or attrs.get("contenteditable", "false").lower() in ("", "true", "plaintext-only")
 
 
+def read_only(node: dict) -> bool:
+    """Whether a field, from a DOM.describeNode result, is marked read-only: on travel sites a date field that
+    opens a calendar when clicked (all 13 date fields typed into in vain in a day's runs were such)."""
+    raw = node.get("attributes") or []
+    attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+    return "readonly" in attrs or attrs.get("aria-readonly", "").lower() == "true"
+
+
+# A calendar's day: a control whose name holds a day of the month on its own ("15", "Friday, 15 May 2031",
+# "15 25 EUR"), not as part of a longer number ("2031"). A calendar shows at least a week of them.
+DAY_NAME = re.compile(r"(?<![\d.,:])(?:0?[1-9]|[12]\d|3[01])(?![\d:])")
+DAY_ROLES = frozenset({"button", "gridcell", "link", "option"})
+CALENDAR_DAYS = 7
+YEAR_TEXT = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+PICKER_CONTROLS = 6         # other controls of an opened picker named in the note (month buttons, a month list)
+
+
 def field_kind(node: dict) -> str | None:
     """'password' for secret fields, 'payment' for card fields, 'captcha' for the box a CAPTCHA is typed into,
     from a DOM.describeNode result."""
@@ -527,7 +544,7 @@ class BrowserBroker:
                                           "submit": submit, "tab": tab,
                                           "tainted": tainted},
                                  lambda: self._type(ref, text, submit, tab, tainted, clear))
-        if target is None or result.get("ok") is False or result.get("handed_back"):
+        if result.pop("_no_pick", False) or target is None or result.get("ok") is False or result.get("handed_back"):
             return result
         option = await self._suggestion(target, str(text), tainted)
         if option is None:
@@ -2174,7 +2191,8 @@ class BrowserBroker:
             raise BrowserError("No text field has the focus; click the field first")
         if dropdown:
             return await self._select(ref, text, tab, tainted)
-        return await self._type(ref, text, submit, tab, tainted, clear=clear, keystrokes=keystrokes)
+        # A field focused from a screenshot was clicked already: what it opened is on the screen.
+        return await self._type(ref, text, submit, tab, tainted, clear=clear, keystrokes=keystrokes, by_number=False)
 
     async def _numbered(self, sid: str, target: str, url: str, backend: int | None) -> int | None:
         """The number of the nearest element at or above a node that the page text numbers (a button around an
@@ -2340,7 +2358,7 @@ class BrowserBroker:
         return await self._describe(sid, target, other, closest=True) or {"tag": "unknown", "text": ""}
 
     async def _type(self, ref: int, text: str, submit: bool, tab: str | None, tainted: bool, clear: bool,
-                    keystrokes: bool = False) -> dict:
+                    keystrokes: bool = False, by_number: bool = True) -> dict:
         text = str(text)
         target = await self._target_for_ref(tab, ref)
         url, host = await self._web_page(target)
@@ -2355,6 +2373,9 @@ class BrowserBroker:
         if field == "captcha" or CAPTCHA_FIELD.search(element.get("name") or ""):
             self.audit.write("browser.captcha_left", page=url)
             raise BrowserError(CAPTCHA_HINT)
+        if by_number and read_only(node) and text and field != "password" and element["role"] != "slider" and \
+                (element["role"] in TEXT_ROLES or takes_text(node)):
+            return await self._click_for_typing(target, ref, label, node, tab, tainted)
         if element["role"] not in TEXT_ROLES and not takes_text(node):
             # A chat's send button beside its message box took the text in a run, and nothing went anywhere.
             raise BrowserError(self._not_a_field(target, ref, label))
@@ -2432,6 +2453,58 @@ class BrowserBroker:
         if named:
             return head + f"Type into a text field instead: {named}."
         return head + "If clicking it opens a field, click it first and then type into the field the page shows."
+
+    async def _click_for_typing(self, target: str, ref: int, label: str, node: dict, tab: str | None,
+                                tainted: bool) -> dict:
+        """A read-only field is used by clicking it, which opens its picker (a calendar): it is clicked, checked as
+        any click is, and the note names what opened. Typed into, such fields failed 13 times in a day's runs,
+        and the note then pointed at other text fields."""
+        raw = node.get("attributes") or []
+        attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+        head = f"[{ref}] {label} takes no typing (it is read-only)"
+        if attrs.get("aria-expanded", "").lower() == "true":
+            raise BrowserError(f"{head}, and what it opens is open: choose there (a calendar's day, say) by number")
+        before = dict(self._refs.get(target) or {})
+        result = await self._click(ref, tab, tainted)
+        new = self._new_refs(target, before)
+        if not new and self._days(before) and not self._days(self._refs.get(target) or {}):
+            # The click closed a calendar that was already open (the model had clicked the field before typing).
+            before = dict(self._refs.get(target) or {})
+            result = await self._click(ref, tab, tainted)
+            new = self._new_refs(target, before)
+        result["note"] = " ".join(filter(None, [self._picker_note(target, head, new), result.get("note")]))
+        result["_no_pick"] = True
+        return result
+
+    def _new_refs(self, target: str, before: dict[int, dict]) -> dict[int, dict]:
+        return {number: info for number, info in (self._refs.get(target) or {}).items() if number not in before}
+
+    @staticmethod
+    def _days(refs: dict[int, dict]) -> list[int]:
+        days = [number for number, info in refs.items()
+                if info.get("role") in DAY_ROLES and DAY_NAME.search(info.get("name") or "")]
+        return days if len(days) >= CALENDAR_DAYS else []
+
+    def _picker_note(self, target: str, head: str, new: dict[int, dict]) -> str:
+        """What clicking a read-only field opened, by number: a calendar's month, its days and its other controls."""
+        if not new:
+            return (f"{head}, so it was clicked, and nothing new appeared. A button beside it may open its "
+                    "calendar.")
+        days = self._days(new)
+        others = [f'[{number}] {info.get("role", "")} {json.dumps(info.get("name") or "", ensure_ascii=False)}'
+                  for number, info in new.items() if number not in days and info.get("role") != "option"]
+        controls = "; ".join(others[:PICKER_CONTROLS])
+        if not days:
+            return f"{head}, so it was clicked; it opened what is shown below{': ' + controls if controls else ''}."
+        lines = self._lines.get(target) or []
+        at = [i for i, line in enumerate(lines) if any(line.startswith(f"[{number}] ") for number in new)]
+        month = next((line for line in (lines[max(0, at[0] - 3):at[-1] + 1] if at else [])
+                      if not line.startswith("[") and YEAR_TEXT.search(line)), "")
+        lists = [number for number, info in new.items() if info.get("role") in ("combobox", "listbox")]
+        return (f"{head}, so it was clicked: it opened a calendar" + (f" showing {month[:40]}" if month else "")
+                + f". Click the day you want: days are [{days[0]}] to [{days[-1]}], each named by its day"
+                + (f"; its other controls (another month's button among them): {controls}" if controls else "")
+                + (f" (a month list is set with browser_select [{lists[0]}])" if lists else "") + ".")
 
     async def _slide(self, target: str, sid: str, backend: int, text: str, tainted: bool) -> dict:
         """Typing a number into a slider sets it (a price filter's "Max."): typed text, clicks and arrow keys

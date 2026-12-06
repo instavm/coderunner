@@ -1039,6 +1039,80 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertNotIn("picked", result)
         self.assertEqual([e for e in self.audit.tail() if e["event"] == "browser.click"], [])
 
+    def calendar(self, browser, opened):
+        """The shop page with a calendar under the search field (opened) or without it."""
+        days = [ax(300 + day, "button", f"Friday, {day} March 2031" if day == 14 else f"{day} March 2031",
+                   parent=60, backend=3000 + day) for day in range(1, 32)]
+        picker = [ax(60, "dialog", "Departure", parent=2, children=[61, 62, 63] + [300 + d for d in range(1, 32)],
+                     backend=600),
+                  ax(61, "button", "Previous month", parent=60, backend=610, disabled=True),
+                  ax(62, "StaticText", "March 2031", parent=60),
+                  ax(63, "button", "Next month", parent=60, backend=630)] + days
+        root = dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + (["60"] if opened else []))
+        browser.ax = SHOP_AX[:1] + [root] + SHOP_AX[2:] + (picker if opened else [])
+
+    async def test_typing_into_a_read_only_date_field_clicks_it_and_names_the_calendar(self):
+        # Travel sites' date fields are read-only inputs that open a calendar when clicked: typed into, all 13
+        # in a day's runs failed, and the note sent the model to other text fields.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "readonly", "", "name", "out"]}
+        handle = browser.handle
+
+        def clicked(method, params, sid):
+            if method == "Input.dispatchMouseEvent" and params["type"] == "mousePressed":
+                self.calendar(browser, opened=True)
+            return handle(method, params, sid)
+        browser.handle = clicked
+        result = await self.broker.type(self.ref("Search"), "14/03/2031", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(browser.sent("Input.insertText"), [])            # nothing typed into it
+        self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 1)
+        first, last, later = self.ref("1 March 2031"), self.ref("31 March 2031"), self.ref("Next month")
+        note = result["note"]
+        self.assertIn('[2] textbox "Search" takes no typing (it is read-only), so it was clicked', note)
+        self.assertIn("calendar showing March 2031", note)
+        self.assertIn(f"days are [{first}] to [{last}]", note)
+        self.assertIn(f'[{later}] button "Next month"', note)
+        self.assertIn(f'[{later}] button "Next month"', result.get("changes", "") + result.get("content", ""))
+        self.assertNotIn("picked", result)                              # a day is the model's to choose
+        typed = [e for e in self.audit.tail() if e["event"] == "browser.type"][-1]
+        self.assertTrue(typed["ok"])
+        self.assertIn("Search", typed["clicked"])
+
+    async def test_a_read_only_field_whose_calendar_was_open_is_clicked_open_again(self):
+        # The model clicked the field (the calendar opened), then typed into it: the click that typing makes
+        # closes the calendar, so it is clicked once more.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "readonly", ""]}
+        self.calendar(browser, opened=True)
+        await self.broker.snapshot()
+        handle, state = browser.handle, {"open": True}
+
+        def clicked(method, params, sid):
+            if method == "Input.dispatchMouseEvent" and params["type"] == "mousePressed":
+                state["open"] = not state["open"]
+                self.calendar(browser, opened=state["open"])
+            return handle(method, params, sid)
+        browser.handle = clicked
+        result = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(state["open"])
+        self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 2)
+        self.assertIn("calendar showing March 2031", result["note"])
+        # Marked open by the page itself: not clicked shut, the model is told to choose in it.
+        browser.nodes[109]["attributes"] += ["aria-expanded", "true"]
+        refused = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertIn("what it opens is open", refused["error"])
+        self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 2)
+
+    async def test_a_read_only_field_that_opens_nothing_says_so(self):
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "aria-readonly", "true"]}
+        result = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertTrue(result["ok"], result)
+        self.assertIn("nothing new appeared", result["note"])
+        self.assertEqual(browser.sent("Input.insertText"), [])
+
     async def test_type_and_submit(self):
         browser, _ = await self.load_shop()
         result = await self.broker.type(2, "sourdough", submit=True)
