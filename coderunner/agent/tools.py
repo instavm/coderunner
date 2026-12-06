@@ -1015,6 +1015,10 @@ def schedule_tools(svc) -> list[Tool]:
 
 # ---- the owner's files ---------------------------------------------------
 
+MAX_COPIES = 20                 # files one files_copy call puts in the sandbox
+MAX_COPY_BYTES = 100 << 20      # and their size together
+DATA_SUFFIXES = {".pdf", ".csv", ".tsv", ".xlsx", ".xls", ".numbers", ".json"}
+COPY_HINT = "\n[Several files to add up: files_copy puts them in your VM, to compute there.]"
 
 
 async def password_for(svc, args: dict, path, ctx) -> str:
@@ -1035,8 +1039,10 @@ def file_tools(svc) -> list[Tool]:
     """Search and use files in the folders the owner shared: text, code, documents, images, audio, video; and the
     owner's Mail, Messages, Notes and Calendar entries where those sources are indexed."""
     import base64
+    import itertools
+    import pathlib
     from ..files import kind_of
-    from ..files.extract import Locked
+    from ..files.extract import Locked, encrypted
     from ..files.sources import CONNECTOR_SOURCES, SOURCE_OF_KIND, is_source_path
     files = svc.files
 
@@ -1126,7 +1132,95 @@ def file_tools(svc) -> list[Tool]:
         start = max(1, int(args.get("start_line", 1)))
         count = max(1, min(int(args.get("lines", 400)), 2000))
         end = min(start - 1 + count, len(lines))
-        return f"{path} (lines {start}-{end} of {len(lines)}):\n" + "\n".join(lines[start - 1:end])
+        hint = ""
+        if path.suffix.lower() in DATA_SUFFIXES and getattr(svc, "sandbox", None) is not None:
+            # The second data file read in a task: totals over several were added up in the model's head, or its
+            # figures typed again into run_python. Said once.
+            read = getattr(ctx, "_data_files", 0) + 1
+            ctx._data_files = read
+            hint = COPY_HINT if read == 2 else ""
+        return f"{path} (lines {start}-{end} of {len(lines)}):\n" + "\n".join(lines[start - 1:end]) + hint
+
+    async def copy(args, ctx):
+        """Copies of shared files in the sandbox, for code to work on: a locked PDF as a copy that opens without
+        its password (its text where no such copy can be made), the folder named after the conversation."""
+        import tempfile
+        from ..sandbox import files as sandbox_files
+        wanted = args.get("paths") or []
+        wanted = [str(item).strip() for item in ([wanted] if isinstance(wanted, str) else wanted) if str(item).strip()]
+        if not wanted:
+            return "Error: paths is empty; give the files or folders to copy."
+        chosen, notes = [], []
+        for item in wanted:
+            folder = pathlib.Path(os.path.expanduser(item)).resolve()
+            if folder.is_dir() and any(root == folder or root in folder.parents for root in files.roots()):
+                # A folder's own files (not its subfolders), each checked as one named alone is.
+                for child in sorted(folder.iterdir()):
+                    if child.is_file() and not child.name.startswith("."):
+                        with contextlib.suppress(Exception):
+                            chosen.append(await open_file({"path": str(child)}, ctx, "Copy"))
+                continue
+            try:
+                chosen.append(await open_file({"path": item}, ctx, "Copy"))
+            except Exception as exc:
+                notes.append(f"{item}: {exc}")
+        if len(chosen) > MAX_COPIES:
+            notes.append(f"Only the first {MAX_COPIES} files were copied; copy the rest in another call.")
+            chosen = chosen[:MAX_COPIES]
+        target = sandbox_files.copies_dir(ctx.conversation)
+        copied, used, names, locked = [], 0, set(), False
+        for path in dict.fromkeys(chosen):
+            name, how = path.name, ""
+            if used + path.stat().st_size > MAX_COPY_BYTES:
+                notes.append(f"{path.name} was left out: one call copies up to {MAX_COPY_BYTES >> 20} MB.")
+                continue
+            try:
+                if path.suffix.lower() == ".pdf" and encrypted(path):
+                    password = await password_for(svc, args, path, ctx)
+                    try:
+                        with tempfile.TemporaryDirectory() as tmp:
+                            out = pathlib.Path(tmp) / "unlocked.pdf"
+                            await files.media.unlock(path, password, out)
+                            data = out.read_bytes()
+                        how = " (unlocked copy)"
+                    except Locked:
+                        raise
+                    except Exception:
+                        data = (await files.media.text(path, password=password)).encode()
+                        name, how = name + ".txt", " (its text: no unlocked copy could be made here)"
+                else:
+                    data = path.read_bytes()
+            except Locked as exc:
+                notes.append(locked_line(path.name, exc.wrong))
+                locked = True
+                continue
+            except Exception as exc:
+                notes.append(f"{path.name} could not be read: {exc}")
+                continue
+            if used + len(data) > MAX_COPY_BYTES:
+                notes.append(f"{path.name} was left out: one call copies up to {MAX_COPY_BYTES >> 20} MB.")
+                continue
+            stem, dot, suffix = name.rpartition(".")
+            for n in itertools.count(2):
+                if name not in names:
+                    break
+                name = f"{stem} ({n}).{suffix}" if dot else f"{name} ({n})"
+            names.add(name)
+            where = f"{target}/{name}"
+            try:
+                found = await sandbox_files.put(svc.sandbox, where, data)
+            except (httpx.TransportError, OSError):
+                return SANDBOX_DOWN
+            if found.get("error"):
+                notes.append(f"{path.name}: {sandbox_files.problem(where, found)}")
+                continue
+            used += len(data)
+            copied.append(f"- {where}{how}")
+        if not copied:
+            # A locked file is not an error (as in file_read): the calls after it in the same reply still run.
+            return ("Nothing was copied. " if locked else "Error: nothing was copied. ") + " ".join(notes)
+        return ("Copied to your VM; work on them there with run_python or run_shell, and save a chart in "
+                "/app/uploads/outputs:\n" + "\n".join(copied + notes))
 
     async def view_own(path: str, ctx) -> str:
         """A picture the assistant made on its own computer (a screenshot of a page it built, a chart), read in
@@ -1188,7 +1282,10 @@ def file_tools(svc) -> list[Tool]:
              _params({"path": STR, "at": {"type": "number"}}, ["path"]), view, untrusted=True),
         Tool("file_listen", "Transcribe the speech in an audio or video file from the shared folders.",
              _params({"path": STR}, ["path"]), listen, untrusted=True),
-    ]
+    ] + ([Tool("files_copy", "Copy files or folders from the shared folders into your VM, for code to add up, tabulate "
+               "or chart. password: the one the owner gave for protected PDFs; the copies need none.",
+               _params({"paths": {"type": "array", "items": STR}, "password": STR}, ["paths"]), copy, untrusted=True,
+               replay_safe=True)] if getattr(svc, "sandbox", None) is not None else [])
 
 
 # ---- connectors and channels --------------------------------------------

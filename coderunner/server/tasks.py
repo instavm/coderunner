@@ -752,6 +752,8 @@ class Tasks:
         from ..files import attached
         ids = [row["id"] for row in self.store.query("SELECT id FROM tasks WHERE conversation = ?", (conversation,))]
         files = self._attached_only_here(conversation)
+        copied = self.store.one("SELECT 1 AS x FROM task_events WHERE conversation = ? AND data LIKE '%files_copy%' "
+                                "LIMIT 1", (conversation,))
         # The thread's own text (messages is what the model was shown as history), its journal rows and events.
         for task_id in ids:
             for table in ("task_calls", "task_journal"):
@@ -769,6 +771,17 @@ class Tasks:
                 shot.unlink(missing_ok=True)
         for upload_id in files:
             shutil.rmtree(attached.attached_dir() / upload_id, ignore_errors=True)
+        sandbox = getattr(self.daemon.svc, "sandbox", None)
+        if copied and sandbox is not None:
+            # The copies of shared files its tasks put in the sandbox (files_copy), unlocked PDFs among them, go with
+            # the files the owner attached. A sandbox that cannot be reached now keeps them in its /tmp.
+            from ..sandbox import files as sandbox_files
+
+            async def forget() -> None:
+                with contextlib.suppress(Exception):
+                    await sandbox_files.forget_copies(sandbox, conversation)
+            with contextlib.suppress(RuntimeError):         # no event loop: nothing to run it on
+                asyncio.get_running_loop().create_task(forget())
         return True
 
     def _attached_only_here(self, conversation: str) -> set[str]:
