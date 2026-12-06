@@ -125,6 +125,10 @@ def call_key(name: str, arguments: Any) -> tuple[str, str]:
 REPEAT_SEARCH = ("\nNote: you searched for nearly this at step {step}. If it did not give you what you need then, "
                  "it will not now: try another source, or answer with what you have.")
 REPEAT_OPEN = "\nNote: you opened this page at step {step} already."
+# Text of this length beside a tool call is an answer or a large part of one, not a remark on the step.
+UNSEEN_TEXT = 200
+UNSEEN_NOTE = ("\nNote: the text you wrote beside this call is not shown to the owner. Only your final message is "
+               "shown: put the whole answer in it, with every figure asked for.")
 # Coming back a second time to a page whose key lines it has: the 27B on the owner's server opened one product page
 # five times and another four, its readings trimmed away. Said on the second return, not only after three late ones.
 REVISITED = ("\nNote: this is visit {times} to this page (first at step {step}). What it says is above: use it and "
@@ -1598,6 +1602,12 @@ class Agent:
                         journal.result(acts, pos, name, result, ctx_state(ctx))
             finally:
                 ctx._batch_page_chars = 0
+            # An answer written beside a tool call: said there, the model takes it as said. One wrote its totals
+            # beside the call that showed a chart, then sent "the numbers are in the message above"; replayed, the
+            # final message held the totals in 1 of 4 tries without this note and in 6 of 6 with it.
+            if (len(str(reply.get("content") or "").strip()) >= UNSEEN_TEXT and messages
+                    and messages[-1].get("role") == "tool"):
+                messages[-1] = {**messages[-1], "content": str(messages[-1].get("content") or "") + UNSEEN_NOTE}
             # On multi-open turns, give a compact tab map so the model queries tabs via tab='t1' instead of reopening.
             if len(opened_tabs) >= 2 and messages and messages[-1].get("role") == "tool":
                 tmap = ", ".join(f"{t}={u.replace('https://', '').replace('http://', '')[:60]}" for t, u in opened_tabs)

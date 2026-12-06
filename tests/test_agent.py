@@ -117,6 +117,25 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("Davidoff coffee" in str(c) for c in said), said)
             self.assertTrue(any("did not finish" in str(c) for c in said), said)
 
+    async def test_an_answer_written_beside_a_tool_call_is_told_it_is_not_shown(self):
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.sandbox = FakeSandbox()
+            svc.llm = LLM(fake.base_url, "test")
+            svc.registry = build_registry(svc)
+            answer = ("Six months of purchases total $640.10. By category: Rent $400.00, Food $180.10 and Bus $60.00. "
+                      "The shop you spent the most at is Alder Foods, at $150.00, ahead of Birch Books at $30.10. "
+                      "The chart is saved below.")
+            remark = "Adding these up."
+            fake.script = [{**tool_call("run_python", {"code": "print(1)"}), "content": remark},
+                           {**tool_call("run_python", {"code": "print(2)"}), "content": answer},
+                           {"role": "assistant", "content": "Rent $400.00, Food $180.10, Bus $60.00."}]
+            await Agent(svc, svc.llm, svc.registry).run(RunContext(conversation="t-beside"), "Total by category?")
+            results = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
+            self.assertNotIn("not shown to the owner", results[0])       # a remark on the step is left alone
+            self.assertIn("not shown to the owner", results[1])
+            await svc.llm.aclose()
+
     async def test_a_line_in_a_calls_say_field_is_said_in_the_thread_and_not_given_to_the_tool(self):
         with FakeOpenAI() as fake:
             svc = Svc()
