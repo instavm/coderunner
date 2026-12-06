@@ -266,7 +266,7 @@ def read_only(node: dict) -> bool:
 # A calendar's day: a control whose name holds a day of the month on its own ("15", "Friday, 15 May 2031",
 # "15 25 EUR"), not as part of a longer number ("2031"). A calendar shows at least a week of them.
 DAY_NAME = re.compile(r"(?<![\d.,:])(?:0?[1-9]|[12]\d|3[01])(?![\d:])")
-DAY_ROLES = frozenset({"button", "gridcell", "link", "option"})
+DAY_ROLES = frozenset({"button", "gridcell", "link"})     # a list's options are hours and months as often
 CALENDAR_DAYS = 7
 YEAR_TEXT = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
 PICKER_CONTROLS = 6         # other controls of an opened picker named in the note (month buttons, a month list)

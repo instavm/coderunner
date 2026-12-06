@@ -1189,6 +1189,14 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertIn("what it opens is open", refused["error"])
         self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 2)
 
+    async def test_a_calendars_days_are_its_day_buttons_not_a_list_of_hours(self):
+        # A departure-time list ("04", "05", ...) opened with a travel site's calendar was counted among its days.
+        hours = {n: {"role": "option", "name": f"{n:02d}"} for n in range(1, 25)}
+        days = {100 + n: {"role": "gridcell", "name": f"Choose Friday, May {n}, 2031"} for n in range(1, 8)}
+        self.assertEqual(BrowserBroker._days(hours), [])
+        self.assertEqual(BrowserBroker._days({**days, **hours}), list(range(101, 108)))
+        self.assertEqual(BrowserBroker._days({n: {"role": "button", "name": f"Gate {n}"} for n in range(1, 4)}), [])
+
     async def test_a_read_only_field_that_opens_nothing_says_so(self):
         browser, _ = await self.load_shop()
         browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "aria-readonly", "true"]}
