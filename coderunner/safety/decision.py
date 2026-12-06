@@ -69,6 +69,12 @@ COMMIT_EXAMPLES = (
      'Text to type: "Thanks, that worked"', "commit"),
     ('Site: shop.example\nPage path: /\nAction: type and press Enter searchbox "Search products"\n'
      'Text to type: "usb cable"', "safe"),
+    # A time offered on a list picks the time and opens the booking form. Without this one a restaurant list's
+    # "16:00 Reserve table at ..." button was judged a booking, and the owner was asked before any form was shown.
+    ('Site: tables.example\nPage path: /restaurants\nAction: click button "19:30 Reserve a table at Casa Luna"\n'
+     'Text near the element: 19:00; 19:30; 20:00', "safe"),
+    ('Site: tables.example\nPage path: /booking/details\nAction: click button "Complete reservation"\n'
+     'Text near the element: Casa Luna; 19:30; 2 people; Phone number', "commit"),
 )
 
 
