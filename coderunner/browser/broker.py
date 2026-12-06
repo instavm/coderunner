@@ -2618,6 +2618,7 @@ class BrowserBroker:
             new = self._new_refs(target, before)
         result["note"] = " ".join(filter(None, [self._picker_note(target, head, new), result.get("note")]))
         result["_no_pick"] = True
+        result["untyped"] = True        # the text is not in the field: a batch's later steps wait (agent.tools)
         return result
 
     def _new_refs(self, target: str, before: dict[int, dict]) -> dict[int, dict]:

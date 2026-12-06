@@ -1159,6 +1159,7 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertNotIn("Close picker", note)                         # the farthest of seven is left out
         self.assertIn(f'[{later}] button "Next month"', result.get("changes", "") + result.get("content", ""))
         self.assertNotIn("picked", result)                              # a day is the model's to choose
+        self.assertTrue(result["untyped"])                              # a batch's later steps wait for it
         typed = [e for e in self.audit.tail() if e["event"] == "browser.type"][-1]
         self.assertTrue(typed["ok"])
         self.assertIn("Search", typed["clicked"])
@@ -1409,6 +1410,31 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Later lines", await tools["browser_snapshot"].handler({"more": True}, ctx))
         await tools["browser_snapshot"].handler({"start": "Price", "more": True}, ctx)
         self.assertEqual(asked, [{"more": True}, {"start": "Price"}])        # start= says where, more is left out
+
+    async def test_a_batch_waits_after_a_date_field_that_opened_a_calendar(self):
+        # A batch typed a date and clicked Search: with the date field clicked open instead of typed into, the
+        # search would run without the date, so the steps after it are left for the model.
+        from coderunner.agent.tools import browser_tools
+        clicked = []
+
+        class Broker:
+            async def type(self, ref, text, submit=False, pick=True, tainted=False):
+                return {"ok": True, "untyped": True, "url": "https://coach.example/", "navigated": False,
+                        "note": '[4] textbox "Departure" takes no typing (it is read-only), so it was clicked',
+                        "changes": '+ [9] button "14 March 2031"'}
+
+            async def click(self, ref, tainted=False):
+                clicked.append(ref)
+                return {"ok": True, "url": "https://coach.example/results", "navigated": True, "content": "Results"}
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        said = await tools["browser_batch"].handler({"steps": [{"action": "type", "ref": 4, "text": "14/03/2031"},
+                                                               {"action": "click", "ref": 7}]},
+                                                    SimpleNamespace(tainted=False))
+        self.assertEqual(clicked, [])
+        self.assertIn('+ [9] button "14 March 2031"', said)
+        self.assertIn("Step 2 (click [7]): not done: the text did not go in", said)
+        self.assertIn("Step 1 opened a picker instead of taking the text", said)
+        self.assertNotIn("untyped", said)
 
     async def test_opening_a_page_says_it_replaces_the_one_in_the_tab(self):
         # It navigates the tab the task is on; told "a new tab", the model opened two pages in one turn and used

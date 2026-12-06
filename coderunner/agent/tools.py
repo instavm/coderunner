@@ -425,7 +425,7 @@ def browser_tools(svc) -> list[Tool]:
         """A browser result as plain text: page text inside JSON would escape every quote and line break."""
         if not isinstance(value, dict):
             return value
-        hidden = {"ok", "content", "changes"}
+        hidden = {"ok", "content", "changes", "untyped"}
         if value.get("navigated") is False:
             hidden |= {"url", "title"}            # still the same page: its long address adds nothing
         if isinstance(value.get("url"), str):
@@ -671,9 +671,17 @@ def browser_tools(svc) -> list[Tool]:
             changed = bool(raw.get("navigated") or "content" in raw or (address and now and now != address))
             address = now or address
             text = _text(raw)
-            if not (i == len(steps) or changed) and len(text) > BATCH_STEP_CHARS:
+            if not (i == len(steps) or changed or raw.get("untyped")) and len(text) > BATCH_STEP_CHARS:
                 text = text[:BATCH_STEP_CHARS] + " …"
             parts.append(f"{label(i, step)}:\n{text}")
+            if raw.get("untyped") and i < len(steps):
+                # A read-only date field was clicked open instead of typed into: a search clicked next would
+                # run without the date, so the steps after it wait for the day to be chosen.
+                parts.append("\n".join(f"{label(k, later)}: not done: the text did not go in"
+                                       for k, later in enumerate(steps[i:], i + 1))
+                             + f"\nStep {i} opened a picker instead of taking the text: choose in it (see the note), "
+                             "then send the remaining steps again.")
+                break
             if changed and i < len(steps):
                 # That step's result comes in full above (the whole page, or every change on a moved address);
                 # the rest is left for the model to send again from it.
