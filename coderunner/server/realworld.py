@@ -318,7 +318,11 @@ def _language(words: str, times: int = 5) -> str:
 GERMAN = _language("und|mit|für|ist|nicht|der|die|das|den|dem|bei|auf|ein|eine|liegt|kostet|unter")
 FRENCH = _language("avec|pour|dans|est|sont|le|la|les|des|du|une|et|au|aux|sur|par|mois|voici")
 SPANISH = _language("con|para|por|sale|llega|el|los|las|del|una|que|es|y")
-PORTUGUESE = _language("não|é|mais|com|para|os|da|uma|que|em|são|preço")
+# With the short joining words too: an answer of three bus times in Portuguese had two of the words above and
+# was graded as not Portuguese.
+# "de" is left out: it is in the place names an English answer keeps (Rio de Janeiro).
+PORTUGUESE = _language("não|é|mais|com|para|os|da|uma|que|em|são|preço|na|nas|ao|você|tem|três|às|ou|também|"
+                       "até|todas|todos")
 TIMES = r"\b\d{1,2}[:.]\d{2}\b.*\b\d{1,2}[:.]\d{2}\b"
 WORLD = [
     Real("sfmarket", "research", "San Francisco's home prices: the median, its change in a year, the dearest and cheapest areas",
