@@ -4,7 +4,11 @@
 //
 //   files-helper ocr                     image paths on stdin, one per line -> {"path", "text"}
 //   files-helper pdf <path> <max> <0|1>  -> {"pages": [...], "total": n}; 1 reads scanned pages with OCR
+//   files-helper unlock <path> <out>     -> {"written": out, "total": n}: a copy without the password
 //   files-helper watch <folder>...       -> {"paths": [...]} as files change; exits when stdin closes
+//
+// pdf and unlock read a locked PDF's password from stdin, never from the arguments, which any process can list.
+// A locked PDF they cannot open answers {"error", "locked": "no password" | "wrong password"}.
 
 import AppKit
 import CoreServices
@@ -131,17 +135,49 @@ func pictureCover(_ page: CGPDFPage) -> Double {
     return min(drawing.area / Double(box.width * box.height), 1)
 }
 
-func pdf(_ path: String, maxPages: Int, readScans: Bool) {
+/// The password the caller wrote on stdin, or "" (the indexer writes none: stdin is empty).
+func givenPassword() -> String {
+    var text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+    if text.hasSuffix("\n") { text.removeLast() }
+    return text
+}
+
+/// The PDF, unlocked, or nil once the reason is emitted. Bank and tax statements are often locked with a
+/// password: their pages render blank and read as nothing, which looked like an empty document. Without a
+/// password the file stays findable by its name; a wrong one is told apart, so the owner is asked again rather
+/// than told the file is unreadable.
+func opened(_ path: String) -> PDFDocument? {
     guard let document = PDFDocument(url: URL(fileURLWithPath: path)) else {
         emit(["error": "cannot open the PDF (damaged or password protected)"])
-        return
+        return nil
     }
-    // Bank and tax statements are often locked with a password: their pages render blank and read as nothing,
-    // which looked like an empty document. Say so; the file stays findable by its name.
     if document.isLocked && !document.unlock(withPassword: "") {
-        emit(["error": "the PDF is password protected; only its name is searchable"])
-        return
+        let password = givenPassword()
+        if password.isEmpty {
+            emit(["error": "the PDF is password protected; only its name is searchable", "locked": "no password"])
+            return nil
+        }
+        if !document.unlock(withPassword: password) {
+            emit(["error": "the password given does not open the PDF", "locked": "wrong password"])
+            return nil
+        }
     }
+    return document
+}
+
+/// A copy of a PDF that opens without its password, for code that has none. Written from the unlocked document,
+/// PDFKit leaves the encryption out (qpdf --show-encryption: "File is not encrypted").
+func unlock(_ path: String, to out: String) {
+    guard let document = opened(path) else { return }
+    if document.write(to: URL(fileURLWithPath: out)) {
+        emit(["written": out, "total": document.pageCount])
+    } else {
+        emit(["error": "the unlocked copy could not be written"])
+    }
+}
+
+func pdf(_ path: String, maxPages: Int, readScans: Bool) {
+    guard let document = opened(path) else { return }
     var pages: [String] = []
     for index in 0..<min(document.pageCount, maxPages) {
         autoreleasepool {
@@ -190,10 +226,12 @@ case "ocr":
 case "pdf" where arguments.count >= 3:
     pdf(arguments[2], maxPages: Int(arguments.count > 3 ? arguments[3] : "500") ?? 500,
         readScans: arguments.count > 4 && arguments[4] == "1")
+case "unlock" where arguments.count >= 4:
+    unlock(arguments[2], to: arguments[3])
 case "watch" where arguments.count >= 3:
     watch(Array(arguments.dropFirst(2)))
 default:
-    FileHandle.standardError.write("usage: files-helper ocr | pdf <path> <max> <0|1> | watch <folder>...\n"
-        .data(using: .utf8)!)
+    FileHandle.standardError.write(("usage: files-helper ocr | pdf <path> <max> <0|1> | unlock <path> <out> | "
+        + "watch <folder>...\n").data(using: .utf8)!)
     exit(2)
 }
