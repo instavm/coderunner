@@ -13,7 +13,7 @@ import json
 import re
 import urllib.parse
 
-from ..browser.page import ELEMENT
+from ..browser.page import CELL_GAP, ELEMENT
 
 PAGE_CHARS = 400            # key lines kept of one page (its address and title come on top)
 OUTPUT_CHARS = 400          # of other output (a shell's, a script's)
@@ -131,10 +131,20 @@ def _pick(lines: list[str], words: frozenset[str], page: bool, limit: int, keep:
     cleaned: list[tuple[int, str, int]] = []
     headings = 0
     previous = ""
+    heads: dict[int, tuple[int, str]] = {}  # a table row's index: its table's first row (index, line)
+    table: tuple[int, str, int] | None = None   # the table being read: its first row's index and line, its width
     for index, raw in enumerate(lines):
         line = _clean(raw) if page else " ".join(raw.split())
         if not line or JUNK.match(line) or not re.search(r"[^\W_]", line):
             continue
+        if page and CELL_GAP in line and not ELEMENT.match(raw.strip()):     # a link named "Title | Site" is no row
+            width = line.count(CELL_GAP)
+            if table and table[2] == width:
+                heads[index] = table[:2]
+            else:
+                table = (index, _shorten(line), width)
+        else:
+            table = None
         score = _score(line, words, page)
         if page and line.startswith("#"):
             if headings < HEADINGS:
@@ -150,20 +160,27 @@ def _pick(lines: list[str], words: frozenset[str], page: bool, limit: int, keep:
             score += 100
         if score:
             cleaned.append((score, _shorten(shown), index))
-        if line.startswith("#"):
+        if line.startswith("#") or table:
             previous = ""                       # a price under a heading is the heading's, which is kept
         elif named:
             previous = line
     chosen, seen, used = [], set(), 0
+
+    def key(text: str) -> str:
+        return re.sub(r"[\W_]+", " ", text.lower()).strip()
+
     for score, line, index in sorted(cleaned, key=lambda item: (-item[0], item[2])):
-        key = re.sub(r"[\W_]+", " ", line.lower()).strip()
-        if key in seen:
+        if key(line) in seen:
             continue
-        if used + len(line) + 1 > limit:
+        # A table row comes with its table's first row (its column names), or not at all.
+        head = heads.get(index)
+        extra = [head] if head and key(head[1]) not in seen else []
+        if used + sum(len(text) + 1 for _, text in extra + [(index, line)]) > limit:
             continue
-        seen.add(key)
-        chosen.append((index, line))
-        used += len(line) + 1
+        for at, text in extra + [(index, line)]:
+            seen.add(key(text))
+            chosen.append((at, text))
+            used += len(text) + 1
     return [line for _, line in sorted(chosen)]
 
 

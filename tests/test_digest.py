@@ -96,6 +96,30 @@ class DigestTests(unittest.TestCase):
         self.assertLessEqual(len(short), OUTPUT_CHARS + 100)
         self.assertEqual(short.count("Downloading chunk"), 1)
 
+    def test_a_table_row_keeps_its_columns_and_comes_with_its_header(self):
+        # A table as the page renderer writes it: the header row, then one line per row, cells in order.
+        lines = ['[menu "Main" with 40 links and buttons (Home, Clubs, …); browser_find searches it]',
+                 "# Club fees for the coming season", "Membership | Solo | Family; Household | Seniors",
+                 "Season 2025 rate | $1,210 | $2,420 | $1,815", "Season 2026 rate | $1,240 | $2,480 | $1,860",
+                 "Late fees: $45 for payments over 30 days late."] + ["Members meet on the green."] * 40
+        page = ('<untrusted source="browser_open">\ntab: t1\nurl: https://club.example/fees\ntitle: Fees\n\n'
+                + "\n".join(lines) + "\n</untrusted>")
+        short = digest(page, 4, request_words("solo membership fee for the 2026 season"))
+        kept = short.split("\n")
+        self.assertIn("Season 2026 rate | $1,240 | $2,480 | $1,860", kept)
+        self.assertLess(kept.index("Membership | Solo | Family; Household | Seniors"),
+                        kept.index("Season 2026 rate | $1,240 | $2,480 | $1,860"))
+        self.assertNotIn(" — $", short)                 # no cell joined to a line it is not on
+        # Within a tighter limit a row is not kept without its header.
+        shorter = digest(page, 4, short=True)
+        self.assertTrue("Season 2026 rate" not in shorter or "Membership | Solo" in shorter)
+        # A row of a separate table under it takes that table's header, not the first one's.
+        two = page.replace("Late fees: $45 for payments over 30 days late.",
+                           "Fine | Amount\nLate payment | $45\nLost card | $10")
+        kept = digest(two, 4, request_words("late payment fine")).split("\n")
+        self.assertIn("Late payment | $45", kept)
+        self.assertEqual(kept[kept.index("Late payment | $45") - 1], "Fine | Amount")
+
     def test_addresses_are_one_key_without_tracking_or_fragment(self):
         self.assertEqual(normal_url("https://www.Shop.example/dp/B01/?utm_source=x&th=1&gclid=abc#reviews"),
                          normal_url("https://shop.example/dp/B01?th=1"))
