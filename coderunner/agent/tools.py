@@ -710,9 +710,12 @@ def browser_tools(svc) -> list[Tool]:
                                       "Read the page again before going on."]))
 
     tools = [
-        Tool("browser_open", "Open a URL in a new tab of the CodeRunner browser window or tab group, which the "
-             "owner can watch. Returns the page as text with numbered elements [N]. A page read before in this task "
-             "comes back as its key lines; fresh=true loads it again.",
+        # The page opens in the tab the task is on, not a new one: told "a new tab", the model opened two pages in
+        # one turn and used the first one's numbers on the second (2 of a day's 20 unknown numbers).
+        Tool("browser_open", "Open a URL in the current tab of the CodeRunner browser window or tab group, which "
+             "the owner can watch; the page it shows is left, and its element numbers with it, so open the next "
+             "page after acting on this one. Returns the page as text with numbered elements [N]. A page read "
+             "before in this task comes back as its key lines; fresh=true loads it again.",
              _params({"url": STR, "fresh": BOOL}, ["url"]), open_, True),
         Tool("browser_search", "Search the web and get the results, one line each with its link. This is how to "
              "find a page: an address written from memory is often not there.",

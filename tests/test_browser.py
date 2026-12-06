@@ -1354,6 +1354,26 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
         await tools["browser_snapshot"].handler({"start": "Price", "more": True}, ctx)
         self.assertEqual(asked, [{"more": True}, {"start": "Price"}])        # start= says where, more is left out
 
+    async def test_opening_a_page_says_it_replaces_the_one_in_the_tab(self):
+        # It navigates the tab the task is on; told "a new tab", the model opened two pages in one turn and used
+        # the first one's numbers on the second.
+        from coderunner.agent.tools import browser_tools
+        opened = []
+
+        class Broker:
+            async def navigate(self, url, tainted=False):
+                opened.append(url)
+                return {"ok": True, "url": url, "title": "Page", "content": '[1] button "Go"'}
+
+            async def items(self, **options):
+                return {"ok": True, "total": 0}
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        self.assertIn("current tab", tools["browser_open"].description)
+        self.assertIn("its element numbers with it", tools["browser_open"].description)
+        self.assertNotIn("new tab", tools["browser_open"].description)
+        await tools["browser_open"].handler({"url": "https://a.example/"}, SimpleNamespace(tainted=False))
+        self.assertEqual(opened, ["https://a.example/"])            # navigate: the same tab, not a new one
+
 
     async def test_a_site_address_that_is_not_there_opens_the_home_page_and_names_its_search_box(self):
         # A search address written from memory that the site does not have: its home page and search box instead.
