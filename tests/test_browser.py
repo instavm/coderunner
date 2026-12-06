@@ -2155,6 +2155,49 @@ overflow-y: scroll; } #list div { height: 40px; } #name { position: absolute; le
 <div id="price" style="position: absolute; left: 400px; top: 270px"></div>
 <div id="out"></div><div id="tall"></div></body></html>""")
 
+# A coach company's search form (made up) with the date controls travel sites use: a read-only date field that
+# opens a calendar of day buttons when clicked, a day list, the browser's own date field, and calendar days that
+# are buttons given the grid cell role.
+DATES = b"""<!doctype html><html><head><title>Coach fares</title><style>
+.cal{display:none;border:1px solid}.cal.open{display:block}</style></head><body>
+<h1>Coach fares</h1>
+<label>From <input id="from" aria-label="From" value="Riverton"></label>
+<input id="dep" aria-label="Departure date" readonly placeholder="Departure date">
+<div class="cal" id="cal"><button id="prev" disabled>Previous month</button> <span id="month"></span>
+<button id="next">Next month</button><div id="days"></div></div>
+<select id="day" aria-label="Day"><option>14 Fri</option><option>15 Sat</option><option>16 Sun</option></select>
+<input type="date" id="ret" aria-label="Return date">
+<div role="grid" aria-label="April 2031"><div role="row" id="week"></div></div>
+<p id="out"></p>
+<script>
+const dep = document.getElementById('dep'), cal = document.getElementById('cal'), out = document.getElementById('out');
+const names = ['January', 'February', 'March', 'April'];
+let month = 2;
+function draw() {
+  document.getElementById('month').textContent = names[month] + ' 2031';
+  const days = document.getElementById('days');
+  days.innerHTML = '';
+  for (let d = 1; d <= 31; d++) {
+    const b = document.createElement('button');
+    b.textContent = d;
+    b.setAttribute('aria-label', d + ' ' + names[month] + ' 2031');
+    b.onclick = () => { dep.value = d + '/' + (month + 1) + '/2031'; cal.classList.remove('open'); };
+    days.appendChild(b);
+  }
+}
+dep.addEventListener('click', () => { cal.classList.toggle('open'); draw(); });
+document.getElementById('next').onclick = () => { month++; draw(); };
+for (let d = 1; d <= 7; d++) {
+  const b = document.createElement('button');
+  b.setAttribute('role', 'gridcell'); b.tabIndex = -1; b.textContent = d;
+  b.setAttribute('aria-label', 'Choose Tuesday, April ' + d + ', 2031');
+  b.onclick = () => { out.textContent = 'picked April ' + d; };
+  document.getElementById('week').appendChild(b);
+}
+document.getElementById('ret').addEventListener('change', (e) => { out.textContent = 'return ' + e.target.value; });
+document.getElementById('day').addEventListener('change', (e) => { out.textContent = 'day ' + e.target.value; });
+</script></body></html>"""
+
 # A shop page: a short menu, five product cards and a footer. The cards are the page's main list.
 LISTING = (b"""<!doctype html><html><head><title>Chargers</title></head><body>
 <nav><a href="/">Home</a><a href="/deals">Deals</a><a href="/help">Help</a><a href="/cart">Cart</a></nav>
@@ -2260,7 +2303,7 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
             CONTROLS if self.path == "/controls" else LISTING if self.path == "/list" else \
             RESULTS if self.path == "/results" else \
             WORDLESS if self.path == "/boxes" else FETCHING if self.path == "/fetching" else \
-            SUPPORT if self.path == "/support" else \
+            SUPPORT if self.path == "/support" else DATES if self.path == "/dates" else \
             b"<title>Next</title><h2>Second page</h2>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2455,6 +2498,40 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         # A field that drops what is typed is reported as such, not as typed.
         dropped = await self.broker.type(self.refs()["Locked"], "hello")
         self.assertIn("did not go into", dropped["error"])
+
+    async def test_dates_go_in_through_the_control_each_page_draws(self):
+        # Of a day's 81 typing steps, 14 failed on date controls: read-only fields that open a calendar, a day
+        # list, and calendar days drawn as grid cells were never numbered.
+        opened = await self.broker.navigate(self.base + "/dates")
+        self.assertTrue(opened["ok"], opened)
+        refs = self.refs()
+        self.assertIn(f'[{refs["Choose Tuesday, April 3, 2031"]}] gridcell "Choose Tuesday, April 3, 2031"',
+                      opened["content"])
+        self.assertIn(f'[{refs["Return date"]}] date "Return date"', opened["content"])
+        self.assertNotIn('spinbutton', opened["content"])              # its parts take no typing: not numbered
+        self.assertTrue((await self.broker.click(refs["Choose Tuesday, April 3, 2031"]))["ok"])
+        self.assertEqual(await self.page("document.getElementById('out').textContent"), "picked April 3")
+        # The read-only field is clicked, and the calendar it opens is named by number.
+        typed = await self.broker.type(refs["Departure date"], "14/03/2031", pick=True)
+        self.assertTrue(typed["ok"], typed)
+        days = self.refs()
+        self.assertIn("calendar showing March 2031", typed["note"])
+        self.assertIn(f'days are [{days["1 March 2031"]}] to [{days["31 March 2031"]}]', typed["note"])
+        self.assertIn(f'[{days["Next month"]}] button "Next month"', typed["note"])
+        self.assertTrue((await self.broker.click(days["14 March 2031"]))["ok"])
+        self.assertEqual(await self.page("document.getElementById('dep').value"), "14/3/2031")
+        # A day list takes the typed day as an option; the browser's own date field is set to the typed date.
+        chosen = await self.broker.type(refs["Day"], "15")
+        self.assertEqual(chosen.get("selected"), "15 Sat", chosen)
+        self.assertEqual(await self.page("document.getElementById('out').textContent"), "day 15 Sat")
+        dated = await self.broker.type(refs["Return date"], "20/04/2031")
+        self.assertTrue(dated["ok"], dated)
+        self.assertEqual(await self.page("document.getElementById('out').textContent"), "return 2031-04-20")
+        self.assertIn('date "Return date" value="2031-04-20"', (await self.broker.snapshot())["content"])
+        # A number of this page used after the tab has left it says where it was.
+        await self.broker.navigate(self.base + "/next")
+        stale = await self.broker.click(refs["From"])
+        self.assertIn(f'it was textbox "From" on a page this tab has left ({self.base}/dates)', stale["error"])
 
     async def test_points_on_drawn_controls_reach_them(self):
         # A point on ::before content hits the pseudo-element, not an element: booking.com's one-way radio
