@@ -510,8 +510,11 @@ EVERYDAY = [
     Real("dinners", "meals", "five dinners planned, turned into one shopping list with quantities, and priced at a supermarket",
          "Plan five vegetarian dinners for two for next week, turn them into one shopping list with quantities, and "
          "price it all at Tesco (or another UK supermarket site if Tesco won't load). What's the total?",
+         # By day, numbered, or named in one line after "dinners ...:": an answer that named its five in a sentence
+         # was graded as missing them.
          {"five dinners": r"(mon|day 1)[\s\S]*(tue|day 2)[\s\S]*(wed|day 3)[\s\S]*(thu|day 4)[\s\S]*(fri|day 5)|"
-                          r"1[.)][\s\S]*2[.)][\s\S]*3[.)][\s\S]*4[.)][\s\S]*5[.)]",
+                          r"1[.)][\s\S]*2[.)][\s\S]*3[.)][\s\S]*4[.)][\s\S]*5[.)]|"
+                          r"dinners[^:\n]*:[^\n,;]+(?:[,;][^\n,;]+){3}(?:[,;]| and )",
           "quantities": r"(\b\d+(\.\d+)?\s?(g|kg|ml|l|x|packs?|tins?|cans?|bunch(es)?|bags?|jars?|bottles?)\b[\s\S]*?){4}",
           "a total": r"total"},
          links=2, prices=6, tool="run_python", needs=("browser", "sandbox"), long=True, suite="everyday"),

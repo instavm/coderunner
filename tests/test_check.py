@@ -378,6 +378,17 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(re.search(realworld.PORTUGUESE, short, re.I | re.S))
         self.assertFalse(re.search(realworld.PORTUGUESE, english, re.I | re.S))
 
+    def test_five_dinners_named_in_one_sentence_count_as_five(self):
+        import re
+
+        from coderunner.server import realworld
+        five = next(t for t in realworld.EVERYDAY if t.name == "dinners").parts["five dinners"]
+        named = ("Five dinners for two (next week): veggie chilli, chickpea tikka masala, mushroom risotto, "
+                 "butternut squash lasagne, tofu stir-fry.\n\nPriced at one shop:\n- Kidney beans 400 g x2: 0.78")
+        self.assertTrue(re.search(five, named, re.I | re.S))
+        self.assertTrue(re.search(five, named.replace("lasagne, tofu", "lasagne and tofu"), re.I | re.S))
+        self.assertFalse(re.search(five, named.replace(", tofu stir-fry", ""), re.I | re.S))      # four of them
+
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF
         from coderunner.server import realworld
