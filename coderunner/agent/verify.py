@@ -228,6 +228,13 @@ def needs_python_nudge(request: str, final: str, tools_used: set[str], has_pytho
     return ""
 
 
+# Tools that read pages this run's ledger does not see (the browser driver reports in its own words).
+PAGES_ELSEWHERE = frozenset({"browser_task"})
+LOCAL_URL_RE = re.compile(r"https?://(?:localhost|127\.|0\.0\.0\.0|\[::1\])", re.I)
+NO_PAGE_OPENED = ("No page opened in this task, so the links in your reply are not pages you read: take them out, "
+                  "and say plainly that the figures come from search results whose pages were not opened.")
+
+
 def _clean_url(url: str) -> str:
     return url.rstrip(".,;:!?)")
 
@@ -316,6 +323,13 @@ def build_repair_prompt(
                     "using ONLY the exact URLs listed below."
                 )
                 include_urls = True
+    elif read_pages and not pages and tools_used is not None and not tools_used & PAGES_ELSEWHERE:
+        # No page opened (each read failed, or none was tried) and the reply still gives addresses: they were
+        # written from search results or memory. A run whose four reads all came back 404 linked each plan to its site's front page, and nothing
+        # objected, since links are checked only against pages that opened.
+        asked = {normal_url(u) for u in URL_RE.findall(request)}
+        if any(not is_search_url(u) and normal_url(u) not in asked and not LOCAL_URL_RE.match(u) for u in raw_urls):
+            issues.append(NO_PAGE_OPENED)
 
     # 2. Table explicitly requested
     if TABLE_ASK_RE.search(request) and not re.search(r"\|.+\|", text):

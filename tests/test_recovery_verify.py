@@ -306,6 +306,24 @@ class VerifyUnitTests(unittest.TestCase):
         self.assertEqual(urls, ["https://shop.example/p?q=" + "a" * 50])
         self.assertNotIn("https://shop.example/404", urls)
 
+    def test_links_with_no_page_opened_are_questioned_only_when_no_other_tool_read_pages(self):
+        request = "Find two prepaid plans with 2 GB a day and give me the links."
+        answer = "Plan A is ₹500 ([Plans](https://plans.example/news)); Plan B is ₹550 ([Other](https://other.example/))."
+        reads = {"browser_search", "web_read"}
+        self.assertIn(verify.NO_PAGE_OPENED, verify.build_repair_prompt(request, answer, [], True, tools_used=reads)[0])
+        # The browser driver opens pages this run does not see; a link the owner gave, a search page or the
+        # sandbox's own server is not a page made up from the results.
+        self.assertEqual(verify.build_repair_prompt(request, answer, [], True,
+                                                    tools_used=reads | {"browser_task"}), ("", False))
+        for own in ("https://plans.example/news", "https://www.bing.com/search?q=plans",
+                    "http://127.0.0.1:8765/plans.html"):
+            linked = f"Plan A is ₹500 ([Plans]({own}))."
+            self.assertNotIn(verify.NO_PAGE_OPENED, verify.build_repair_prompt(
+                f"Read {own} and give me the links." if "plans.example" in own else request, linked, [], True,
+                tools_used=reads)[0], own)
+        self.assertNotIn(verify.NO_PAGE_OPENED, verify.build_repair_prompt(request, answer, [], False,
+                                                                           tools_used=reads)[0])
+
     def test_without_meta_strips_final_answer_narration(self):
         raw = "Lhotse confirmed: 8,516 m. All three verified. Final answer:\n\nEverest, K2, Kangchenjunga."
         self.assertEqual(without_meta(raw), "Everest, K2, Kangchenjunga.")
@@ -353,6 +371,52 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.requests[-1]["tool_choice"], "none")
             self.assertTrue(any(e["event"] == "agent.answer_verified" for e in svc.audit.tail()))
             await svc.llm.aclose()
+
+    async def _run_with_reads(self, pages: list[dict], answer: str) -> tuple[str, str]:
+        """A run that searches, reads with web_read (the reader answering with `pages`), then answers; (the
+        repair request, the reply)."""
+        from unittest import mock
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser = FakeBrowser("")
+            svc.llm = LLM(fake.base_url, "test")
+            svc.registry = build_registry(svc)
+            fake.script = [tool_call("browser_search", {"query": "prepaid plans 2 GB a day 30 days"}),
+                           tool_call("web_read", {"urls": [p["url"] for p in pages]}),
+                           {"role": "assistant", "content": answer},
+                           {"role": "assistant", "content": "Rewritten: Plan A costs ₹500 for 30 days."}]
+            ctx = RunContext(conversation="reads-1")
+            with mock.patch("coderunner.agent.reader.read_many", new=mock.AsyncMock(return_value=pages)):
+                reply = await Agent(svc, svc.llm, svc.registry).run(
+                    ctx, "Which two prepaid plans give 2 GB a day for 30 days? A table with price and the link.")
+            await svc.llm.aclose()
+            last = fake.requests[-1]["messages"][-1]
+            return (last["content"] if last["role"] == "user" else ""), reply
+
+    async def test_pages_read_with_web_read_ground_the_answers_links(self):
+        # A run that read articles with web_read only linked each plan to its site's front page.
+        article = "https://plans.example/news/plan-a-30-days-2gb"
+        pages = [{"ok": True, "url": article, "title": "Plan A", "content": "Plan A: ₹500, 2 GB a day, 30 days."},
+                 {"ok": False, "url": "https://other.example/plan-b", "error": "HTTP 503"}]
+        answer = ("| Plan | Price | Link |\n|---|---|---|\n| A | ₹500 | [Plans](https://plans.example/news) |\n"
+                  "| B | ₹550 | [Other](https://other.example/) |")
+        repair, _ = await self._run_with_reads(pages, answer)
+        self.assertIn("Replace", repair)
+        self.assertIn(article, repair)
+        self.assertNotIn("other.example", repair)                # a failed read is not an opened page
+        mon = recovery.RunMonitor()
+        trail = [{"action": "open", "url": article, "ok": True}]
+        self.assertIn(article, verify.sources_line("Plan A's price, with the link.", "Plan A costs ₹500 a month "
+                                                   "and gives 2 GB a day for 30 days.", mon.verified_pages(trail)))
+
+    async def test_links_when_every_page_read_failed_are_taken_out(self):
+        # Four reads came back 404, and the answer linked front pages written from the search results.
+        pages = [{"ok": False, "url": "https://plans.example/news/plan-a", "status": 404, "error": "HTTP 404"},
+                 {"ok": False, "url": "https://other.example/plan-b", "status": 404, "error": "HTTP 404"}]
+        answer = ("| Plan | Price | Link |\n|---|---|---|\n| A | ₹500 | [Plans](https://plans.example/news) |\n"
+                  "| B | ₹550 | [Other](https://other.example/) |")
+        repair, _ = await self._run_with_reads(pages, answer)
+        self.assertIn(verify.NO_PAGE_OPENED, repair)
 
     async def test_eval_runner_resolves_active_openai_server(self):
         from coderunner.core.config import Config
