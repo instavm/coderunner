@@ -8,6 +8,7 @@ import socket
 import tempfile
 import threading
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from coderunner.models import tasks
@@ -76,7 +77,7 @@ def serve(port: int, routes: dict[str, tuple[str, str]]) -> ThreadingHTTPServer:
             self.send_response(200 if self.path.split("?")[0] in routes else 404)
             self.send_header("Content-Type", kind)
             self.end_headers()
-            self.wfile.write(body.encode())
+            self.wfile.write(body if isinstance(body, bytes) else body.encode())
 
         def log_message(self, *args):
             pass
@@ -173,6 +174,20 @@ class BuildProbes(unittest.IsolatedAsyncioTestCase):
         passed, reason = await self.grade("data", {"/": page(buildsuite.SALES_TOTALS)})
         self.assertFalse(passed)
         self.assertIn("report.pdf", reason)
+
+        def packed(objects: bytes) -> tuple[str, bytes]:
+            # Objects in a deflated object stream, as a PDF 1.5 writer keeps them: no page is in the plain bytes.
+            data = zlib.compress(objects)
+            return "application/pdf", (b"%PDF-1.7\n1 0 obj<</Type /Catalog /Pages 2 0 R>>endobj\n5 0 obj<</Type "
+                                       b"/ObjStm /N 2 /First 9 /Filter /FlateDecode /Length " + str(len(data)).encode() +
+                                       b">>\nstream\n" + data + b"\nendstream\nendobj\n%%EOF\n")
+        with_page = packed(b"2 0 3 40 <</Type /Pages /Kids [3 0 R] /Count 1>> <</Type /Page /Parent 2 0 R>>")
+        without = packed(b"2 0 3 40 <</Type /Pages /Kids [] /Count 0>> <</Type /Font /Subtype /Type1>>")
+        passed, reason = await self.grade("data", {"/": page(buildsuite.SALES_TOTALS), "/report.pdf": with_page})
+        self.assertTrue(passed, reason)
+        passed, reason = await self.grade("data", {"/": page(buildsuite.SALES_TOTALS), "/report.pdf": without})
+        self.assertFalse(passed)
+        self.assertIn("not a PDF with a page", reason)
 
     async def test_the_answer_must_give_the_address_and_the_page_must_have_been_opened(self):
         task = next(t for t in buildsuite.TASKS if t.name == "canvas")
