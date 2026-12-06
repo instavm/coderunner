@@ -3,6 +3,8 @@ changes between two renderings."""
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import difflib
 import json
 import re
@@ -28,6 +30,7 @@ SHOWN_REMOVED = 5           # removed lines listed per change; more are counted
 CHANGES_SHARE = 0.7         # changes longer than this share of the page are sent as the whole page
 SMALL_PAGE = 1500           # below this size a page's changes are always sent as changes
 LINK_CHARS = 60             # link addresses are cut to this
+RESULT_LINK_CHARS = 120     # a search result's address, taken out of the engine's redirect (link_target)
 FOOTERS = frozenset({"contentinfo"})     # a page's footer: shown as one line unless the whole page is asked for
 # Landmarks whose lines render_ax records (marks): the main content, and menus that a long page shows as one line.
 REGIONS = frozenset({"main", "navigation"})
@@ -169,15 +172,70 @@ def fit(lines: list[str], limit: int, marks: dict | None = None, near: int | Non
     return "\n".join(out), entries[end - 1][1] if end else 0
 
 
+def _web_address(text: str) -> bool:
+    """A whole http(s) address: a host with a dot in it (a redirect cut short decodes to "https://ta")."""
+    if not text or len(text) > 2048 or any(c.isspace() or ord(c) < 32 or c in '<>"' for c in text):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(text)
+        parts.port                                      # noqa: B018 - a port that is not a number raises
+    except ValueError:
+        return False
+    host = parts.hostname or ""
+    return parts.scheme in ("http", "https") and ("." in host.strip(".") or ":" in host)
+
+
+def _engine(host: str, name: str) -> bool:
+    """A search engine's own host: bing.com and its subdomains, google.com or google.co.in, ..."""
+    if name == "google":
+        return re.fullmatch(r"(?:[\w-]+\.)*google\.(?:com?\.)?[a-z]{2,3}", host) is not None
+    return host == f"{name}.com" or host.endswith(f".{name}.com")
+
+
+def link_target(url: str) -> str:
+    """Where a link leads: the address inside a search engine's redirect (Bing /ck/a?…&u=a1<URL-safe base64>,
+    DuckDuckGo /l/?uddg=<address>, Google /url?q=<address>), else the link itself. Shown the redirect cut short,
+    a planner made up the result addresses it wanted to read: 18 of 35 web_read addresses failed in one bench, 9
+    of them 404s. Only a value that is a whole http(s) address is taken; anything else leaves the link as it is."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host, path = (parts.hostname or "").lower(), parts.path
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+    found = ""
+    if _engine(host, "bing") and path == "/ck/a":
+        value = (query.get("u") or [""])[0]
+        if value.startswith("a1") and re.fullmatch(r"[A-Za-z0-9_-]+", value[2:]):
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                found = base64.urlsafe_b64decode(value[2:] + "=" * (-len(value[2:]) % 4)).decode("utf-8")
+    elif _engine(host, "duckduckgo") and path in ("/l", "/l/"):
+        found = (query.get("uddg") or [""])[0]
+    elif _engine(host, "google") and path == "/url":
+        found = (query.get("q") or query.get("url") or [""])[0]
+    return found if _web_address(found) else url
+
+
+def cut_address(url: str, limit: int) -> str:
+    """An address in at most about `limit` characters. Tracking parameters fill most long links and the path says
+    where a link goes, so the parameters go first ("?…"); a path longer than the limit is cut."""
+    if len(url) <= limit:
+        return url
+    path = url.split("?", 1)[0]
+    return path + "?…" if "?" in url and len(path) < limit else url[:limit - 1] + "…"
+
+
 def short_url(url: str, page_url: str) -> str:
+    """A link's address as shown: where it leads (link_target), on the same site as the page its path. A search
+    result's address keeps its whole path up to RESULT_LINK_CHARS, so the model can open it again; other links
+    are cut to LINK_CHARS."""
+    target_url = link_target(url)
+    limit = RESULT_LINK_CHARS if target_url != url else LINK_CHARS
+    url = target_url
     target, page = urllib.parse.urlsplit(url), urllib.parse.urlsplit(page_url)
     if target.scheme in ("http", "https") and (target.scheme, target.netloc) == (page.scheme, page.netloc):
         url = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, target.fragment))
-    if len(url) <= LINK_CHARS:
-        return url
-    # Tracking parameters fill most long links; the path says where a link goes.
-    path = url.split("?", 1)[0]
-    return path + "?…" if "?" in url and len(path) < LINK_CHARS else url[:LINK_CHARS - 1] + "…"
+    return cut_address(url, limit)
 
 
 def _element_line(ref: int, role: str, name: str, node: dict, props: dict, page_url: str, secret: bool) -> str:

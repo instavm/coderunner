@@ -358,6 +358,28 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         from coderunner.agent.journal import CTX_FIELDS
         self.assertEqual(CTX_FIELDS["read"], 40)                             # kept over a restart
 
+    async def test_a_search_result_shows_the_address_it_leads_to(self):
+        import base64
+        from types import SimpleNamespace
+        from coderunner.agent.tools import browser_tools
+        address = "https://tide-notes.example/data/all/coast/2026-tide-tables/"
+        wrapped = ("https://www.bing.com/ck/a?!&&p=7c3e9a1f0b5d2e8c4a6f1b9d3e7a0c5f2b8d4e61&ptn=3&ver=2&hsh=4"
+                   "&fclid=1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b&u=a1"
+                   + base64.urlsafe_b64encode(address.encode()).decode().rstrip("=") + "&ntb=1")
+
+        class Broker:
+            async def items(self, **options):
+                return {"ok": True, "url": "https://www.bing.com/search?q=tide+tables", "total": 2,
+                        "items": [{"text": "2026 Tide Tables", "href": wrapped, "ref": 4397},
+                                  {"text": "More news", "href": "https://www.bing.com/news/search?q=tides", "ref": 4398}]}
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, read=[])
+        listed = await tools["browser_list"].handler({}, ctx)
+        self.assertIn(f"[4397] 2026 Tide Tables -> {address}\n", listed)
+        self.assertIn("[4398] More news -> /news/search?q=tides", listed)         # the engine's own page, as it was
+        self.assertNotIn("ck/a", listed)
+        self.assertEqual(ctx.read[0], f"2026 Tide Tables ({address})")
+
     async def test_a_tool_that_fails_and_a_model_that_stops_answering_are_said_without_plumbing(self):
         with FakeOpenAI() as fake:
             class Broken:

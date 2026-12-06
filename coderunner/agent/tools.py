@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 import httpx
 
 from ..browser.broker import KEYS
+from ..browser.page import link_target
 from .driver import SEARCH
 from ..safety.policy import Action, asks_owner_to_type
 from ..sandbox.client import ShellUnsupported
@@ -573,6 +574,7 @@ def browser_tools(svc) -> list[Tool]:
         page = result.get("url", "")
 
         def link(href: str) -> str:              # on the same site, the path (opened against the page, as clicks are)
+            href = link_target(href)             # a search result's own address, not the engine's redirect
             target, here = urllib.parse.urlsplit(href), urllib.parse.urlsplit(page)
             if (target.scheme, target.netloc) == (here.scheme, here.netloc):
                 href = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, target.fragment))
@@ -581,8 +583,8 @@ def browser_tools(svc) -> list[Tool]:
                  + (f" -> {link(item['href'])}" if item.get("href") else "") for item in items]
         read = getattr(ctx, "read", None)
         if isinstance(read, list):              # kept for an answer cut short (agent.loop.findings)
-            read += [" ".join(str(item.get("text", "")).split())[:160] + (f" ({item['href']})" if item.get("href")
-                                                                           else "") for item in items]
+            read += [" ".join(str(item.get("text", "")).split())[:160]
+                     + (f" ({link_target(item['href'])})" if item.get("href") else "") for item in items]
             del read[:-40]
         shown = start + len(items)
         more = f"\n{total - shown} more: browser_list start={shown}" if shown < total else ""

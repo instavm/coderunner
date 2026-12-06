@@ -18,7 +18,7 @@ from coderunner.browser import BrowserBroker, BrowserError
 from coderunner.browser import broker as broker_module
 from coderunner.browser import launcher
 from coderunner.browser.broker import CHALLENGE_JS
-from coderunner.browser.page import fit, page_changes, render_ax
+from coderunner.browser.page import cut_address, fit, link_target, page_changes, render_ax, short_url
 from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DESCRIBE_JS, OPTIONS_JS, SCROLL_JS, SELECT_OPTION_JS,
                                         SETTLE_JS)
 from coderunner.browser.urls import parse_url
@@ -279,6 +279,68 @@ class UrlTests(unittest.TestCase):
                           ("http://[::ffff:127.0.0.1]/", "::ffff:127.0.0.1")):
             with self.subTest(url=url):
                 self.assertEqual(parse_url(url)[1], host)
+
+
+class ResultAddressTests(unittest.TestCase):
+    """A search result's link shows the address its engine's redirect leads to (page.link_target)."""
+
+    def wrapped(self, address: str) -> str:
+        return _bing(address).replace("&amp;", "&")
+
+    def test_each_engines_redirect_gives_its_address(self):
+        for link, address in (
+                (self.wrapped(TIDES), TIDES),
+                (self.wrapped(RADAR).replace("www.bing.com", "cn.bing.com"), RADAR),
+                ("https://duckduckgo.com/l/?uddg=https%3A%2F%2Frain-maps.example%2Fradar%3Fcity%3Dlisbon%26u%3D2"
+                 "&rut=4f1c", "https://rain-maps.example/radar?city=lisbon&u=2"),
+                ("https://html.duckduckgo.com/l?uddg=https%3A%2F%2Fforecast.example%2F", "https://forecast.example/"),
+                ("https://www.google.com/url?q=https://tide-notes.example/a%3Fb%3D1&sa=U&ved=2ah&usg=AOv",
+                 "https://tide-notes.example/a?b=1"),
+                ("https://www.google.co.in/url?sa=t&url=https%3A%2F%2Fforecast.example%2Fradar&ved=0",
+                 "https://forecast.example/radar")):
+            with self.subTest(link=link):
+                self.assertEqual(link_target(link), address)
+
+    def test_anything_else_is_left_as_it_is(self):
+        def bing(raw: bytes) -> str:
+            return "https://www.bing.com/ck/a?!&&p=d93&ptn=3&u=a1" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        for link in (
+                "https://tide-notes.example/data/all/coast/",                    # not a redirect
+                "https://www.bing.com/ck/a?!&&p=d93&ptn=3&ntb=1",                  # no address in it
+                "https://www.bing.com/ck/a?!&&p=d93&u=aHR0cHM6Ly90YXgtbm90ZXMuZXhhbXBsZS8",   # without "a1"
+                "https://www.bing.com/ck/a?u=a1!!not*base64",
+                "https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90YX",                    # cut short: not a whole address
+                bing(b"/news/search?q=weather+radar&FORM=HDRSC6"),                 # back into the engine itself
+                bing(b"javascript:alert(1)"), bing(b"\xff\xfe\x00"), bing(b"https://a b.example/"),
+                "https://duckduckgo.com/l/?uddg=rain-maps.example%2Fradar",
+                "https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)",
+                "https://www.google.com/url?q=ftp://files.example/a",
+                "https://www.google.com/search?q=https://tide-notes.example/",     # a search, not a redirect
+                self.wrapped(TIDES).replace("www.bing.com", "bing.com.evil.example"),
+                self.wrapped(TIDES).replace("www.bing.com", "notbing.com"),
+                "https://news.example/url?q=https://tide-notes.example/",          # another site's own redirect
+                "not a link", ""):
+            with self.subTest(link=link):
+                self.assertEqual(link_target(link), link)
+
+    def test_a_long_result_address_still_opens_once_shortened(self):
+        long_path = "https://tide-notes.example/data/all/coast/harbours/2026/high-and-low-water-for-every-day/"
+        self.assertGreater(len(long_path), 60)
+        self.assertEqual(short_url(self.wrapped(long_path), "https://www.bing.com/search?q=tides"), long_path)
+        # Past the limit the parameters go and the whole path stays, so the address still opens.
+        with_query = long_path + "?utm_source=bing&utm_medium=organic&utm_campaign=" + "x" * 60
+        self.assertEqual(short_url(self.wrapped(with_query), "https://www.bing.com/search?q=tides"), long_path + "?…")
+        # A link that is not a result's is cut as before, and the redirect itself would be its path alone.
+        self.assertEqual(short_url(long_path, "https://www.bing.com/search?q=tides"), long_path[:59] + "…")
+        self.assertEqual(short_url(self.wrapped("/news/search?q=x"), "https://www.bing.com/search?q=tides"), "/ck/a?…")
+        self.assertEqual(cut_address("https://a.example/" + "p" * 200, 100), ("https://a.example/" + "p" * 200)[:99] + "…")
+
+    def test_the_page_text_shows_where_a_result_leads_and_clicks_keep_the_pages_link(self):
+        nodes = [ax(1, "RootWebArea", "Results", children=[2], backend=1),
+                 ax(2, "link", "2026 Tide Tables for the Coast", parent=1, backend=50, url=self.wrapped(TIDES))]
+        content, refs = render_ax(nodes, "https://www.bing.com/search?q=tides")
+        self.assertEqual(content, f'[1] link "2026 Tide Tables for the Coast" -> {TIDES}')
+        self.assertEqual(refs[1]["url"], self.wrapped(TIDES))          # what a click follows and is checked against
 
 
 class RenderTests(unittest.TestCase):
@@ -1872,6 +1934,34 @@ LISTING = (b"""<!doctype html><html><head><title>Chargers</title></head><body>
 </body></html>""")
 
 
+# A search engine's results, cut down from a captured Bing page (names and addresses made up, each address
+# re-encoded in Bing's redirect): a site link and a title link per result, both through /ck/a, and a result
+# whose thumbnail (a link into the engine's image search) comes before its title.
+def _bing(address: str) -> str:
+    code = base64.urlsafe_b64encode(address.encode()).decode().rstrip("=")
+    return ("https://www.bing.com/ck/a?!&amp;&amp;p=5f2a9c0e7b14d3a6c8e1f09b2d47a5c3e6f8b1d04a9c2e7f5b3d8a1c6e0f4b29&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b"
+            f"&amp;u=a1{code}&amp;ntb=1")
+
+
+RADAR = "https://www.radar-one.example/en/maps/weather-radar/31337"
+TIDES = "https://tide-notes.example/data/all/coast/2026-tide-tables/"
+RESULTS = ("""<!doctype html><html><head><title>weather radar - Search</title></head><body>
+<header><a href="https://www.bing.com/?FORM=Z9FD1">Back to search</a><input type="search" value="weather radar"></header>
+<main><ol id="b_results">""" + "".join(f"""<li class="b_algo">{thumb}
+<div class="b_tpcn"><a class="tilk" aria-label="{site}" tabindex="-1" href="{_bing(address)}"><div class="tptt">{site}</div>
+<cite>https://{site} › maps</cite></a></div>
+<h2><a href="{_bing(address)}">{title}</a></h2>
+<div class="b_caption"><p>{caption}</p></div></li>""" for site, address, title, caption, thumb in (
+    ("radar-one.example", RADAR, "Weather Radar | Radar One", "Track storms with a live radar map.", ""),
+    ("rain-maps.example", "https://rain-maps.example/", "Rain Maps", "Free 4-day radar: rain and thunderstorms.", ""),
+    ("tide-notes.example", TIDES, "2026 Tide Tables for the Coast", "High and low water for every day.",
+     '<a class="rms_iac" href="/images/search?view=detailV2&amp;ccid=HIeF5tvU&amp;mediaurl=https%3A%2F%2F'
+     'tide-notes.example%2Fwp-content%2Fchart.png&amp;q=tides&amp;form=rc2idp"><img alt="Tide chart" width="80" '
+     'height="60" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>'),
+    ("forecast.example", "https://forecast.example/radar", "Forecast Radar", "Rain radar and satellite.", ""))) + """
+</ol></main></body></html>""").encode()
+
+
 # Boxes without words, as a screenshot driver clicks them by point: one with nothing around it, one in a search
 # form, one beside a pay line.
 WORDLESS = b"""<title>Boxes</title><style>div.box{position:absolute;width:40px;height:40px;background:#ccc}</style>
@@ -1937,6 +2027,7 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
         port = str(self.server.server_port).encode()
         body = FIXTURE.replace(b"PORT", port) if self.path == "/" else DRAWN if self.path == "/drawn" else \
             CONTROLS if self.path == "/controls" else LISTING if self.path == "/list" else \
+            RESULTS if self.path == "/results" else \
             WORDLESS if self.path == "/boxes" else FETCHING if self.path == "/fetching" else \
             SUPPORT if self.path == "/support" else \
             b"<title>Next</title><h2>Second page</h2>"
@@ -2009,6 +2100,27 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["ref"], link)                    # the item's link, by the number the page text gives it
         later = await self.broker.items(start=3)
         self.assertEqual([i["href"].rsplit("/", 1)[1] for i in later["items"]], ["4", "5"])
+
+    async def test_a_search_results_link_is_its_titles_and_shows_where_it_leads(self):
+        opened = await self.broker.navigate(self.base + "/results")
+        self.assertTrue(opened["ok"], opened)
+        listed = await self.broker.items()
+        self.assertEqual(listed["total"], 4)
+        refs = self.broker._refs[self.broker._active]
+        for item, title, address in zip(listed["items"], ("Weather Radar | Radar One", "Rain Maps",
+                                                          "2026 Tide Tables for the Coast", "Forecast Radar"),
+                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar")):
+            with self.subTest(title=title):
+                # The title's link, not the site link before it or the thumbnail's image search; clicked, the page's
+                # own link (the engine's redirect) is followed, as it was.
+                self.assertEqual(refs[item["ref"]]["name"], title)
+                self.assertTrue(refs[item["ref"]]["url"].startswith("https://www.bing.com/ck/a?"))
+                self.assertEqual(link_target(item["href"]), address)
+        # The page text shows each result's address, whole, on its links.
+        snapshot = await self.broker.snapshot()
+        self.assertIn(f'link "2026 Tide Tables for the Coast" -> {TIDES}', snapshot["content"])
+        self.assertIn("/images/search?…", snapshot["content"])                # the thumbnail is still there to click
+        self.assertNotIn("/ck/a", snapshot["content"])
 
     async def test_what_a_screenshot_model_does_besides_clicking(self):
         opened = await self.broker.navigate(self.base + "/controls")

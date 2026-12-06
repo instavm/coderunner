@@ -13,11 +13,14 @@ import json
 import re
 import urllib.parse
 
-from ..browser.page import ELEMENT
+from ..browser.page import ELEMENT, cut_address
 
 PAGE_CHARS = 400            # key lines kept of one page (its address and title come on top)
 OUTPUT_CHARS = 400          # of other output (a shell's, a script's)
 LINE_CHARS = 160            # one line at most
+# Of a list item's link, its whole path when it fits: 3 of 10 result addresses on a captured results page ran
+# past 60 characters (up to 75), and cut there mid-path they do not open.
+LINK_KEPT = 100
 HEADINGS = 3                # headings kept, the first ones: what the page is and its main parts
 SHORT_MONEY = 30            # a price line this short takes the line before it (the item it is the price of)
 TAG = re.compile(r'^<untrusted source="([\w.-]+)">$')
@@ -110,7 +113,7 @@ def _shorten(line: str) -> str:
         return line
     if " -> " in line:                       # a list item's link is what opens it again
         text, link = line.rsplit(" -> ", 1)
-        link = link[:60]
+        link = cut_address(link, LINK_KEPT)
         return text[:max(40, LINE_CHARS - len(link) - 5)].rstrip() + "… -> " + link
     return line[:LINE_CHARS - 1].rstrip() + "…"
 
