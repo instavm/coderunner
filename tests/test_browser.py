@@ -1123,8 +1123,11 @@ class InteractionPolicyTests(BrokerTestCase):
         """The shop page with a calendar under the search field (opened) or without it."""
         days = [ax(300 + day, "button", f"Friday, {day} March 2031" if day == 14 else f"{day} March 2031",
                    parent=60, backend=3000 + day) for day in range(1, 32)]
-        picker = [ax(60, "dialog", "Departure", parent=2, children=[61, 62, 63] + [300 + d for d in range(1, 32)],
-                     backend=600),
+        # A close button and other settings come first in some pickers, the month buttons next to the days.
+        extras = [ax(70 + k, "button", label, parent=60, backend=700 + k)
+                  for k, label in enumerate(["Close picker", "Close", "Show holidays", "Country", "Add region"])]
+        picker = [ax(60, "dialog", "Departure", parent=2,
+                     children=[70, 71, 72, 73, 74, 61, 62, 63] + [300 + d for d in range(1, 32)], backend=600)] + extras + [
                   ax(61, "button", "Previous month", parent=60, backend=610, disabled=True),
                   ax(62, "StaticText", "March 2031", parent=60),
                   ax(63, "button", "Next month", parent=60, backend=630)] + days
@@ -1153,6 +1156,7 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertIn("calendar showing March 2031", note)
         self.assertIn(f"days are [{first}] to [{last}]", note)
         self.assertIn(f'[{later}] button "Next month"', note)
+        self.assertNotIn("Close picker", note)                         # the farthest of seven is left out
         self.assertIn(f'[{later}] button "Next month"', result.get("changes", "") + result.get("content", ""))
         self.assertNotIn("picked", result)                              # a day is the model's to choose
         typed = [e for e in self.audit.tail() if e["event"] == "browser.type"][-1]

@@ -2635,9 +2635,12 @@ class BrowserBroker:
             return (f"{head}, so it was clicked, and nothing new appeared. A button beside it may open its "
                     "calendar.")
         days = self._days(new)
-        others = [f'[{number}] {info.get("role", "")} {json.dumps(info.get("name") or "", ensure_ascii=False)}'
-                  for number, info in new.items() if number not in days and info.get("role") != "option"]
-        controls = "; ".join(others[:PICKER_CONTROLS])
+        others = [number for number, info in new.items() if number not in days and info.get("role") != "option"]
+        if days:        # those nearest the days: a calendar's month buttons sit next to them, a close button apart
+            others = sorted(sorted(others, key=lambda number: abs(number - days[0]))[:PICKER_CONTROLS])
+        controls = "; ".join(f'[{number}] {new[number].get("role", "")} '
+                             f'{json.dumps(new[number].get("name") or "", ensure_ascii=False)}'
+                             for number in others[:PICKER_CONTROLS])
         if not days:
             return f"{head}, so it was clicked; it opened what is shown below{': ' + controls if controls else ''}."
         lines = self._lines.get(target) or []
