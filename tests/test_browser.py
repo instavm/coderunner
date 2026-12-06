@@ -701,6 +701,63 @@ class RenumberedTests(BrokerTestCase):
         with self.assertRaisesRegex(BrowserError, "take a new snapshot"):    # two would do: no guess
             self.broker._ref("T", 39)
 
+    def navigate(self, url):
+        self.broker._targets["S"] = "T"
+        self.broker._on_navigated({"frame": {"id": "T", "url": url}}, "S")
+
+    def unknown(self, number):
+        with self.assertRaises(BrowserError) as raised:
+            self.broker._ref("T", number)
+        self.assertTrue(str(raised.exception).startswith(f"Unknown element [{number}]"), raised.exception)
+        return str(raised.exception)
+
+    def test_a_number_of_a_page_the_tab_has_left_says_what_it_was_and_where(self):
+        # 15 of a day's 20 unknown numbers came from a page the tab had left: a listing's link clicked, then the
+        # next listing's number from the list; or a number read before another address was opened.
+        listing = "https://flats.example/flat/2"
+        self.broker._renumbered("T", {11: {"backend": 111, "role": "link", "name": "Flat on Elm Road",
+                                           "url": "https://flats.example/flat/1"},
+                                      12: {"backend": 112, "role": "link", "name": "Flat on Ash Lane",
+                                           "url": "javascript:;"},
+                                      13: {"backend": 113, "role": "button", "name": ""}}, self.PAGE)
+        self.navigate(listing)
+        self.page((31, "button", "Contact landlord"), url=listing)
+        said = self.unknown(11)
+        self.assertIn(f'it was link "Flat on Elm Road" on a page this tab has left ({self.PAGE})', said)
+        self.assertIn(f"the tab is on {listing} now", said)
+        self.assertIn("open that link: https://flats.example/flat/1", said)
+        self.assertNotIn("javascript", self.unknown(12))                 # a script is no link to open
+        self.assertIn("take a new snapshot", self.unknown(13))           # nothing to name it by
+        # A digit dropped from a number of this page is offered too.
+        self.page((31, "button", "Contact landlord"), (911, "button", "Save"), url=listing)
+        self.assertTrue(self.unknown(11).endswith("; or did you mean [911]?"))
+
+    def test_a_number_of_this_page_before_it_loaded_again_is_named_not_taken(self):
+        # The page loaded again (the same address opened twice): its year field is there under a new number. A
+        # new document is in another state, so the old number is not acted on; the model is told the new one.
+        self.page((11, "textbox", "Choose a year"), (12, "button", "Select"))
+        self.navigate(self.PAGE)
+        self.page((41, "textbox", "Choose a year"), (42, "button", "Select"), (43, "button", "Select"))
+        self.assertIn('it was textbox "Choose a year" before this page loaded again, which gave it a new number: '
+                      "it is [41] now", self.unknown(11))
+        self.assertIn("new numbers. Use the numbers of the page as it is now", self.unknown(12))
+
+    def test_a_number_gone_from_this_page_says_so(self):
+        # A dialog opened over the page and hid the button behind it; the model clicked the button's number.
+        self.page((11, "button", "Change search"), (12, "button", "Earlier"), (14, "button", "Book"))
+        self.page((12, "button", "Earlier"), (21, "button", "Close dialog"), (22, "button", "Book"),
+                  (23, "button", "Book"))
+        self.assertIn('button "Change search" is no longer on the page; the page changed since it was shown',
+                      self.unknown(11))
+        self.assertIn("more than one element has that name now: [22], [23]", self.unknown(14))
+
+    def test_a_number_no_page_here_has_shown_says_so(self):
+        # A step written ahead with [0] for an element it expected to appear, and a calendar day's number guessed.
+        self.broker._numbers["T"] = {"next": 50, "ids": {}}
+        self.page((41, "button", "Search"))
+        for number in (0, 50, 2150):
+            self.assertIn("no page in this tab has shown that number", self.unknown(number))
+
 
 class OwnTabsTests(BrokerTestCase):
     """Two tasks at once each have their own tabs: neither sees, acts on or closes the other's."""

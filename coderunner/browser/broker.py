@@ -426,6 +426,10 @@ class BrowserBroker:
         # again gets a new number, and a step that still names the old one is taken to the new one when the
         # same page has exactly one element of that role and name (_rebound).
         self._retired: dict[str, dict[int, tuple[str, str, str]]] = {}
+        # Numbers of the pages a tab has left, with what they were (role, name, address, a link's address): never
+        # acted on, but named when a step uses one. 15 of a day's 20 unknown numbers came from a page the tab had
+        # left (a link clicked, another address opened), and "take a new snapshot" did not say so.
+        self._earlier: dict[str, dict[int, tuple[str, str, str, str]]] = {}
         self._ref_urls: dict[str, str] = {}
         self._numbers: dict[str, dict] = {}       # tab -> element numbers kept across renderings (render_ax)
         self._lines: dict[str, list[str]] = {}    # tab -> the page as the model last saw it, line by line
@@ -806,8 +810,8 @@ class BrowserBroker:
     def _let_go(self, target: str) -> None:
         """Forget what the model knew of a page someone else changed (the owner): its element numbers and the
         text it last read. Numbers continue, so an old one cannot hit a new element."""
-        for table in (self._refs, self._retired, self._ref_urls, self._lines, self._read_urls, self._snapshots,
-                      self._shots, self._near, self._more):
+        for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._lines, self._read_urls,
+                      self._snapshots, self._shots, self._near, self._more):
             table.pop(target, None)
         if target in self._numbers:
             self._numbers[target]["ids"] = {}
@@ -1086,8 +1090,8 @@ class BrowserBroker:
         if not target:
             return
         self._forget_session(self._sessions.get(target))
-        for table in (self._refs, self._retired, self._ref_urls, self._numbers, self._lines, self._read_urls,
-                      self._snapshots, self._shots, self._marks, self._near, self._more,
+        for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._numbers, self._lines,
+                      self._read_urls, self._snapshots, self._shots, self._marks, self._near, self._more,
                       self._dialogs, self._dismissed, self._blocked,
                       self._committed, self._page_targets, self._spawned, self._new_tabs, self._expected,
                       self._built):
@@ -1436,6 +1440,7 @@ class BrowserBroker:
             if target in self._built and host not in (None, "about:blank") and \
                     self._own_origin(url, host) != self._built[target]:
                 del self._built[target]             # it left its own server: going back there is asked again
+            self._leave(target)
             self._refs.pop(target, None)            # element refs belong to the old document
             self._retired.pop(target, None)         # and so do the numbers it had retired
             self._ref_urls.pop(target, None)
@@ -2025,11 +2030,71 @@ class BrowserBroker:
             # A small model drops a digit ([39] for the page's only [639]): it is named, not taken for it.
             like = [n for n in self._refs.get(target, {}) if str(ref).isdigit() and str(n).endswith(str(ref))
                     and str(n) != str(ref)]
-            if len(like) == 1:
-                raise BrowserError(f"Unknown element [{ref}] in this tab; did you mean [{like[0]}]?") from None
+            guess = f"did you mean [{like[0]}]?" if len(like) == 1 else ""
+            said = self._unknown(target, ref)
+            if said:
+                raise BrowserError(f"{said}{'; or ' + guess if guess else '.'}") from None
+            if guess:
+                raise BrowserError(f"Unknown element [{ref}] in this tab; {guess}") from None
             here = self._ref_urls.get(target) or self._read_urls.get(target) or ""
             where = f" ({here[:72]})" if here else ""
             raise BrowserError(f"Unknown element [{ref}] in this tab{where}; take a new snapshot") from None
+
+    def _unknown(self, target: str, ref: Any) -> str:
+        """What a number the tab has no element for was, where that is known: an element gone from this page, one
+        of a page the tab has left (or of this page before it loaded again), or a number no page here has shown.
+        Never acted on: a page the tab has left, or loaded again, is in another state."""
+        try:
+            number = int(ref)
+        except (TypeError, ValueError):
+            return ""
+        now = self._refs.get(target) or {}
+        here = self._ref_urls.get(target) or same_page(self._read_urls.get(target) or "")
+
+        def twins(role: str, name: str) -> list[int]:
+            return [n for n, info in now.items() if info.get("role") == role and info.get("name") == name]
+        current = "Use the numbers of the page as it is now"
+        gone = (self._retired.get(target) or {}).get(number)
+        earlier = (self._earlier.get(target) or {}).get(number)
+        if gone and gone[2] != here:            # the page moved to another address since (a site's own route)
+            earlier, gone = (*gone, ""), None
+        if gone:
+            role, name, _ = gone
+            label = f"{role} {json.dumps(name, ensure_ascii=False)}"
+            same = twins(role, name)
+            if same:
+                return (f"Unknown element [{number}]: {label} was drawn again, and more than one element has that "
+                        f"name now: {', '.join(f'[{n}]' for n in same[:6])}; pick by what is around it")
+            return (f"Unknown element [{number}]: {label} is no longer on the page; the page changed since it was "
+                    f"shown (a dialog or menu that opened hides what is behind it). {current}")
+        if earlier:
+            role, name, address, link = earlier
+            link = link if link.startswith(("http://", "https://")) else ""
+            label = f"{role} {json.dumps(name, ensure_ascii=False)}"
+            if address and address == here:
+                same = twins(role, name)
+                return (f"Unknown element [{number}]: it was {label} before this page loaded again, which gave it "
+                        + (f"a new number: it is [{same[0]}] now" if len(same) == 1 else f"new numbers. {current}"))
+            return (f"Unknown element [{number}]: it was {label} on a page this tab has left ({address[:72]}); "
+                    f"the tab is on {here[:72]} now, and a page's numbers stop working once the tab leaves it. "
+                    + current + (f", or open that link: {link[:120]}" if link else ""))
+        if number <= 0 or number >= (self._numbers.get(target) or {}).get("next", 1):
+            return (f"Unknown element [{number}]: no page in this tab has shown that number; numbers come from the "
+                    "page text, take a new snapshot")
+        return ""
+
+    def _leave(self, target: str) -> None:
+        """The numbers of a page the tab leaves, kept to name them if a step still uses one (_unknown)."""
+        address = self._ref_urls.get(target, "")
+        earlier = self._earlier.setdefault(target, {})
+        for number, (role, name, url) in (self._retired.get(target) or {}).items():
+            earlier[number] = (role, name, url, "")
+        for number, info in (self._refs.get(target) or {}).items():
+            if info.get("name"):
+                earlier[number] = (info.get("role", ""), info["name"], address,
+                                   str(info.get("url") or "") if info.get("role") == "link" else "")
+        for number in list(earlier)[:-RETIRED_KEPT]:
+            del earlier[number]
 
     def _rebound(self, target: str, ref: Any) -> dict | None:
         """The element a retired number meant, where that is beyond doubt: still the same page, and exactly one
