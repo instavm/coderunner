@@ -2373,6 +2373,9 @@ class BrowserBroker:
         if field == "captcha" or CAPTCHA_FIELD.search(element.get("name") or ""):
             self.audit.write("browser.captcha_left", page=url)
             raise BrowserError(CAPTCHA_HINT)
+        if node.get("nodeName", "").upper() == "SELECT" and text:
+            # A dropdown list takes a typed option as a person's keys choose one (a day list given "15").
+            return {**await self._select(ref, text, tab, tainted), "_no_pick": True}
         if by_number and read_only(node) and text and field != "password" and element["role"] != "slider" and \
                 (element["role"] in TEXT_ROLES or takes_text(node)):
             return await self._click_for_typing(target, ref, label, node, tab, tainted)

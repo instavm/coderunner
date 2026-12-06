@@ -1113,6 +1113,17 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertIn("nothing new appeared", result["note"])
         self.assertEqual(browser.sent("Input.insertText"), [])
 
+    async def test_typing_into_a_dropdown_list_chooses_the_option(self):
+        # A day list typed "15" into failed as "did not go into"; a person's keys choose the option.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "SELECT", "attributes": ["name", "day"]}
+        browser.options[109] = ["14 (Fri)", "15 (Sat)", "16 (Sun)"]
+        result = await self.broker.type(self.ref("Search"), "15", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["selected"], browser.selected[109]), ("15 (Sat)", "15 (Sat)"))
+        self.assertEqual(browser.sent("Input.insertText"), [])
+        self.assertIn("choose an option in", self.judge.states[-1])        # checked as choosing is
+
     async def test_type_and_submit(self):
         browser, _ = await self.load_shop()
         result = await self.broker.type(2, "sourdough", submit=True)
