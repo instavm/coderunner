@@ -367,6 +367,17 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("scores of 90% or more", realworld.grade(world["streaming"], films.replace("96%", "86%")
                                                                .replace("100%", "88%"), [], [], [])[1])
 
+    def test_a_short_answer_in_portuguese_is_graded_as_portuguese(self):
+        import re
+
+        from coderunner.server import realworld
+        short = ("Você tem três boas opções de manhã, saídas de São Paulo no dia 5, todas via Viação Azul: 06:00 → 13:30 "
+                 "(R$ 131,90), 10:00 → 16:30 (R$ 269,50) e 11:30 → 19:20 (R$ 124,90).")
+        english = ("Three morning departures that day from Rodoviária do Tietê to Rio de Janeiro: 07:30 → 13:45 "
+                   "(R$ 149,99), 08:15 → 14:20 and 09:30 → 15:40. Preço médio on the page: R$ 160.")
+        self.assertTrue(re.search(realworld.PORTUGUESE, short, re.I | re.S))
+        self.assertFalse(re.search(realworld.PORTUGUESE, english, re.I | re.S))
+
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF
         from coderunner.server import realworld
