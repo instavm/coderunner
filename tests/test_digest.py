@@ -104,6 +104,23 @@ class DigestTests(unittest.TestCase):
         long = "https://shop.example/s?k=" + "x" * 90
         self.assertEqual(normal_url(long), normal_url("https://shop.example/s?k=" + "x" * 40 + "…"))
 
+    def test_a_cut_list_keeps_each_results_address_whole_enough_to_open(self):
+        # Result addresses on a captured results page ran to 75 characters; 3 of 10 were past 60.
+        address = "https://www.radar-one.example/en/eu/lisbon/31337/weather-radar/31337-live"
+        long_one = "https://tide-notes.example/data/all/coast/" + "harbours-" * 12 + "?utm_source=x&id=" + "9" * 50
+        listed = ('<untrusted source="browser_search">\nurl: https://www.bing.com/search?q=sony+headphones+price\n'
+                  "The page's main list, items 1-2 of 2:\n"
+                  f"[18] Sony WH-1000XM5 price ₹26,990, rated 4.4 out of 5 by 12,408 buyers who wrote long reviews "
+                  f"about the noise cancelling and the fit -> {address}\n"
+                  f"[20] Sony WH-CH720N price ₹8,990, rated 4.2 out of 5 by 3,000 buyers who wrote long reviews "
+                  f"about the battery and the weight -> {long_one}\n" + "\n".join(f"filler line {i}" for i in range(400))
+                  + "\n</untrusted>")
+        short = digest(listed, 3, request_words("sony headphones price"))
+        self.assertIn(f"-> {address}\n", short)
+        self.assertIn("-> " + long_one.split("?")[0][:99] + "…", short)     # past 100 characters, cut and marked
+        for line in short.split("\n"):
+            self.assertLessEqual(len(line), 160)
+
 
 class TrimTests(unittest.TestCase):
     def agent(self):
