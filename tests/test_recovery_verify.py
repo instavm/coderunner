@@ -244,6 +244,16 @@ class VerifyUnitTests(unittest.TestCase):
         self.assertIn("Markdown table", comb)
         self.assertIn("recommendation", comb)
 
+    def test_a_recommendation_is_asked_for_only_where_the_request_wants_a_choice(self):
+        figures = "Groceries came to $2,004.23, Travel to $1,101.40 and Dining to $686.63."
+        fact, _ = verify.build_repair_prompt(
+            "Add up what I spent in each category and tell me which shop I spent the most at.", figures, [], False)
+        self.assertNotIn("recommendation", fact)
+        for request in ("Compare these two kettles and tell me which one to get.",
+                        "Check both shops and tell me which is better value."):
+            choice, _ = verify.build_repair_prompt(request, "The Alder costs $40 and the Birch $55.", [], False)
+            self.assertIn("recommendation", choice)
+
     def test_dead_landed_url_evicted_and_raw_trail_url_preferred(self):
         mon = recovery.RunMonitor()
         # /missing redirects to /404 -> BOTH /missing and /404 must be excluded from verified_pages(trail)

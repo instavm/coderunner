@@ -30,10 +30,11 @@ TABLE_ASK_RE = re.compile(
     r"\b(?:in a table|as a table|give a table|comparison table|als tabelle|en un tableau|en una tabla|em uma tabela)\b|表で",
     re.I,
 )
+# A request for a choice between options. "Tell me which" alone is not one: "tell me which shop I spent the most
+# at" asks for a fact, and an answer told to add a recommendation gave advice on cutting spending that nobody asked for.
 RECOMMEND_ASK_RE = re.compile(
     r"\b(?:recommend one|recommend\b|which one to get|which is cheapest|which is better value|"
-    r"which is best|best value|which day is best|empfiehl(?:e)?\s+einen|mais barat[oa]|say which is cheapest|"
-    r"tell me which)\b",
+    r"which is best|best value|which day is best|empfiehl(?:e)?\s+einen|mais barat[oa]|say which is cheapest)\b",
     re.I,
 )
 RECOMMEND_HAS_RE = re.compile(
