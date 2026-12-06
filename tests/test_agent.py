@@ -1251,6 +1251,22 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TranscriptTests(unittest.TestCase):
+    def test_a_transcript_that_cannot_be_written_does_not_fail_the_run(self):
+        import errno
+        import pathlib
+        import tempfile
+        from unittest import mock
+        svc = Svc({"agent": {"transcript": True}})
+        agent = Agent(svc, None, None)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("coderunner.core.paths.assistant_dir", return_value=pathlib.Path(home)), \
+                mock.patch("builtins.open", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+                self.assertLogs("coderunner.agent.loop", "WARNING") as logged:
+            agent._transcript(RunContext(conversation="t-full"), [{"role": "user", "content": "hi"}])
+        self.assertIn("No space left on device", logged.output[0])
+
+
 class AddressTests(unittest.TestCase):
     def test_long_parameter_values_are_cut_but_the_search_stays(self):
         from coderunner.agent.tools import _short_address
