@@ -46,6 +46,14 @@ MORE = ("browser_snapshot more=true reads on, start=<text> reads from a later li
 DRAWN_TEXT = 300            # a pointer-cursor box with more text than this is a region, not a control
 DRAWN_NAME = 100            # a drawn control's name, taken from its text, is cut to this
 ELEMENT = re.compile(r'^\[(\d+)\] (\w+)(?: ("(?:[^"\\]|\\.)*"))?')
+# A data table's row is one line, its cells in order between CELL_GAP, the header row the same way: read one cell
+# per line, a row of three figures under three column names far above it gave the figures with nothing saying
+# which column each was in (a model took the third column's figure for the first's). Chrome tells data tables
+# from layout ones: only a data table's rows have the role "row" (a layout table's are "LayoutTableRow").
+CELLS = frozenset({"cell", "gridcell", "columnheader", "rowheader"})
+CELL_GAP = " | "
+EMPTY_CELL = "–"            # an empty cell keeps its place, so the cells after it stay under their column names
+NOT_IN_ROW = INTERACTIVE | {"heading", "row", "table", "grid", "treegrid"}   # a row holding these keeps its lines
 
 
 def ax_value(field: Any) -> Any:
@@ -283,6 +291,48 @@ def _subtree_text(by_id: dict, root: str, limit: int) -> str:
     return " ".join(words)
 
 
+def _row_cells(by_id: dict, row: str, clickable: frozenset | set) -> list[str] | None:
+    """The text of a table row's cells in order, or None when the row is not plain text (it holds a link, a
+    button, a heading, a box the page draws as a control, a grid cell that is itself the control, or a table of
+    its own: those keep their own lines and numbers) or has fewer than two cells."""
+    cells: list[str] = []
+    stack = list(reversed(by_id[row].get("childIds") or []))
+    while stack:
+        node = by_id.get(stack.pop())
+        if node is None:
+            continue
+        role = str(ax_value(node.get("role")) or "")
+        if role in CELLS:
+            if role == "gridcell" and _picked_cell(by_id, node):
+                return None                 # a calendar's days are controls: each keeps its line and number
+            words, inside = [], list(reversed(node.get("childIds") or []))
+            while inside:
+                part = by_id.get(inside.pop())
+                if part is None:
+                    continue
+                kind = str(ax_value(part.get("role")) or "")
+                props = {p.get("name"): ax_value(p.get("value")) for p in part.get("properties", [])}
+                if (kind in NOT_IN_ROW and not part.get("ignored")) or part.get("backendDOMNodeId") in clickable \
+                        or props.get("editable") in ("richtext", "plaintext"):
+                    return None
+                if (kind == "StaticText" or kind in IMAGES) and not part.get("ignored"):
+                    text = squash(str(ax_value(part.get("name")) or ""))
+                    if text:
+                        words.append(text)
+                    if kind == "StaticText":
+                        continue
+                inside.extend(reversed(part.get("childIds") or []))
+            text = " ".join(words) or squash(str(ax_value(node.get("name")) or ""))
+            cells.append(text or EMPTY_CELL)
+        elif role in NOT_IN_ROW or role == "StaticText":
+            return None                     # text or controls outside the cells: not a plain row
+        else:
+            stack.extend(reversed(node.get("childIds") or []))
+    if len(cells) < 2 or all(cell == EMPTY_CELL for cell in cells):
+        return None
+    return cells
+
+
 def _drawn_control(by_id: dict, node: dict, props: dict, clickable: frozenset | set) -> str | None:
     """The role of a control the page draws without saying what it is, which the model could not act on: a box
     typed into that is not a form field (a chat's message box, contenteditable), or a box the page makes
@@ -422,6 +472,11 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
             ref = number(node["backendDOMNodeId"], role, text)
             emit(_element_line(ref, role, text, node, props, page_url, False), text)
             descend(node_id, text)
+        elif role == "row" and (cells := _row_cells(by_id, node_id, clickable)) is not None:
+            flush()
+            line = CELL_GAP.join(cells)
+            if line != last[0]:
+                emit(line, line)
         elif role in INLINE:
             descend(block, covered)
         elif role in REGIONS:

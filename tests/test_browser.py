@@ -446,6 +446,22 @@ class RenderTests(unittest.TestCase):
             "15", '[4] button "15"', "Fares from 25 EUR"])
         self.assertEqual(refs[2]["backend"], 40)
 
+    def test_a_calendars_week_row_keeps_a_number_for_each_day(self):
+        # A table row of plain cells is one line; a week of day cells that are the controls is not such a row.
+        nodes = [ax(1, "RootWebArea", "Trains", children=[2, 6], backend=1),
+                 ax(2, "grid", parent=1, children=[3], backend=2),
+                 ax(3, "row", parent=2, children=[4, 5], backend=3),
+                 ax(4, "gridcell", "Choose Friday, March 14, 2031", parent=3, backend=40, focusable=True),
+                 ax(5, "gridcell", "Choose Saturday, March 15, 2031", parent=3, backend=50, focusable=True),
+                 ax(6, "table", parent=1, children=[7], backend=6),
+                 ax(7, "row", parent=6, children=[8, 10], backend=7),
+                 ax(8, "cell", parent=7, children=[9], backend=8), ax(9, "StaticText", "Adult", parent=8),
+                 ax(10, "cell", parent=7, children=[11], backend=10), ax(11, "StaticText", "25 EUR", parent=10)]
+        lines = render_ax(nodes)[0].splitlines()
+        self.assertIn('[1] gridcell "Choose Friday, March 14, 2031"', lines)
+        self.assertIn('[2] gridcell "Choose Saturday, March 15, 2031"', lines)
+        self.assertTrue(any("Adult" in line and "25 EUR" in line for line in lines), lines)
+
     def test_numbers_stay_with_their_elements(self):
         numbers = {"next": 1, "ids": {}}
         render_ax(SHOP_AX, "https://shop.example/", numbers=numbers)
@@ -468,6 +484,76 @@ class RenderTests(unittest.TestCase):
         results = ["# Results"] + [f"[{n}] link \"Flight {n} from Bengaluru to Delhi\" -> /flight/{n}" for n in range(60)]
         self.assertIsNone(page_changes(before, results))          # a new page is sent whole
         self.assertIn("+ [7] option", page_changes(before + results, after + results))   # small news, big page
+
+    def fee_table(self):
+        """A data table as Chrome's accessibility tree has it (shaped after a recorded one: the header row in a
+        rowgroup, the body rows under an ignored node, each cell named by its text), then a list item after it."""
+        nodes = [ax(1, "RootWebArea", "Fees", children=[2], backend=1),
+                 ax(2, "main", parent=1, children=[3, 10, 60], backend=2),
+                 ax(3, "paragraph", parent=2, children=[4], backend=3),
+                 ax(4, "StaticText", "Club fees for the coming season are below.", parent=3),
+                 ax(10, "table", parent=2, children=[11, 20], backend=10),
+                 ax(11, "rowgroup", parent=10, children=[12], backend=11),
+                 ax(12, "row", parent=11, children=[13, 14, 15, 16], backend=12),
+                 ax(20, "none", parent=10, children=[21, 31], ignored=True, backend=20)]
+        heads = ["Membership", "Solo", "Family; Household", "Seniors"]
+        rows = [["Season 2025 rate", "$1,210", "$2,420", "$1,815"], ["Season 2026 rate", "$1,240", "$2,480", "$1,860"]]
+        for k, text in enumerate(heads):
+            nodes += [ax(13 + k, "columnheader", text, parent=12, children=[130 + k], backend=13 + k),
+                      ax(130 + k, "StaticText", text, parent=13 + k)]
+        for r, (row, cells) in enumerate(zip((21, 31), rows)):
+            nodes.append(ax(row, "row", parent=20, children=[row + 1 + k for k in range(4)], backend=row))
+            for k, text in enumerate(cells):
+                nodes += [ax(row + 1 + k, "cell", text, parent=row, children=[500 + 10 * r + k], backend=row + 1 + k),
+                          ax(500 + 10 * r + k, "StaticText", text, parent=row + 1 + k)]
+        nodes += [ax(60, "list", parent=2, children=[61], backend=60),
+                  ax(61, "listitem", parent=60, children=[62, 63], backend=61, level=1),
+                  ax(62, "StaticText", "Late fees: ", parent=61),
+                  ax(63, "StaticText", "$45 for payments over 30 days late; $90 over 60 days.", parent=61)]
+        return nodes
+
+    def test_a_data_tables_row_is_one_line_its_cells_in_order(self):
+        content, refs = render_ax(self.fee_table())
+        self.assertEqual(content.splitlines(), [
+            "Club fees for the coming season are below.",
+            "Membership | Solo | Family; Household | Seniors",
+            "Season 2025 rate | $1,210 | $2,420 | $1,815",
+            "Season 2026 rate | $1,240 | $2,480 | $1,860",
+            "Late fees: $45 for payments over 30 days late; $90 over 60 days."])
+        self.assertEqual(refs, {})
+
+    def test_a_layout_table_and_rows_with_controls_keep_their_lines(self):
+        nodes = [ax(1, "RootWebArea", "Page", children=[2, 10, 20], backend=1),
+                 # A table only placing things: Chrome names its parts LayoutTable*, not table, row and cell.
+                 ax(2, "LayoutTable", parent=1, children=[3], backend=2),
+                 ax(3, "LayoutTableRow", parent=2, children=[4, 5], backend=3),
+                 ax(4, "LayoutTableCell", "Left side", parent=3, children=[6], backend=4),
+                 ax(5, "LayoutTableCell", "Right side", parent=3, children=[7], backend=5),
+                 ax(6, "StaticText", "Left side", parent=4), ax(7, "StaticText", "Right side", parent=5),
+                 # A row with a link in it: the link keeps its number and line.
+                 ax(10, "table", parent=1, children=[11], backend=10),
+                 ax(11, "row", parent=10, children=[12, 13], backend=11),
+                 ax(12, "cell", "Alpha", parent=11, children=[14], backend=12),
+                 ax(13, "cell", "alpha site", parent=11, children=[15], backend=13),
+                 ax(14, "StaticText", "Alpha", parent=12),
+                 ax(15, "link", "alpha site", parent=13, children=[16], backend=15, url="https://a.example/"),
+                 ax(16, "StaticText", "alpha site", parent=15),
+                 # An empty cell keeps its place.
+                 ax(20, "table", parent=1, children=[21], backend=20),
+                 ax(21, "row", parent=20, children=[22, 23, 24], backend=21),
+                 ax(22, "rowheader", "Entry", parent=21, children=[25], backend=22),
+                 ax(23, "cell", parent=21, backend=23),
+                 ax(24, "cell", "$3", parent=21, children=[26], backend=24),
+                 ax(25, "StaticText", "Entry", parent=22), ax(26, "StaticText", "$3", parent=24)]
+        content, refs = render_ax(nodes, "https://page.example/")
+        lines = content.splitlines()
+        self.assertEqual(lines[:2], ["Left side", "Right side"])
+        self.assertIn('[1] link "alpha site" -> https://a.example/', lines)
+        self.assertEqual(refs[1]["backend"], 15)
+        self.assertEqual(lines[-1], "Entry | – | $3")
+        # A row the page made clickable is numbered as a control instead.
+        clicked, _ = render_ax(nodes, "https://page.example/", clickable={21})
+        self.assertIn('[2] button "Entry $3"', clicked)
 
     def long_page(self):
         """A page with a long menu, then its main content (a heading and 80 paragraphs), then a button."""
