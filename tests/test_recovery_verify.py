@@ -135,6 +135,51 @@ class VerifyUnitTests(unittest.TestCase):
                        "Die anderen Tage sind Ruhetage, und am Sonntag ist eine Pause mit einem Spaziergang. " * 2)
         self.assertEqual(verify.build_repair_prompt(german, german_plan, [], read_pages=False), ("", False))
 
+    def test_an_answer_mostly_in_english_is_not_taken_for_the_request_language(self):
+        # A Portuguese request got an English answer with a few Portuguese words (place names, "mesmo site").
+        request = ("Quero ir de ônibus de Vila Nova até Porto Alto na sexta-feira de manhã. Me passa três opções com "
+                   "horário, empresa, preço e link para cada uma.")
+        english = ("Three buses that morning, all on [Rodo A](https://rodo.example/x):\n\n"
+                   "- 07:00 → 13:00, R$ 99,90 (Terminal da Lapa) — mesmo site\n"
+                   "- 08:00 → 14:00, R$ 109,90 (Praça da Sé, \"MUITO POPULAR\") — mesmo site\n\n"
+                   "The 07:00 is the cheapest; the 08:00 arrives at the other terminal for only R$ 10 more. Note: "
+                   "prices are per person and subject to availability on the page.")
+        self.assertIn("Portuguese", verify.build_repair_prompt(request, english, [], read_pages=False)[0])
+        portuguese = ("Três ônibus de manhã, todos na [Rodo A](https://rodo.example/x):\n\n"
+                      "- 07:00 → 13:00, R$ 99,90 (Terminal da Lapa)\n- 08:00 → 14:00, R$ 109,90\n\n"
+                      "O das 07:00 é o mais barato.")
+        self.assertNotIn("Portuguese", verify.build_repair_prompt(request, portuguese, [], read_pages=False)[0])
+        # A German table, then a paragraph in English: half the reply is not in the language asked.
+        german = verify.LANG_CHECKS[0][2]
+        table = ("| Woche | Mo | Mi | Sa |\n|---|---|---|---|\n| 1 | 2 km | 3 km | 4 km |\n| 2 | 3 km | 3 km | 5 km |\n\n"
+                 "Die Ruhetage sind Di, Do und So, und am Sonntag ist eine Pause.")
+        self.assertTrue(german(table))
+        self.assertFalse(german(table + "\n\nMake sure you warm up before each run and stop if anything hurts. If "
+                                        "you feel tired, repeat the week before moving on to the next one."))
+
+    def test_an_answer_in_the_language_with_english_names_and_titles_still_passes(self):
+        # A needless rewrite costs a model turn: product and brand names, quoted or bold English titles, links and
+        # a table of figures are not English prose.
+        german, french, spanish = (verify.LANG_CHECKS[i][2] for i in range(3))
+        self.assertTrue(german("Der Nordwind \"SoundCore Life Q30 Wireless Noise Cancelling\" kostet 79 € bei "
+                               "[Shop A for the best deals](https://a.example/p/1). Der Brightline Pro Max Ultra liegt "
+                               "bei 99 €, beide mit USB-C und Bluetooth 5.3."))
+        self.assertTrue(german("Drei Serien, die im März auf Streamly laufen:\n\n"
+                               "1. **The Last of the Harbour Lights** – Staffel 2 ab dem 4. März\n"
+                               "2. **Into the Quiet Valley** – neue Folgen jeden Freitag\n"
+                               "3. **A Song for the North** – die ganze Staffel am 20. März\n\n"
+                               "Mein Tipp ist die erste, weil sie die besten Kritiken hat."))
+        self.assertTrue(german("Auf [shop.example](https://shop.example/) habe ich drei Verbindungen von Nordstadt "
+                               "nach Südheim gefunden – alle ohne Umstieg, mit einem Preis ab 56,99 € für die 2. Klasse."))
+        self.assertTrue(german("| Abfahrt | Ankunft | Preis |\n|---|---|---|\n| 08:36 | 12:37 | 56,99 € |\n"
+                               "| 09:10 | 13:02 | 39,99 € |\n\nAlle Preise gelten pro Person, ohne Rabattkarte."))
+        self.assertTrue(french("Le livre « The Name of the Wind » coûte 9,90 € chez [Librairie A](https://a.example/b)."
+                               " C'est le moins cher des trois, et il est livré en deux jours."))
+        self.assertTrue(spanish("El tren Rápido sale a las 07:30 y llega a las 10:15; el precio es de 29 €. Bluewing "
+                                "Business Class cuesta 45 € con salida a las 08:00."))
+        self.assertTrue(german("Ich konnte die Seite nicht öffnen."))
+        self.assertFalse(german("Here are three machines under 500 €: Machine A, B, C. I recommend A."))
+
     def test_a_partial_answer_is_still_asked_for_the_request_language(self):
         request = "Compare o preço do iPhone 16 de 128 GB na Amazon e no Mercado Livre. Diga qual é mais barato."
         english = "Amazon has it at R$4.776,67. I couldn't open the Mercado Livre price without logging in."
