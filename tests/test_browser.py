@@ -398,6 +398,31 @@ class RenderTests(unittest.TestCase):
         content, _ = render_ax(nodes)
         self.assertEqual(content.splitlines(), ["SpiceJet", "INR9,995"])
 
+    def test_calendar_days_drawn_as_grid_cells_are_numbered(self):
+        # Day buttons given the grid cell role were read as text with no number, and the model guessed one.
+        nodes = [ax(1, "RootWebArea", "Trains", children=[2, 3], backend=1),
+                 ax(2, "button", "Next month", parent=1, backend=20),
+                 ax(3, "grid", parent=1, children=[11, 4, 7, 8, 10], backend=3),
+                 ax(11, "StaticText", "March 2031", parent=3),
+                 ax(4, "gridcell", "Choose Friday, March 14, 2031, from 25 EUR", parent=3, children=[5], backend=40,
+                    focusable=True),
+                 ax(5, "generic", parent=4, children=[6], backend=41),
+                 ax(6, "StaticText", "14", parent=5),
+                 ax(7, "gridcell", "Choose Saturday, March 1, 2031", parent=3, backend=70, focusable=True,
+                    disabled=True),
+                 # A cell that holds its own button: the button is the number to click.
+                 ax(8, "gridcell", "15", parent=3, children=[9], backend=80, focusable=True),
+                 ax(9, "button", "15", parent=8, backend=90),
+                 # A table's cell that is not focusable is text, as before.
+                 ax(10, "gridcell", "Fares from 25 EUR", parent=3, backend=100)]
+        content, refs = render_ax(nodes)
+        self.assertEqual(content.splitlines(), [
+            '[1] button "Next month"', "March 2031",
+            '[2] gridcell "Choose Friday, March 14, 2031, from 25 EUR"',
+            '[3] gridcell "Choose Saturday, March 1, 2031" disabled',
+            "15", '[4] button "15"', "Fares from 25 EUR"])
+        self.assertEqual(refs[2]["backend"], 40)
+
     def test_numbers_stay_with_their_elements(self):
         numbers = {"next": 1, "ids": {}}
         render_ax(SHOP_AX, "https://shop.example/", numbers=numbers)

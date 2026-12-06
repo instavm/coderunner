@@ -410,6 +410,14 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
             ref = number(node["backendDOMNodeId"], drawn, text)
             refs[ref]["drawn"] = True
             emit(_element_line(ref, drawn, text, node, {}, page_url, False), text)   # its text is its name
+        elif role == "gridcell" and node.get("backendDOMNodeId") and _picked_cell(by_id, node) and \
+                (text := name or _subtree_text(by_id, node_id, DRAWN_TEXT)):
+            flush()
+            props = {p.get("name"): ax_value(p.get("value")) for p in node.get("properties", [])}
+            text = text[:DRAWN_NAME * 2]
+            ref = number(node["backendDOMNodeId"], role, text)
+            emit(_element_line(ref, role, text, node, props, page_url, False), text)
+            descend(node_id, text)
         elif role in INLINE:
             descend(block, covered)
         elif role in REGIONS:
@@ -426,6 +434,17 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
             descend(node_id, covered)
     flush()
     return "\n".join(lines), refs
+
+
+def _picked_cell(by_id: dict, node: dict) -> bool:
+    """A grid cell that is itself the control: focusable, with no link or button inside to number instead. A
+    travel site's calendar days are buttons given the grid cell role ("Choose Friday, January 15"); read as text
+    with no number, the model guessed numbers for them (2 of 20 unknown-number failures in a day's runs)."""
+    if node.get("ignored"):
+        return False
+    focusable = any(p.get("name") == "focusable" and ax_value(p.get("value")) in (True, "true")
+                    for p in node.get("properties", []))
+    return focusable and not _count_controls(by_id, node["nodeId"])
 
 
 def _count_controls(by_id: dict, root: str) -> int:
