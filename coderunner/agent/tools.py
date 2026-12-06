@@ -81,6 +81,23 @@ def progress_line(content: str | None, said: list[str]) -> str:
     return text
 
 
+# Arguments that are secrets: the model keeps them in its own conversation (a call sent again needs them), but the
+# app's task events and the trace show them masked, and the audit log scrubs them by name (core.audit).
+SECRET_ARGUMENTS = frozenset({"password"})
+
+
+def shown_arguments(arguments: Any) -> Any:
+    """A call's arguments as they are shown and kept outside the model's conversation: secrets masked."""
+    try:
+        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (TypeError, ValueError):
+        return arguments
+    if not isinstance(parsed, dict) or not SECRET_ARGUMENTS & set(parsed):
+        return arguments
+    masked = {key: "[hidden]" if key in SECRET_ARGUMENTS and value else value for key, value in parsed.items()}
+    return json.dumps(masked, ensure_ascii=False) if isinstance(arguments, str) else masked
+
+
 # The tools that only read: run again after a restart that came while they ran. browser_open loads a page in a
 # new tab (the browser has moved on anyway); the run's own steps change nothing outside it.
 REPLAY_SAFE = frozenset({"browser_open", "browser_search", "browser_snapshot", "browser_list", "browser_find",
@@ -998,11 +1015,28 @@ def schedule_tools(svc) -> list[Tool]:
 
 # ---- the owner's files ---------------------------------------------------
 
+
+
+async def password_for(svc, args: dict, path, ctx) -> str:
+    """The password for this protected file, or "". It is the one the model passes, which the owner gave it in
+    the request. A store of the owner's file passwords or a prompt that asks the owner can answer here instead,
+    so the password never reaches the model."""
+    return str(args.get("password") or "")
+
+
+def locked_line(name: str, wrong: bool) -> str:
+    """What a file that stayed locked tells the model: which way, and what to do."""
+    if wrong:
+        return f"The password given does not open {name}. Tell the owner and ask for the right one; do not guess."
+    return f"{name} is password-protected. Ask the owner for its password (do not guess), then pass it as password."
+
+
 def file_tools(svc) -> list[Tool]:
     """Search and use files in the folders the owner shared: text, code, documents, images, audio, video; and the
     owner's Mail, Messages, Notes and Calendar entries where those sources are indexed."""
     import base64
     from ..files import kind_of
+    from ..files.extract import Locked
     from ..files.sources import CONNECTOR_SOURCES, SOURCE_OF_KIND, is_source_path
     files = svc.files
 
@@ -1083,7 +1117,12 @@ def file_tools(svc) -> list[Tool]:
         if source:
             return await read_entry(str(args["path"]), source, ctx)
         path = await open_file(args, ctx, "Read")
-        lines = (await files.media.text(path)).splitlines()
+        password = await password_for(svc, args, path, ctx)
+        try:
+            lines = (await files.media.text(path, password=password)).splitlines()
+        except Locked as exc:
+            # Not an error: the calls after it in the same reply (the other statements) still run.
+            return locked_line(path.name, exc.wrong)
         start = max(1, int(args.get("start_line", 1)))
         count = max(1, min(int(args.get("lines", 400)), 2000))
         end = min(start - 1 + count, len(lines))
@@ -1142,8 +1181,8 @@ def file_tools(svc) -> list[Tool]:
              " An empty query lists recent files. Returns paths; then use file_read, file_view or file_listen.",
              _params({"query": STR, "kind": kinds, "limit": INT}, ["query"]), search, untrusted=True),
         Tool("file_read", "Read a text, code or document file (PDF, Word, RTF) from the shared folders, or an indexed "
-             "mail, message, note or event by its address.",
-             _params({"path": STR, "start_line": INT, "lines": INT}, ["path"]), read, untrusted=True),
+             "mail, message, note or event by its address. password: the one the owner gave for that file.",
+             _params({"path": STR, "start_line": INT, "lines": INT, "password": STR}, ["path"]), read, untrusted=True),
         Tool("file_view", "Look at an image, or a video frame at `at` seconds, from the shared folders, or a "
              "picture you made in your VM (/workspace).",
              _params({"path": STR, "at": {"type": "number"}}, ["path"]), view, untrusted=True),
