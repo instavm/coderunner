@@ -2027,6 +2027,7 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
         port = str(self.server.server_port).encode()
         body = FIXTURE.replace(b"PORT", port) if self.path == "/" else DRAWN if self.path == "/drawn" else \
             CONTROLS if self.path == "/controls" else LISTING if self.path == "/list" else \
+            RESULTS if self.path == "/results" else \
             WORDLESS if self.path == "/boxes" else FETCHING if self.path == "/fetching" else \
             SUPPORT if self.path == "/support" else \
             b"<title>Next</title><h2>Second page</h2>"
@@ -2099,6 +2100,27 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["ref"], link)                    # the item's link, by the number the page text gives it
         later = await self.broker.items(start=3)
         self.assertEqual([i["href"].rsplit("/", 1)[1] for i in later["items"]], ["4", "5"])
+
+    async def test_a_search_results_link_is_its_titles_and_shows_where_it_leads(self):
+        opened = await self.broker.navigate(self.base + "/results")
+        self.assertTrue(opened["ok"], opened)
+        listed = await self.broker.items()
+        self.assertEqual(listed["total"], 4)
+        refs = self.broker._refs[self.broker._active]
+        for item, title, address in zip(listed["items"], ("Weather Radar | Radar One", "Rain Maps",
+                                                          "2026 Tide Tables for the Coast", "Forecast Radar"),
+                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar")):
+            with self.subTest(title=title):
+                # The title's link, not the site link before it or the thumbnail's image search; clicked, the page's
+                # own link (the engine's redirect) is followed, as it was.
+                self.assertEqual(refs[item["ref"]]["name"], title)
+                self.assertTrue(refs[item["ref"]]["url"].startswith("https://www.bing.com/ck/a?"))
+                self.assertEqual(link_target(item["href"]), address)
+        # The page text shows each result's address, whole, on its links.
+        snapshot = await self.broker.snapshot()
+        self.assertIn(f'link "2026 Tide Tables for the Coast" -> {TIDES}', snapshot["content"])
+        self.assertIn("/images/search?…", snapshot["content"])                # the thumbnail is still there to click
+        self.assertNotIn("/ck/a", snapshot["content"])
 
     async def test_what_a_screenshot_model_does_besides_clicking(self):
         opened = await self.broker.navigate(self.base + "/controls")

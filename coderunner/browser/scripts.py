@@ -203,12 +203,18 @@ LIST_JS = r"""function(start, count, limit) {
     }
   }
   if (!best) return {total: 0, items: [], links: []};
-  // An item's link is its first one that is shown and read out: a product's picture link is often hidden from
-  // screen readers (Amazon), and so has no number in the page text.
+  // An item's link is one that is shown and read out (a product's picture link is often hidden from screen
+  // readers, Amazon, and so has no number in the page text): its title's link, in or around its heading, else
+  // its first link that does not go back into the site's own image or video search. A search result's thumbnail
+  // comes before its title in some results, and its image-search link was shown and clicked for the result.
   const read = a => !a.closest('[aria-hidden="true"]') && boxed(a);
+  const heading = 'h1,h2,h3,h4,h5,h6,[role="heading"]';
+  const titled = (a, e) => { const h = a.closest(heading); return (h && e.contains(h)) || a.querySelector(heading); };
+  const pictures = a => a.origin === location.origin && /^\/(images|videos)(\/|$)/i.test(a.pathname);
   const shown = best.slice(start, start + count);
   const all = shown.map(e => (e.matches('a[href]') ? [e] : []).concat(Array.from(e.querySelectorAll('a[href]'))));
-  const links = all.map(found => found.find(read) || null);
+  const links = all.map((found, i) => found.find(a => read(a) && titled(a, shown[i]))
+                                      || found.find(a => read(a) && !pictures(a)) || found.find(read) || null);
   const items = shown.map((e, i) => ({text: clean(e.innerText || e.textContent).slice(0, limit),
                                       href: (links[i] || all[i][0] || {}).href || ''}));
   return {total: best.length, items, links};      // the links themselves, for the numbers the page text gives them
