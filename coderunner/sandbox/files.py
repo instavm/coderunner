@@ -7,6 +7,8 @@ to show one a command made. Everything runs in the sandbox: nothing here touches
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 
 SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
@@ -16,6 +18,11 @@ READ_MOST = 400_000             # characters the Code tab reads of a file a comm
 CHANGED_MOST = 40               # files a command made or changed that are named to the app
 SKIP_DIRS = ("node_modules", ".git", "__pycache__", ".venv", "venv", ".cache", ".next")
 IMAGE_SIDE = 1600
+# Copies of the owner's files for code to work on (agent.tools files_copy), a folder per conversation, removed with
+# the conversation (server.tasks) as the files the owner attached are. Never in the outputs folder, which the owner
+# opens and the Mac shares with the VM: an unlocked statement must not be left there.
+COPIES = "/tmp/owner-files"
+PUT_CHUNK = 4 << 20             # bytes of a file sent to the sandbox in one call
 
 # Run in the kernel as one function, so nothing it names is left behind there.
 SCRIPT = r'''
@@ -54,6 +61,15 @@ def _coderunner_file(a):
                 if seen > 20000:
                     break
             return {"now": now, "paths": sorted(found)[:a["most"]], "more": max(0, len(found) - a["most"])}
+        elif a["op"] == "put":
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "ab" if a.get("append") else "wb") as f:
+                f.write(base64.b64decode(a["data"]))
+            return {"size": p.stat().st_size}
+        elif a["op"] == "forget":
+            import shutil
+            shutil.rmtree(p, ignore_errors=True)
+            return {"gone": not p.exists()}
         elif a["op"] == "image":
             from PIL import Image
             with Image.open(p) as image:
@@ -117,6 +133,27 @@ async def run(sandbox, op: str, **args) -> dict:
         return json.loads(stdout.rsplit(MARK, 1)[1].strip().splitlines()[0])
     except (ValueError, IndexError):
         return {"error": "other", "detail": "the sandbox's answer could not be read"}
+
+
+def copies_dir(conversation: str) -> str:
+    """Where a conversation's copies of the owner's files are in the sandbox."""
+    return f"{COPIES}/{hashlib.sha256(str(conversation).encode()).hexdigest()[:12]}"
+
+
+async def put(sandbox, path: str, data: bytes) -> dict:
+    """Write bytes to a file in the sandbox, in pieces of PUT_CHUNK. Raises what the sandbox client raises."""
+    found: dict = {}
+    for start in range(0, max(len(data), 1), PUT_CHUNK):
+        found = await run(sandbox, "put", path=path, data=base64.b64encode(data[start:start + PUT_CHUNK]).decode(),
+                          append=start > 0)
+        if found.get("error"):
+            break
+    return found
+
+
+async def forget_copies(sandbox, conversation: str) -> dict:
+    """Remove a conversation's copies of the owner's files from the sandbox."""
+    return await run(sandbox, "forget", path=copies_dir(conversation))
 
 
 def problem(path: str, found: dict) -> str:

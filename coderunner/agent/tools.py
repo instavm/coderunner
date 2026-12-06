@@ -22,7 +22,7 @@ import httpx
 
 from ..browser.broker import KEYS
 from .driver import SEARCH
-from ..safety.policy import Action
+from ..safety.policy import Action, asks_owner_to_type
 from ..sandbox.client import ShellUnsupported
 
 if TYPE_CHECKING:
@@ -79,6 +79,23 @@ def progress_line(content: str | None, said: list[str]) -> str:
     if not text or len(text) > 400 or PLUMBING.search(text) or text in said[-3:]:
         return ""
     return text
+
+
+# Arguments that are secrets: the model keeps them in its own conversation (a call sent again needs them), but the
+# app's task events and the trace show them masked, and the audit log scrubs them by name (core.audit).
+SECRET_ARGUMENTS = frozenset({"password"})
+
+
+def shown_arguments(arguments: Any) -> Any:
+    """A call's arguments as they are shown and kept outside the model's conversation: secrets masked."""
+    try:
+        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (TypeError, ValueError):
+        return arguments
+    if not isinstance(parsed, dict) or not SECRET_ARGUMENTS & set(parsed):
+        return arguments
+    masked = {key: "[hidden]" if key in SECRET_ARGUMENTS and value else value for key, value in parsed.items()}
+    return json.dumps(masked, ensure_ascii=False) if isinstance(arguments, str) else masked
 
 
 # The tools that only read: run again after a restart that came while they ran. browser_open loads a page in a
@@ -998,11 +1015,123 @@ def schedule_tools(svc) -> list[Tool]:
 
 # ---- the owner's files ---------------------------------------------------
 
+MAX_COPIES = 20                 # files one files_copy call puts in the sandbox
+MAX_COPY_BYTES = 100 << 20      # and their size together
+DATA_SUFFIXES = {".pdf", ".csv", ".tsv", ".xlsx", ".xls", ".numbers", ".json"}
+COPY_HINT = "\n[Several files to add up: files_copy puts them in your VM, to compute there.]"
+
+
+PASSWORD_TRIES = 3              # passwords the owner may type on one card before the file is left locked
+
+
+async def password_for(svc, args: dict, path, ctx, attempt: Callable[[str], Awaitable[Any]]) -> Any:
+    """Open a protected file: attempt(password) runs with one password after another until one opens the file,
+    and its result is returned. The password the call carries (the owner typed it in the request) is the only one
+    tried when there is one. Without it: none at all (a PDF locked only against changes opens so); one that opened
+    another file of the same folder in this conversation; one the owner keeps for the file or its folder; and one
+    the owner types on a card in the app, up to PASSWORD_TRIES times. Raises Locked when none opens it, asked when
+    the owner was asked. Only a password the model passed itself has ever been in its conversation: the others
+    stay in this function, the card's approval (Policy.secret) and the Keychain."""
+    from ..files.extract import Locked
+    from ..safety import file_passwords
+    recent, conversation = file_passwords.RECENT, str(getattr(ctx, "conversation", "") or "")
+    given = str(args.get("password") or "")
+    if given:
+        result = await attempt(given)
+        recent.note(conversation, path, given)
+        return result
+    try:
+        return await attempt("")
+    except Locked:
+        pass
+    tried = set()
+    known = recent.get(conversation, path)
+    if known:
+        try:
+            return await attempt(known)
+        except Locked:
+            tried.add(known)
+    owner = getattr(ctx, "origin_is_owner", True)
+    kept = getattr(svc, "kept_passwords", None) if owner else None
+    folder_failed = False               # a password kept for the folder does not open this one: kept for the file
+    for account, password in (await kept.find(path) if kept is not None else []):
+        if password not in tried:
+            try:
+                result = await attempt(password)
+            except Locked:
+                tried.add(password)
+            else:
+                recent.note(conversation, path, password)
+                return result
+        if account == file_passwords.file_account(path):
+            await kept.drop(account)                # it stopped opening its file: the owner is asked again
+        else:
+            folder_failed = True                    # other files of the folder may still open with it
+    # Asked once a folder in a task: a decline is not asked again for each of the folder's other statements.
+    declined = getattr(ctx, "_passwords_declined", None)
+    if declined is None:
+        declined = ctx._passwords_declined = set()
+    folder = file_passwords.folder_account(path)
+    if folder in declined or not owner or not asks_owner_to_type(str(getattr(ctx, "origin", ""))):
+        raise Locked("the PDF is password protected", asked=folder in declined)
+    started = time.monotonic()
+    asked = Action("files.password", str(path), f"Password for {path.name}",
+                   {"name": path.name, "folder": str(path.parent)}, tainted=getattr(ctx, "tainted", False))
+    approval = await svc.policy.ask_secret(asked, origin=ctx.origin)
+    if approval is None:                # an owner rule says never to ask
+        raise Locked("the PDF is password protected")
+    ended = False
+    try:
+        for tries in range(1, PASSWORD_TRIES + 1):
+            answer = await svc.policy.secret(approval.id)
+            if answer is None:
+                ended = True
+                declined.add(folder)
+                raise Locked("the owner did not give the password", asked=True)
+            password, remember = answer
+            try:
+                result = await attempt(password)
+            except Locked:
+                if tries < PASSWORD_TRIES:
+                    svc.policy.again(approval.id, tries)
+                    continue
+                svc.policy.settle(approval.id, opened=False)
+                ended = True
+                declined.add(folder)
+                raise Locked("the passwords the owner gave do not open it", wrong=True, asked=True) from None
+            svc.policy.settle(approval.id, opened=True)
+            ended = True
+            recent.note(conversation, path, password)
+            if remember and kept is not None:
+                await kept.keep(path, password, folder=not folder_failed)
+            return result
+    finally:
+        if not ended:
+            svc.policy.close(approval.id)
+        if callable(getattr(ctx, "pause", None)):
+            ctx.pause(time.monotonic() - started)       # the owner's time at the card is not the task's
+    raise Locked("the PDF is password protected", asked=True)       # not reached: the loop returns or raises
+
+
+def locked_line(name: str, wrong: bool, asked: bool = False) -> str:
+    """What a file that stayed locked tells the model: which way, and what to do."""
+    if asked:
+        if wrong:
+            return f"The passwords the owner typed do not open {name}. Say so; do not guess."
+        return f"{name} is password-protected; the owner was asked and did not give one. Say so; do not guess."
+    if wrong:
+        return f"The password given does not open {name}. Tell the owner and ask for the right one; do not guess."
+    return f"{name} is password-protected. Ask the owner for its password (do not guess), then pass it as password."
+
+
 def file_tools(svc) -> list[Tool]:
     """Search and use files in the folders the owner shared: text, code, documents, images, audio, video; and the
     owner's Mail, Messages, Notes and Calendar entries where those sources are indexed."""
     import base64
+    import itertools
+    import pathlib
     from ..files import kind_of
+    from ..files.extract import Locked, encrypted
     from ..files.sources import CONNECTOR_SOURCES, SOURCE_OF_KIND, is_source_path
     files = svc.files
 
@@ -1083,11 +1212,108 @@ def file_tools(svc) -> list[Tool]:
         if source:
             return await read_entry(str(args["path"]), source, ctx)
         path = await open_file(args, ctx, "Read")
-        lines = (await files.media.text(path)).splitlines()
+        try:
+            if path.suffix.lower() == ".pdf" and encrypted(path):
+                text = await password_for(svc, args, path, ctx, lambda password: files.media.text(path, password))
+            else:
+                text = await files.media.text(path, password=str(args.get("password") or ""))
+        except Locked as exc:
+            # Not an error: the calls after it in the same reply (the other statements) still run.
+            return locked_line(path.name, exc.wrong, exc.asked)
+        lines = text.splitlines()
         start = max(1, int(args.get("start_line", 1)))
         count = max(1, min(int(args.get("lines", 400)), 2000))
         end = min(start - 1 + count, len(lines))
-        return f"{path} (lines {start}-{end} of {len(lines)}):\n" + "\n".join(lines[start - 1:end])
+        hint = ""
+        if path.suffix.lower() in DATA_SUFFIXES and getattr(svc, "sandbox", None) is not None:
+            # The second data file read in a task: totals over several were added up in the model's head, or its
+            # figures typed again into run_python. Said once.
+            read = getattr(ctx, "_data_files", 0) + 1
+            ctx._data_files = read
+            hint = COPY_HINT if read == 2 else ""
+        return f"{path} (lines {start}-{end} of {len(lines)}):\n" + "\n".join(lines[start - 1:end]) + hint
+
+    async def copy(args, ctx):
+        """Copies of shared files in the sandbox, for code to work on: a locked PDF as a copy that opens without
+        its password (its text where no such copy can be made), the folder named after the conversation."""
+        import tempfile
+        from ..sandbox import files as sandbox_files
+        wanted = args.get("paths") or []
+        wanted = [str(item).strip() for item in ([wanted] if isinstance(wanted, str) else wanted) if str(item).strip()]
+        if not wanted:
+            return "Error: paths is empty; give the files or folders to copy."
+        chosen, notes = [], []
+        for item in wanted:
+            folder = pathlib.Path(os.path.expanduser(item)).resolve()
+            if folder.is_dir() and any(root == folder or root in folder.parents for root in files.roots()):
+                # A folder's own files (not its subfolders), each checked as one named alone is.
+                for child in sorted(folder.iterdir()):
+                    if child.is_file() and not child.name.startswith("."):
+                        with contextlib.suppress(Exception):
+                            chosen.append(await open_file({"path": str(child)}, ctx, "Copy"))
+                continue
+            try:
+                chosen.append(await open_file({"path": item}, ctx, "Copy"))
+            except Exception as exc:
+                notes.append(f"{item}: {exc}")
+        if len(chosen) > MAX_COPIES:
+            notes.append(f"Only the first {MAX_COPIES} files were copied; copy the rest in another call.")
+            chosen = chosen[:MAX_COPIES]
+        target = sandbox_files.copies_dir(ctx.conversation)
+        copied, used, names, locked = [], 0, set(), False
+        for path in dict.fromkeys(chosen):
+            name, how = path.name, ""
+            if used + path.stat().st_size > MAX_COPY_BYTES:
+                notes.append(f"{path.name} was left out: one call copies up to {MAX_COPY_BYTES >> 20} MB.")
+                continue
+
+            async def unlocked(password: str, path=path) -> tuple[bytes, str, str]:
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        out = pathlib.Path(tmp) / "unlocked.pdf"
+                        await files.media.unlock(path, password, out)
+                        return out.read_bytes(), path.name, " (unlocked copy)"
+                except Locked:
+                    raise
+                except Exception:
+                    return ((await files.media.text(path, password=password)).encode(), path.name + ".txt",
+                            " (its text: no unlocked copy could be made here)")
+            try:
+                if path.suffix.lower() == ".pdf" and encrypted(path):
+                    data, name, how = await password_for(svc, args, path, ctx, unlocked)
+                else:
+                    data = path.read_bytes()
+            except Locked as exc:
+                notes.append(locked_line(path.name, exc.wrong, exc.asked))
+                locked = True
+                continue
+            except Exception as exc:
+                notes.append(f"{path.name} could not be read: {exc}")
+                continue
+            if used + len(data) > MAX_COPY_BYTES:
+                notes.append(f"{path.name} was left out: one call copies up to {MAX_COPY_BYTES >> 20} MB.")
+                continue
+            stem, dot, suffix = name.rpartition(".")
+            for n in itertools.count(2):
+                if name not in names:
+                    break
+                name = f"{stem} ({n}).{suffix}" if dot else f"{name} ({n})"
+            names.add(name)
+            where = f"{target}/{name}"
+            try:
+                found = await sandbox_files.put(svc.sandbox, where, data)
+            except (httpx.TransportError, OSError):
+                return SANDBOX_DOWN
+            if found.get("error"):
+                notes.append(f"{path.name}: {sandbox_files.problem(where, found)}")
+                continue
+            used += len(data)
+            copied.append(f"- {where}{how}")
+        if not copied:
+            # A locked file is not an error (as in file_read): the calls after it in the same reply still run.
+            return ("Nothing was copied. " if locked else "Error: nothing was copied. ") + " ".join(notes)
+        return ("Copied to your VM; work on them there with run_python or run_shell, and save a chart in "
+                "/app/uploads/outputs:\n" + "\n".join(copied + notes))
 
     async def view_own(path: str, ctx) -> str:
         """A picture the assistant made on its own computer (a screenshot of a page it built, a chart), read in
@@ -1142,14 +1368,17 @@ def file_tools(svc) -> list[Tool]:
              " An empty query lists recent files. Returns paths; then use file_read, file_view or file_listen.",
              _params({"query": STR, "kind": kinds, "limit": INT}, ["query"]), search, untrusted=True),
         Tool("file_read", "Read a text, code or document file (PDF, Word, RTF) from the shared folders, or an indexed "
-             "mail, message, note or event by its address.",
-             _params({"path": STR, "start_line": INT, "lines": INT}, ["path"]), read, untrusted=True),
+             "mail, message, note or event by its address. password: the one the owner gave for that file.",
+             _params({"path": STR, "start_line": INT, "lines": INT, "password": STR}, ["path"]), read, untrusted=True),
         Tool("file_view", "Look at an image, or a video frame at `at` seconds, from the shared folders, or a "
              "picture you made in your VM (/workspace).",
              _params({"path": STR, "at": {"type": "number"}}, ["path"]), view, untrusted=True),
         Tool("file_listen", "Transcribe the speech in an audio or video file from the shared folders.",
              _params({"path": STR}, ["path"]), listen, untrusted=True),
-    ]
+    ] + ([Tool("files_copy", "Copy files or folders from the shared folders into your VM, for code to add up, tabulate "
+               "or chart. password: the one the owner gave for protected PDFs; the copies need none.",
+               _params({"paths": {"type": "array", "items": STR}, "password": STR}, ["paths"]), copy, untrusted=True,
+               replay_safe=True)] if getattr(svc, "sandbox", None) is not None else [])
 
 
 # ---- connectors and channels --------------------------------------------

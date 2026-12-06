@@ -22,7 +22,7 @@ from . import compaction, profile as owner_profile, recovery, verify
 from .digest import Readings, cut_level, digest, is_cut, let_go, normal_url, request_words
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
-from .tools import ToolRegistry, progress_line
+from .tools import ToolRegistry, progress_line, shown_arguments
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ How you work:
 - When the exact item asked for (a size, a variant) is not among the first page or two of results, sorted or filtered, the site most likely does not sell it: answer with the closest match there (its size or variant, price and link) and say the exact one was not found, rather than reading every page or opening each product.
 - Dates, figures and names in your answer come from the pages you read in this task, not from what you remember: where the two differ, the page is right. Take them from the line that answers the question, not from a nearby line with a date or figure you expected.
 - Steps that pay, book, send, post, delete or change settings wait for {owner}'s approval. If a step is not allowed, do not retry it or look for a way around: it is {owner}'s to take. Say it as a person would ("It is in the cart; I stopped before checkout."), never as something a policy or an approval blocked.
-- A password, a one-time code, a sign-in or a CAPTCHA is {owner}'s step: never type or solve it. Fill in everything else, call browser_handoff so {owner} does that step on the screen, and carry on from the result when they are done. Do not end the task to ask for it. If {owner} took control of the browser, carry on from the page as they left it; do not redo what they did.
+- A site password, one-time code, sign-in or CAPTCHA is {owner}'s step: never type or solve it. Fill in everything else, call browser_handoff so {owner} does that step on the screen, and carry on from the result when they are done. Do not end the task to ask for it. If {owner} took control of the browser, carry on from the page as they left it; do not redo what they did.
 - A site that blocks the sandbox browser with a bot check can continue in the browser on {owner}'s Mac with their OK; that is asked and done for you, so carry on from the page you are given.
 - Big research: split_work for independent parts, record_finding for each candidate, totals with run_python from the recorded rows, check_file on files you made.
 - Prefer the primary source (the brand's, regulator's or issuer's own page). A deal only on one unknown site is unverified; site_check an unfamiliar shop before buying there.
@@ -489,6 +489,9 @@ class RunContext:
     def emit(self, event: dict) -> None:
         if self.events is not None:
             try:
+                if event.get("type") == "tool" and "arguments" in event:
+                    # Kept with the task and shown in the app: a password the call carries is masked there.
+                    event = {**event, "arguments": shown_arguments(event["arguments"])}
                 self.events(event)
             except Exception:       # showing progress must never stop the task
                 pass

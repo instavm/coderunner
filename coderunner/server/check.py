@@ -26,16 +26,18 @@ import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
+
+import httpx
 
 from ..agent.loop import HARD_STOP
 from ..core import paths
 from ..files import attached
 from ..models import sites as fixtures
 from ..models import tasks as sample
-from ..safety.policy import current_run
-from . import buildsuite, realworld
+from ..safety.policy import SECRET_KINDS, current_run
+from . import buildsuite, filesuite, realworld
 
 FIXTURES = pathlib.Path(sample.__file__).parent / "fixtures"
 SAMPLE = {task.name: task for task in sample.TASKS}
@@ -62,6 +64,8 @@ class Check:
 class Run:
     site: fixtures.Sites
     tools: list[str]                    # the tools the current task called, in order
+    before: dict = field(default_factory=dict)      # what a task that says how (its before()) noted as it started
+    started: float = 0.0                # when the current task was started (time.time())
 
 
 def _has(answer: str, *patterns: str) -> list[str]:
@@ -161,7 +165,7 @@ CHECKS = [
 
 
 SUITES = {"check": CHECKS, "real": realworld.EVERY, "research": realworld.RESEARCH, "world": realworld.WORLD,
-          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS}
+          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS, "files": filesuite.TASKS}
 WEB = ("real", "research", "world", "everyday")         # the sets run on real websites
 ANSWER_CHARS = 6000                 # of each answer kept in the result, to read one model's against another's
 REAL_STEPS = 60                     # a trip plan over several sites needs more steps than a day's ordinary task
@@ -204,6 +208,8 @@ class CheckJob:
         self._approvals: list[dict] = []    # and what each was, for the tasks on real sites
         self.suite = "check"
         self.minutes = 0                    # a time limit for every task of the run, instead of each one's own
+        self._current = None                # the task running now
+        self.api_transport = None           # how the owner's API is reached (httpx); tests put the app here
 
     def public(self) -> dict:
         return {"state": self.state, "suite": self.suite, "lines": self.lines[-KEEP:], "tasks": self.tasks,
@@ -213,7 +219,7 @@ class CheckJob:
                 "real": {"names": [{"name": t.name, "what": t.what, "long": t.long, "kind": t.kind} for t in realworld.EVERY],
                          "result": self.result if self.suite == "real" and self.result else last("real")},
                 "check": last("check"), "research": last("research"), "world": last("world"),
-                "everyday": last("everyday"), "build": last("build")}
+                "everyday": last("everyday"), "build": last("build"), "files": last("files")}
 
     @staticmethod
     async def _started(tasks, task_id: str):
@@ -235,8 +241,9 @@ class CheckJob:
     def start(self, names: list[str] | None = None, long: bool = False, suite: str = "check", minutes: int = 0) -> str:
         """Start a run; returns "" or why it was not started. suite "real": the tasks on real websites; "research":
         questions answered from several pages; "world": tasks abroad; "everyday": bookings stopped before they
-        commit, routines, and the owner's own file. minutes: one time limit for every task (to compare models of
-        different speeds on what they can do, not on how fast)."""
+        commit, routines, and the owner's own file; "build": programs made in the sandbox; "files": the owner's
+        statements and papers in a shared folder, opened and added up. minutes: one time limit for every task (to
+        compare models of different speeds on what they can do, not on how fast)."""
         if suite not in SUITES:
             return "There is no such set of checks."
         pool = SUITES[suite]
@@ -249,8 +256,8 @@ class CheckJob:
         unknown = [n for n in names or [] if n not in {c.name for c in pool}]
         if unknown:
             return f"No such check: {', '.join(unknown)}. There are: {', '.join(c.name for c in pool)}."
-        chosen = [c for c in pool if (c.name in names if names else long or suite in WEB or suite == "build"
-                                      or not c.long)]
+        chosen = [c for c in pool if (c.name in names if names else long or suite in WEB
+                                      or suite in ("build", "files") or not c.long)]
         self.state, self.lines, self.result, self.suite, self.minutes = "running", [], None, suite, max(0, int(minutes or 0))
         self.tasks = [{"name": c.name, "what": c.what, "kind": getattr(c, "kind", ""), "state": "waiting", "why": "",
                        "seconds": None, "steps": None,
@@ -317,6 +324,8 @@ class CheckJob:
             asking = str(getattr(current_run.get(), "conversation", ""))
             if approval.origin != "check" and not asking.startswith("app:check-"):
                 return
+            if approval.kind in SECRET_KINDS:
+                return                          # typed on the card through the owner's API (card), or not at all
             self._asked += 1
             allow = not PAYS.search(approval.summary.split("\n")[0])
             if self.suite in WEB:               # on real sites nothing that commits, signs in or hands over the screen
@@ -327,7 +336,19 @@ class CheckJob:
                 svc.policy.decide(approval.id, allow, scope="task" if approval.kind == "data.share" else "once",
                                   decided_by="check")
 
+        def card(approval):
+            # A task that asks the owner to type its file's password on the card: typed there, through the same
+            # API the app sends it with, once (a card that asks again after a wrong one is left to time out).
+            password = getattr(self._current, "card_password", "")
+            asking = str(getattr(current_run.get(), "conversation", ""))
+            if approval.kind not in SECRET_KINDS or not password or not asking.startswith("app:check-"):
+                return None
+            self._asked += 1
+            self._approvals.append({"kind": approval.kind, "summary": approval.summary[:600], "allowed": True})
+            return self._type_on_card(approval.id, password)
+
         svc.policy.add_listener(approve)
+        svc.policy.add_listener(card)
         steps_before = config.get("agent.max_steps", 30)
         # Site recipes (what worked on a site last time) are off for a check: each run measures a first visit, and
         # an earlier run's recipes would make a later one look faster than a new owner's first try would be.
@@ -352,6 +373,19 @@ class CheckJob:
                 if problem:
                     able["sandbox"] = problem
                 config.set("browser.allow", allow_before + buildsuite.hosts())
+            if self.suite == "files" and not able["search"]:
+                # The owner's papers in a Documents folder shared with file search, found there by the tasks.
+                staged = filesuite.stage(documents)
+                where = filesuite.prepare(getattr(self.daemon, "driver", None))
+                if where:
+                    self._say(where)
+                svc.files.add_root(str(documents))
+                shared = True
+                self._say("Getting the test papers into file search…")
+                if not await filesuite.indexed(svc.files, staged, INDEX_S):
+                    paused = str(getattr(svc.files, "paused", "") or "")
+                    able["search"] = (f"file search is paused: {paused}" if paused else
+                                      f"the test papers were not all indexed after {INDEX_S // 60} minutes")
             if "search" in needs and not able["search"]:
                 fixtures.write_documents(documents)
                 svc.files.add_root(str(documents))
@@ -379,11 +413,14 @@ class CheckJob:
         except Exception as exc:        # the report says so instead of the app waiting for ever
             self._say(f"The check itself failed: {type(exc).__name__}: {exc}")
         finally:
-            with contextlib.suppress(ValueError):
-                svc.policy._listeners.remove(approve)
+            for listener in (approve, card):
+                with contextlib.suppress(ValueError):
+                    svc.policy._listeners.remove(listener)
             config.set("browser.allow", allow_before)
             if self.suite == "build":
                 await buildsuite.tidy(svc)
+            if self.suite == "files":
+                filesuite.prepare(None)
             config.set("agent.max_steps", steps_before)
             config.set("agent.site_recipes", recipes_before)
             self._drop_routines()
@@ -453,6 +490,8 @@ class CheckJob:
                 yield path.read_bytes()
             ids.append((await attached.save(chunks(), name, 1 << 30))["id"])
         conversation = f"app:check-{check.name}-{secrets.token_hex(3)}"
+        run.before = check.before() if hasattr(check, "before") else {}     # the outputs folder, for what it makes
+        run.started, self._current = time.time(), check
         row.update(state="running", conversation=conversation)
         self._say(f"{check.name}: {check.what}…")
         start, since, self._asked, self._approvals = time.monotonic(), tasks.bus.latest(), 0, []
@@ -460,7 +499,8 @@ class CheckJob:
         limit = (LONG_S if check.long else realworld.LIMIT_S) if real else LONG_S if check.long else QUICK_S
         limit = self.minutes * 60 or limit
         # The task knows its limit, so it answers from what it has before then (and carries on after).
-        task = tasks.start(conversation, check.prompt if real else check.prompt(run), "check",
+        # A task can come as from the app (FileTask.origin), where the owner can be asked to type on a card.
+        task = tasks.start(conversation, check.prompt if real else check.prompt(run), getattr(check, "origin", "check"),
                            attachments=ids, time_limit=limit)
         late = False
         # A task that waits its turn (one the check stopped is still letting go of its slot) is waited for:
@@ -528,6 +568,14 @@ class CheckJob:
             passed, why = check.check(answer, run)
             if passed and check.tool and check.tool not in run.tools:
                 passed, why = False, f"answered without using {check.tool}"
+            password = getattr(check, "card_password", "")
+            if passed and password:
+                # The password typed on the card opened the files, and is kept nowhere the thread is.
+                kept = filesuite.secret_kept(self.daemon.svc, conversation, password, run.started)
+                if not any(a["kind"] in SECRET_KINDS for a in self._approvals):
+                    passed, why = False, "it never asked for the password on the card"
+                elif kept:
+                    passed, why = False, "the password typed on the card is kept in " + ", ".join(kept)
             return ("passed" if passed else "failed"), why, {}
         visited = [e.get("page") or e.get("url") or "" for e in events if e.get("type") == "shot" or
                    (e.get("type") == "activity" and e.get("ok") is not False
@@ -547,6 +595,19 @@ class CheckJob:
         if check.chose:
             figures["filled"] = [value[:60] for value in filled if value][:40]      # what the form was given
         return state, why, figures
+
+    async def _type_on_card(self, approval_id: str, password: str) -> None:
+        svc = self.daemon.svc
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{svc.config.get('gateway.admin_port')}",
+                                         transport=self.api_transport, timeout=30) as client:
+                answered = await client.post(f"/api/approvals/{approval_id}",
+                                             json={"allow": True, "password": password, "remember": False},
+                                             headers={"Authorization": f"Bearer {svc.admin_token()}"})
+            if answered.status_code != 200:
+                self._say(f"  the password card did not take the password: {answered.json().get('error', '')}")
+        except (httpx.HTTPError, ValueError) as exc:
+            self._say(f"  the password card could not be answered: {exc}")
 
     def _fields(self, check: Check, run: Run, state: str, why: str, figures: dict, answer: str, start: float) -> dict:
         fields = {"state": state, "why": why, "seconds": round(time.monotonic() - start), "steps": len(run.tools),

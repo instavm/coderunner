@@ -12,7 +12,8 @@ words for keyword search but gets no vector: in a large index such passages sit 
 from their parts or the preview they carry. Generated and minified code is left out, as code search engines do.
 
 Every conversion runs a local tool with the path as an argument (never shell text): ffmpeg, the macOS
-helper (Vision, PDFKit), textutil, unzip-free zip reading, or pdftotext where installed.
+helper (Vision, PDFKit), textutil, unzip-free zip reading, or pdftotext where installed. A password for a locked
+PDF goes to the helper (or qpdf) on its standard input: an argument would show in every process list.
 """
 
 from __future__ import annotations
@@ -76,6 +77,32 @@ class Piece:
     loc: float | None = None   # page number or second, to open the file at the match
     average_of: str | None = None  # instead of being embedded: the mean of the file's pieces whose part starts so
     copied: tuple | None = None    # (embedding blob, code blob) taken from a twin file's piece instead of embedding
+
+
+class Locked(RuntimeError):
+    """A password-protected PDF that did not open: no password was given (wrong False), or the one given is not
+    its password (wrong True). asked: the owner was asked for it on a card (agent.tools password_for)."""
+
+    def __init__(self, message: str, wrong: bool = False, asked: bool = False):
+        super().__init__(message)
+        self.wrong = wrong
+        self.asked = asked
+
+
+def encrypted(path: pathlib.Path) -> bool:
+    """Whether a PDF is encrypted: its trailer (or cross-reference stream, never itself encrypted) names an
+    /Encrypt dictionary. A plain PDF that only mentions the word is opened as an encrypted one would be, which
+    does no harm."""
+    word, tail = b"/Encrypt", b""
+    try:
+        with open(path, "rb") as handle:
+            while chunk := handle.read(1 << 20):
+                if word in tail + chunk:
+                    return True
+                tail = chunk[-len(word):]
+    except OSError:
+        return False
+    return False
 
 
 class Skipped(Exception):
@@ -188,6 +215,7 @@ class Media:
         self.sips = shutil.which("sips")
         self.textutil = shutil.which("textutil")
         self.pdftotext = shutil.which("pdftotext")
+        self.qpdf = shutil.which("qpdf")        # opens a locked PDF where the macOS helper does not run
         self._helper: str | None | bool = False      # False: not looked for yet
         self._ocr: asyncio.subprocess.Process | None = None
         self._ocr_lock = asyncio.Lock()
@@ -197,11 +225,13 @@ class Media:
             self._helper = await native.ensure(HELPER_SOURCE, "files-helper")
         return self._helper or None
 
-    async def _run(self, *argv: str, timeout: float = 120) -> bytes:
-        proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
+    async def _run(self, *argv: str, timeout: float = 120, given: bytes | None = None) -> bytes:
+        """A tool's output; `given` is written to its standard input (a password: never an argument)."""
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL if given is None else asyncio.subprocess.PIPE)
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
+            out, err = await asyncio.wait_for(proc.communicate(given), timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -212,25 +242,76 @@ class Media:
 
     # ---- text ----------------------------------------------------------------
 
-    async def pages(self, path: pathlib.Path, read_scans: bool = True) -> list[str]:
-        """The text of each page of a PDF; scanned pages are read with OCR where the macOS helper runs."""
+    @staticmethod
+    def _answer(raw: bytes) -> dict:
+        """The helper's reply, Locked when it says the PDF stayed locked."""
+        out = json.loads(raw or b"{}")
+        if "error" in out:
+            if out.get("locked"):
+                raise Locked(out["error"], wrong=out["locked"] == "wrong password")
+            raise RuntimeError(out["error"])
+        return out
+
+    async def pages(self, path: pathlib.Path, read_scans: bool = True, password: str = "") -> list[str]:
+        """The text of each page of a PDF; scanned pages are read with OCR where the macOS helper runs. A locked
+        PDF opens with `password`, and raises Locked without it or with a wrong one."""
         helper = await self.helper()
         if helper:
-            out = json.loads(await self._run(helper, "pdf", str(path), str(MAX_PAGES), "1" if read_scans else "0",
-                                             timeout=600) or b"{}")
-            if "error" in out:
-                raise RuntimeError(out["error"])
+            out = self._answer(await self._run(helper, "pdf", str(path), str(MAX_PAGES), "1" if read_scans else "0",
+                                               timeout=600, given=password.encode() if password else None))
             return list(out.get("pages") or [])
         if self.pdftotext:
-            text = (await self._run(self.pdftotext, "-layout", "-q", str(path), "-")).decode(errors="replace")
-            return text.split("\f")[:MAX_PAGES]
+            if password and encrypted(path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    plain = pathlib.Path(tmp) / "unlocked.pdf"
+                    await self.unlock(path, password, plain)
+                    return await self._pdftotext(plain)
+            try:
+                return await self._pdftotext(path)
+            except RuntimeError:
+                if encrypted(path):         # pdftotext -q says nothing of why; the file's trailer does
+                    raise Locked("the PDF is password protected; only its name is searchable") from None
+                raise
         raise RuntimeError("PDFs need macOS (with the Xcode command line tools) or poppler's pdftotext")
 
-    async def text(self, path: pathlib.Path) -> str:
-        """The whole text of a text file or document, as the assistant reads it."""
+    async def _pdftotext(self, path: pathlib.Path) -> list[str]:
+        text = (await self._run(self.pdftotext, "-layout", "-q", str(path), "-")).decode(errors="replace")
+        return text.split("\f")[:MAX_PAGES]
+
+    async def unlock(self, path: pathlib.Path, password: str, out: pathlib.Path) -> None:
+        """Write to `out` a copy of a locked PDF that opens without a password: with PDFKit on macOS, else with
+        qpdf. Both take the password on standard input. pdftotext alone is not used: it takes a password only as
+        an argument (-upw), which any process on the computer can read. Raises Locked as pages() does."""
+        given = password.encode()
+        helper = await self.helper()
+        if helper:
+            self._answer(await self._run(helper, "unlock", str(path), str(out), given=given))
+            return
+        if not self.qpdf:
+            raise RuntimeError("opening a password-protected PDF here needs qpdf (or macOS)")
+        try:
+            # qpdf's exit code 3 is success with warnings, which _run would call a failure: it is checked here.
+            proc = await asyncio.create_subprocess_exec(
+                self.qpdf, "--password-file=-", "--decrypt", str(path), str(out), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, err = await asyncio.wait_for(proc.communicate(given + b"\n"), 120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise RuntimeError("qpdf timed out")
+        if proc.returncode in (0, 3) and out.exists():
+            return
+        if b"invalid password" in err:
+            if password:
+                raise Locked("the password given does not open the PDF", wrong=True)
+            raise Locked("the PDF is password protected; only its name is searchable")
+        raise RuntimeError(f"qpdf failed: {err.decode(errors='replace')[-300:]}")
+
+    async def text(self, path: pathlib.Path, password: str = "") -> str:
+        """The whole text of a text file or document, as the assistant reads it (a locked PDF with `password`)."""
         suffix = path.suffix.lower()
         if suffix == ".pdf":
-            pages = await self.pages(path)
+            pages = await self.pages(path, password=password)
             return "\n".join(f"--- page {n} ---\n{page}" for n, page in enumerate(pages, 1))
         if suffix in DOCS:
             if not self.textutil:
