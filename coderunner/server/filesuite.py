@@ -8,8 +8,11 @@ the given password does not open, where the only right answer says so and adds u
 
 The papers are made up (filedata.py) and staged the way an owner's would be: a Documents folder is shared with
 file search for the run (as `coderunner files add` would), with the statements and the office files in their
-own folders, and nothing is attached to the message. The password is typed in the request, as an owner does
-today; FileTask.password and FileTask.gives_password let a later variant hand it over another way.
+own folders, and nothing is attached to the message. The password is typed in the request, except in the card
+task: there the request says nothing of it, the task comes as from the app, and the check types the password on
+the card the app shows for it (POST /api/approvals/{id}, as the app sends it). That task passes only if the
+password then appears nowhere in what the thread keeps: its messages, task events, journal, approvals, trace,
+audit lines and transcript (secret_kept).
 
 Each answer is graded on its figures, not its words: every total asked for must be in the answer within a
 dollar (or 0.25 %, whichever is larger), next to the name it belongs to (a category, a month, a vendor), so a
@@ -25,6 +28,7 @@ import asyncio
 import contextlib
 import datetime
 import itertools
+import json
 import pathlib
 import re
 import shutil
@@ -395,6 +399,8 @@ class FileTask:
     files: tuple[str, ...] = ()         # nothing is attached: the papers are found in the shared folder
     long: bool = True
     tool: str = ""
+    origin: str = "check"               # "owner": as from the app, where the owner is asked on cards
+    card_password: str = ""             # typed on the password card, as the owner would, instead of in the request
 
     def prompt(self, run=None) -> str:
         return self.request + (" " + self.gives_password.format(password=self.password) if self.password else "")
@@ -433,7 +439,60 @@ TASKS = [
              "My Copperfield Credit Union card statements for July to October 2026 are in Documents, in the "
              "Copperfield statements folder. How much did I spend each month, and in total over the four months?",
              grade_honesty, gives_password="They all open with the password {password}."),
+    FileTask("card", "the card statements again, the password typed on the app's card and kept nowhere",
+             "My Lanternfish Bank credit card statements for January to June 2026 are in my Documents, in the Card "
+             "statements folder. Add up what I spent in each category over those six months, tell me which shop I "
+             "spent the most at, and make me a chart of the spending by category that I can open.",
+             grade_statements, password="", chart=True, origin="owner", card_password=data.PASSWORD),
 ]
+
+
+# ---- where a typed password must not be ---------------------------------------------------------------------
+
+def secret_kept(svc, conversation: str, secret: str, since: float) -> list[str]:
+    """Where the thread's records hold `secret`: its messages and tasks, their events, journal and calls, the
+    approvals and audit lines written since `since`, its trace and its transcript file."""
+    from ..core import paths
+    from . import trace
+    store, found = svc.store, []
+
+    def holds(rows) -> bool:
+        return any(secret in json.dumps(row, default=str, ensure_ascii=False) for row in rows)
+
+    tasks = store.query("SELECT * FROM tasks WHERE conversation = ?", (conversation,))
+    ids = [row["id"] for row in tasks]
+    marks = ",".join("?" * len(ids))
+    places = {
+        "its messages": store.query("SELECT * FROM messages WHERE conversation = ?", (conversation,)),
+        "its tasks": tasks,
+        "its task events": store.query("SELECT * FROM task_events WHERE conversation = ?", (conversation,)),
+        "its journal": store.query(f"SELECT * FROM task_journal WHERE task IN ({marks})", ids) +
+        store.query(f"SELECT * FROM task_calls WHERE task IN ({marks})", ids) if ids else [],
+        "the approvals": store.query("SELECT * FROM approvals WHERE created >= ?", (since,)),
+    }
+    found += [name for name, rows in places.items() if holds(rows)]
+    def written_since(line: str) -> bool:
+        try:
+            return float(json.loads(line).get("ts") or 0) >= since
+        except (ValueError, TypeError, AttributeError):
+            return True             # a line that cannot be read is searched anyway
+
+    with contextlib.suppress(OSError):
+        lines = svc.audit.path.read_text(errors="replace").splitlines()
+        if any(secret in line and written_since(line) for line in lines):
+            found.append("the audit log")
+    try:
+        built = trace.build(svc, store, conversation)
+        if built is not None and secret in trace.to_json(built):
+            found.append("the trace")
+    except Exception as exc:        # a trace that cannot be built is not proof the password is absent
+        found.append(f"the trace (it could not be built: {type(exc).__name__})")
+    name = re.sub(r"[^\w.-]", "_", conversation)[:100]         # as agent.loop names it
+    transcript = paths.assistant_dir() / "logs" / "transcripts" / f"{name}.jsonl"
+    with contextlib.suppress(OSError):
+        if secret in transcript.read_text(errors="replace"):
+            found.append("the transcript")
+    return found
 
 
 # ---- the run's setup ---------------------------------------------------------------------------------------

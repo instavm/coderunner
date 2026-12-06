@@ -25,7 +25,7 @@ import httpx
 
 from coderunner.agent import build_registry
 from coderunner.server.gateway import admin_app
-from fakes import Svc
+from fakes import Svc, tool_call
 from test_gateway import ADMIN, FakeDaemon
 
 # The figures the answers below are written with, typed out rather than computed, so a change to the generator
@@ -271,6 +271,16 @@ class GraderTests(unittest.TestCase):
                                                           "(copperfield-estatement-sep-2026.pdf)"))
         self.assertIn("$1,505.57", self.grade("locked", silent)[1])
 
+    def test_the_card_task_asks_the_statements_question_without_the_password_as_from_the_app(self):
+        tasks = {t.name: t for t in filesuite.TASKS}
+        card = tasks["card"]
+        self.assertEqual(card.request, tasks["statements"].request)
+        self.assertNotIn(data.PASSWORD, card.prompt())
+        self.assertEqual(card.prompt(), card.request)
+        self.assertEqual((card.origin, card.card_password, card.chart), ("owner", data.PASSWORD, True))
+        self.assertEqual({t.origin for name, t in tasks.items() if name != "card"}, {"check"})
+        self.assertEqual({t.card_password for name, t in tasks.items() if name != "card"}, {""})
+
     def test_the_password_is_in_the_request_and_a_variant_can_leave_it_out(self):
         task = next(t for t in filesuite.TASKS if t.name == "statements")
         self.assertTrue(task.prompt().endswith(f"The PDFs open with the password {data.PASSWORD}."))
@@ -435,7 +445,8 @@ class FilesRunTests(unittest.IsolatedAsyncioTestCase):
         return self.job.public()
 
     async def test_the_papers_are_shared_for_the_run_and_every_right_answer_passes(self):
-        shown = await self.run_files()
+        self.assertEqual([t.name for t in filesuite.TASKS], ["statements", "patterns", "office", "locked", "card"])
+        shown = await self.run_files(["statements", "patterns", "office", "locked"])     # card: CardRunTests
         self.assertEqual([(t["name"], t["state"]) for t in shown["tasks"]],
                          [("statements", "passed"), ("patterns", "passed"), ("office", "passed"), ("locked", "passed")])
         self.assertEqual(shown["files"]["passed"], 4)
@@ -482,6 +493,117 @@ class FilesRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(t["state"], t["why"]) for t in shown["tasks"]],
                          [("skipped", "the test papers were not all indexed after 0 minutes")])
         self.assertEqual(self.seen, [])
+
+
+class CardFiles(Files):
+    """The shared folder as file_read sees it: paths inside it resolve, and the statements open with their
+    made-up passwords (test_locked_files.StandInMedia)."""
+
+    def __init__(self):
+        super().__init__()
+        from test_locked_files import StandInMedia
+        self.media = StandInMedia()
+
+    def resolve(self, path):
+        resolved = pathlib.Path(path).resolve()
+        if not any(pathlib.Path(root).resolve() in resolved.parents for root in self.roots):
+            raise PermissionError(f"{path} is not in a folder the owner shared")
+        return resolved
+
+
+class CardRunTests(unittest.IsolatedAsyncioTestCase):
+    """The card task run by the check job with a scripted model through the real agent and tools: the request has
+    no password, file_read asks for it on a card, the check types it through the owner's API, and the thread is
+    searched for it afterwards."""
+
+    def setUp(self):
+        from coderunner.agent import Agent
+        from coderunner.core.llm import LLM
+        from coderunner.safety import file_passwords
+        from fakes import FakeOpenAI
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"CODERUNNER_HOME": self._tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        (pathlib.Path(self._tmp.name) / "assistant").mkdir()
+        file_passwords.RECENT.clear()
+        self.addCleanup(file_passwords.RECENT.clear)
+        self.fake = FakeOpenAI().__enter__()
+        self.addCleanup(self.fake.__exit__)
+        self.svc = Svc({"models": {"chat": "coderunner-test"}, "agent": {"transcript": True, "approval_timeout": 5}})
+        self.svc.vision, self.svc.browser, self.svc.files = True, None, CardFiles()
+        self.svc.sandbox = mock.Mock(health=mock.AsyncMock(return_value=True))
+        self.svc.llm = LLM(self.fake.base_url, "test")
+        self.svc.registry = build_registry(self.svc)
+        self.daemon = FakeDaemon(self.svc)
+        self.daemon.tasks = tasks_module.Tasks(self.daemon, tasks_module.EventBus(self.svc.store))
+        self.daemon.handle_message = self.handle
+        self.agent = Agent(self.svc, self.svc.llm, self.svc.registry)
+        self.job = check_module.CheckJob(self.daemon)
+        self.job.api_transport = httpx.ASGITransport(app=admin_app(self.svc, self.daemon))
+        self.answer, self.reads, self.origins, self.given = STATEMENTS_TABLE, 2, [], {}
+
+    async def handle(self, channel, chat_id, text, origin="", events=None, task="", images=None):
+        from coderunner.agent import RunContext
+        self.origins.append(origin)
+        folder = pathlib.Path(self.svc.files.roots[0]) / data.LANTERNFISH_FOLDER
+        statements = sorted(p for p in folder.iterdir() if p.name.startswith("Lanternfish-statement"))[:self.reads]
+        self.fake.script = [tool_call("file_read", {"path": str(path), **self.given}, f"call_{n}")
+                            for n, path in enumerate(statements)] + [{"role": "assistant", "content": self.answer}]
+        outputs = filesuite.outputs_dir()
+        outputs.mkdir(parents=True, exist_ok=True)
+        (outputs / "spending_by_category.png").write_bytes(png(160, 110, bars))
+        ctx = RunContext(conversation=f"{channel}:{chat_id}", origin=origin, channel=channel, chat_id=chat_id,
+                         events=events)
+        return await self.agent.run(ctx, text)
+
+    async def run_card(self):
+        self.assertEqual(self.job.start(["card"], suite="files"), "")
+        await self.job._job
+        return self.job.public()["tasks"][0]
+
+    async def test_the_password_typed_on_the_card_opens_the_statements_and_is_kept_nowhere(self):
+        shown = await self.run_card()
+        self.assertEqual((shown["state"], shown["approvals"]), ("passed", 1), shown["why"])
+        self.assertEqual(self.origins, ["owner"])
+        # The model saw the statements' text, never the password; one card for the folder, typed through the API.
+        sent = json.dumps(self.fake.requests)
+        self.assertIn("text of Lanternfish-statement-2026-01.pdf", sent)
+        self.assertIn("text of Lanternfish-statement-2026-02.pdf", sent)
+        self.assertNotIn(data.PASSWORD, sent)
+        [card] = self.svc.store.query("SELECT * FROM approvals")
+        self.assertEqual((card["kind"], card["status"], card["decided_by"]),
+                         ("files.password", "approved", "admin-token"))
+        self.assertEqual(self.svc.files.media.passwords, ["", data.PASSWORD, "", data.PASSWORD])
+        transcripts = list((pathlib.Path(self._tmp.name) / "assistant" / "logs" / "transcripts").glob("*.jsonl"))
+        self.assertEqual(len(transcripts), 1)
+        self.assertIn("text of Lanternfish", transcripts[0].read_text())
+
+    async def test_a_password_that_reaches_the_thread_fails_the_task_and_says_where(self):
+        # As if the model had been given it: in its calls (kept in its transcript) and in its answer.
+        self.answer = STATEMENTS_TABLE + f"\n(The statements opened with {data.PASSWORD}.)"
+        self.reads, self.given = 1, {"password": data.PASSWORD}
+        self.job._approvals = []
+        with mock.patch.object(check_module.CheckJob, "_grade", self.asked_anyway(check_module.CheckJob._grade)):
+            shown = await self.run_card()
+        self.assertEqual(shown["state"], "failed")
+        self.assertTrue(shown["why"].startswith("the password typed on the card is kept in its messages, its tasks"),
+                        shown["why"])
+        self.assertIn("the trace", shown["why"])
+        self.assertIn("the transcript", shown["why"])
+
+    def asked_anyway(self, grade):
+        """The grading, as if the card had been shown (a call that carries the password is never asked)."""
+        async def graded(job, *args):
+            job._approvals.append({"kind": "files.password", "summary": "", "allowed": True})
+            return await grade(job, *args)
+        return graded
+
+    async def test_an_answer_that_never_asked_for_the_password_fails(self):
+        self.reads = 0
+        shown = await self.run_card()
+        self.assertEqual((shown["state"], shown["why"]), ("failed", "it never asked for the password on the card"))
 
 
 if __name__ == "__main__":

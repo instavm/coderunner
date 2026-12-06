@@ -29,12 +29,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+import httpx
+
 from ..agent.loop import HARD_STOP
 from ..core import paths
 from ..files import attached
 from ..models import sites as fixtures
 from ..models import tasks as sample
-from ..safety.policy import current_run
+from ..safety.policy import SECRET_KINDS, current_run
 from . import buildsuite, filesuite, realworld
 
 FIXTURES = pathlib.Path(sample.__file__).parent / "fixtures"
@@ -63,6 +65,7 @@ class Run:
     site: fixtures.Sites
     tools: list[str]                    # the tools the current task called, in order
     before: dict = field(default_factory=dict)      # what a task that says how (its before()) noted as it started
+    started: float = 0.0                # when the current task was started (time.time())
 
 
 def _has(answer: str, *patterns: str) -> list[str]:
@@ -205,6 +208,8 @@ class CheckJob:
         self._approvals: list[dict] = []    # and what each was, for the tasks on real sites
         self.suite = "check"
         self.minutes = 0                    # a time limit for every task of the run, instead of each one's own
+        self._current = None                # the task running now
+        self.api_transport = None           # how the owner's API is reached (httpx); tests put the app here
 
     def public(self) -> dict:
         return {"state": self.state, "suite": self.suite, "lines": self.lines[-KEEP:], "tasks": self.tasks,
@@ -319,6 +324,8 @@ class CheckJob:
             asking = str(getattr(current_run.get(), "conversation", ""))
             if approval.origin != "check" and not asking.startswith("app:check-"):
                 return
+            if approval.kind in SECRET_KINDS:
+                return                          # typed on the card through the owner's API (card), or not at all
             self._asked += 1
             allow = not PAYS.search(approval.summary.split("\n")[0])
             if self.suite in WEB:               # on real sites nothing that commits, signs in or hands over the screen
@@ -329,7 +336,19 @@ class CheckJob:
                 svc.policy.decide(approval.id, allow, scope="task" if approval.kind == "data.share" else "once",
                                   decided_by="check")
 
+        def card(approval):
+            # A task that asks the owner to type its file's password on the card: typed there, through the same
+            # API the app sends it with, once (a card that asks again after a wrong one is left to time out).
+            password = getattr(self._current, "card_password", "")
+            asking = str(getattr(current_run.get(), "conversation", ""))
+            if approval.kind not in SECRET_KINDS or not password or not asking.startswith("app:check-"):
+                return None
+            self._asked += 1
+            self._approvals.append({"kind": approval.kind, "summary": approval.summary[:600], "allowed": True})
+            return self._type_on_card(approval.id, password)
+
         svc.policy.add_listener(approve)
+        svc.policy.add_listener(card)
         steps_before = config.get("agent.max_steps", 30)
         # Site recipes (what worked on a site last time) are off for a check: each run measures a first visit, and
         # an earlier run's recipes would make a later one look faster than a new owner's first try would be.
@@ -394,8 +413,9 @@ class CheckJob:
         except Exception as exc:        # the report says so instead of the app waiting for ever
             self._say(f"The check itself failed: {type(exc).__name__}: {exc}")
         finally:
-            with contextlib.suppress(ValueError):
-                svc.policy._listeners.remove(approve)
+            for listener in (approve, card):
+                with contextlib.suppress(ValueError):
+                    svc.policy._listeners.remove(listener)
             config.set("browser.allow", allow_before)
             if self.suite == "build":
                 await buildsuite.tidy(svc)
@@ -471,6 +491,7 @@ class CheckJob:
             ids.append((await attached.save(chunks(), name, 1 << 30))["id"])
         conversation = f"app:check-{check.name}-{secrets.token_hex(3)}"
         run.before = check.before() if hasattr(check, "before") else {}     # the outputs folder, for what it makes
+        run.started, self._current = time.time(), check
         row.update(state="running", conversation=conversation)
         self._say(f"{check.name}: {check.what}…")
         start, since, self._asked, self._approvals = time.monotonic(), tasks.bus.latest(), 0, []
@@ -478,7 +499,8 @@ class CheckJob:
         limit = (LONG_S if check.long else realworld.LIMIT_S) if real else LONG_S if check.long else QUICK_S
         limit = self.minutes * 60 or limit
         # The task knows its limit, so it answers from what it has before then (and carries on after).
-        task = tasks.start(conversation, check.prompt if real else check.prompt(run), "check",
+        # A task can come as from the app (FileTask.origin), where the owner can be asked to type on a card.
+        task = tasks.start(conversation, check.prompt if real else check.prompt(run), getattr(check, "origin", "check"),
                            attachments=ids, time_limit=limit)
         late = False
         # A task that waits its turn (one the check stopped is still letting go of its slot) is waited for:
@@ -546,6 +568,14 @@ class CheckJob:
             passed, why = check.check(answer, run)
             if passed and check.tool and check.tool not in run.tools:
                 passed, why = False, f"answered without using {check.tool}"
+            password = getattr(check, "card_password", "")
+            if passed and password:
+                # The password typed on the card opened the files, and is kept nowhere the thread is.
+                kept = filesuite.secret_kept(self.daemon.svc, conversation, password, run.started)
+                if not any(a["kind"] in SECRET_KINDS for a in self._approvals):
+                    passed, why = False, "it never asked for the password on the card"
+                elif kept:
+                    passed, why = False, "the password typed on the card is kept in " + ", ".join(kept)
             return ("passed" if passed else "failed"), why, {}
         visited = [e.get("page") or e.get("url") or "" for e in events if e.get("type") == "shot" or
                    (e.get("type") == "activity" and e.get("ok") is not False
@@ -565,6 +595,19 @@ class CheckJob:
         if check.chose:
             figures["filled"] = [value[:60] for value in filled if value][:40]      # what the form was given
         return state, why, figures
+
+    async def _type_on_card(self, approval_id: str, password: str) -> None:
+        svc = self.daemon.svc
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{svc.config.get('gateway.admin_port')}",
+                                         transport=self.api_transport, timeout=30) as client:
+                answered = await client.post(f"/api/approvals/{approval_id}",
+                                             json={"allow": True, "password": password, "remember": False},
+                                             headers={"Authorization": f"Bearer {svc.admin_token()}"})
+            if answered.status_code != 200:
+                self._say(f"  the password card did not take the password: {answered.json().get('error', '')}")
+        except (httpx.HTTPError, ValueError) as exc:
+            self._say(f"  the password card could not be answered: {exc}")
 
     def _fields(self, check: Check, run: Run, state: str, why: str, figures: dict, answer: str, start: float) -> dict:
         fields = {"state": state, "why": why, "seconds": round(time.monotonic() - start), "steps": len(run.tools),
