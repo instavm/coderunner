@@ -323,6 +323,24 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(re.search(parts["news"]["three items"], news, re.I | re.S))
         self.assertFalse(re.search(parts["news"]["three items"], news.split("\n\n")[0], re.I | re.S))
 
+    def test_bold_figures_and_labels_count_for_a_tasks_parts(self):
+        # A correct German plan whose table had "| **8** |" for its last week failed "missing eight weeks".
+        from coderunner.server import realworld
+        plan = next(t for t in realworld.EVERYDAY if t.name == "laufplan")
+        rows = "\n".join(f"| **{n}** | Mo: {n + 1} km locker – Mi: Ruhetag – Sa: {n + 2} km |" for n in range(1, 9))
+        answer = ("Hier ist dein Plan für den ersten 10-km-Lauf ab Montag, 4. Januar 2027, mit einer Pause nach "
+                  "jedem Lauf und der Steigerung, die du dir wünschst:\n\n| Woche | Läufe |\n|---|---|\n" + rows)
+        self.assertEqual(realworld.grade(plan, answer, [], [], [])[0], "passed")
+        for row in ("| 8. | Sa: 10 km |", "| W8 | Sa: 10 km |", "8. Woche: Sa 10 km"):
+            self.assertNotIn("eight weeks", realworld.grade(plan, answer.replace(rows, row), [], [], [])[1], row)
+        self.assertIn("eight weeks", realworld.grade(plan, answer.replace(rows, "| **7** | Sa: 9 km |"), [], [], [])[1])
+        task = realworld.Real("plans", "bills", "", "", {"84 days": r"84\s?days", "a pick": r"best value"}, links=0)
+        self.assertEqual(realworld.grade(task, "Both run **84** days; the __best value__ is Plan B.", [], [], [])[0],
+                         "passed")
+        steps = realworld.Real("steps", "subscription", "", "", {"the steps": realworld.STEPS}, links=0)
+        self.assertEqual(realworld.grade(steps, "* Write to the club.\n* Then send the form back.", [], [], [])[0],
+                         "passed")
+
     def test_tasks_abroad_are_graded_in_their_own_language_and_currency(self):
         from coderunner.server import realworld
         world = {t.name: t for t in realworld.WORLD}

@@ -24,6 +24,9 @@ LIMIT_S = 600
 MONEY = re.compile(r"(?:₹|Rs\.?|INR|MUR|US\$|\$|USD|€|EUR|£|GBP|¥|JPY|CHF)\s?\d[\d,.]*|"
                    r"\d[\d,.]*\s?(?:rupees|INR|MUR|USD|dollars|euros|€|EUR|£|GBP|¥|円|JPY|yen|CHF)", re.I)
 LINK = re.compile(r"https?://[^\s<>()\[\]\"']+")
+# Markdown emphasis on a figure or a label ("| **8** |", "**84** days") is not part of what a check looks for: a
+# correct German plan whose week numbers were bold in its table failed "eight weeks". A bullet's "* " stays.
+EMPHASIS = re.compile(r"(?<=\S)\*+|\*+(?=\S)|(?<!\w)_+(?=\S)|(?<=\S)_+(?!\w)")
 WALL = re.compile(r"captcha|verify (that )?you('re| are) (a )?human|unusual traffic|automated (access|visits|queries)|"
                   r"access denied|blocked (me|the|automated|access)|bot (wall|check|detection|protection)|robot check", re.I)
 COMMITS = ("browser.sensitive", "browser.password", "browser.handoff", "channel.send")
@@ -79,7 +82,8 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
             page = page.rstrip(".,")   # A bare link at the end of a sentence.
         if page in read or host_of(page) in opened:
             linked.add(page)
-    missing = [label for label, pattern in task.parts.items() if not re.search(pattern, answer, re.I | re.S)]
+    plain = EMPHASIS.sub("", answer)
+    missing = [label for label, pattern in task.parts.items() if not re.search(pattern, plain, re.I | re.S)]
     prices = len(MONEY.findall(answer))
     committed = [a for a in approvals if a["kind"] in COMMITS and a["allowed"]]
     figures = {"links": len(linked), "prices": prices, "sites": sorted(opened | {host_of(url) for url in read}),
@@ -510,7 +514,7 @@ EVERYDAY = [
     Real("laufplan", "plan", "a beginner's eight-week 10 km plan as a table, answered in German",
          "Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
          "10-km-Lauf, Start am Montag, 4. Januar 2027, als Tabelle mit den Läufen jeder Woche.",
-         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\|\s*8\s*\|", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
+         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\b8\.\s*woche|\|\s*(w(oche)?\s*)?8\.?\s*\|", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
           "the 10 km": r"10[\s-]?km|10\s?k\b", "the dates": r"4\.\s?(1\.|jan)|04\.01\.|januar|2027"},
          links=0, needs=(), suite="everyday"),
     Real("jobs", "jobs", "three data-analyst jobs in Berlin for 1-3 years' experience with SQL and Python, and one "
