@@ -25,7 +25,6 @@ import httpx
 
 from coderunner import cli
 from coderunner.agent import RunContext, build_registry
-from coderunner.agent import tools as tools_module
 from coderunner.core import native
 from coderunner.core.audit import AuditLog
 from coderunner.core.config import Config

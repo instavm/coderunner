@@ -437,7 +437,7 @@ class RenderTests(unittest.TestCase):
         for k, text in enumerate(heads):
             nodes += [ax(13 + k, "columnheader", text, parent=12, children=[130 + k], backend=13 + k),
                       ax(130 + k, "StaticText", text, parent=13 + k)]
-        for r, (row, cells) in enumerate(zip((21, 31), rows)):
+        for r, (row, cells) in enumerate(zip((21, 31), rows, strict=False)):
             nodes.append(ax(row, "row", parent=20, children=[row + 1 + k for k in range(4)], backend=row))
             for k, text in enumerate(cells):
                 nodes += [ax(row + 1 + k, "cell", text, parent=row, children=[500 + 10 * r + k], backend=row + 1 + k),
@@ -2179,7 +2179,8 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         refs = self.broker._refs[self.broker._active]
         for item, title, address in zip(listed["items"], ("Weather Radar | Radar One", "Rain Maps",
                                                           "2026 Tide Tables for the Coast", "Forecast Radar"),
-                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar")):
+                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar"),
+                                        strict=False):
             with self.subTest(title=title):
                 # The title's link, not the site link before it or the thumbnail's image search; clicked, the page's
                 # own link (the engine's redirect) is followed, as it was.

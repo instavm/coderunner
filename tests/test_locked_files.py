@@ -202,7 +202,7 @@ class QpdfPathTests(unittest.IsolatedAsyncioTestCase):
             pages = await self.media.pages(STATEMENT, password=data.PASSWORD)
         self.assertEqual(pages[0], "text of unlocked.pdf")                  # pdftotext read the decrypted copy
         self.assertTrue(seen)
-        for argv, env in seen:
+        for argv, _env in seen:
             self.assertFalse(any(data.PASSWORD in part for part in argv), argv)
         self.assertEqual((await self.media.pages(INVOICE))[0], f"text of {INVOICE.name}")
         out = self.tmp / "copy.pdf"
