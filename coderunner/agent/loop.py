@@ -1013,6 +1013,12 @@ class Agent:
                 for message in messages:
                     if isinstance(message.get("content"), list):
                         message = {**message, "content": "[message with images]"}
+                    if message.get("tool_calls"):       # a password a call carries is masked, as in the task's events
+                        message = {**message, "tool_calls": [
+                            {**call, "function": {**call["function"],
+                                                  "arguments": shown_arguments(call["function"].get("arguments"))}}
+                            if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+                            for call in message["tool_calls"]]}
                     out.write(json.dumps(message, ensure_ascii=False) + "\n")
         except OSError as exc:      # a debugging record never fails the task (a full disk, a folder it cannot make)
             log.warning("transcript not written: %s", exc)
