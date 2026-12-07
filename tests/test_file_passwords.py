@@ -151,16 +151,18 @@ class SecretApprovalTests(unittest.IsolatedAsyncioTestCase):
         policy = make_policy({"agent": {"approval_timeout": 0.05}})
         run = SimpleNamespace(unanswered=0, expired=[])
         token = current_run.set(run)
-        self.addCleanup(current_run.reset, token)
-        approval = await policy.ask_secret(password_action(), "owner")
-        self.assertIsNone(await policy.secret(approval.id))
-        self.assertEqual(policy.get(approval.id).status, "expired")
-        self.assertEqual(run.unanswered, 1)
-        self.assertEqual(run.expired[0]["what"], "Password for a.pdf")
-        with mock.patch("coderunner.safety.policy.AWAY_WAIT", 0.01):
-            self.assertEqual(policy._timeout(None), 0.01)
-        with self.assertRaises(KeyError):
-            policy.decide(approval.id, True, secret=TYPED)
+        try:        # reset here, not in a cleanup: Python 3.10 runs a cleanup in another context, where reset fails
+            approval = await policy.ask_secret(password_action(), "owner")
+            self.assertIsNone(await policy.secret(approval.id))
+            self.assertEqual(policy.get(approval.id).status, "expired")
+            self.assertEqual(run.unanswered, 1)
+            self.assertEqual(run.expired[0]["what"], "Password for a.pdf")
+            with mock.patch("coderunner.safety.policy.AWAY_WAIT", 0.01):
+                self.assertEqual(policy._timeout(None), 0.01)
+            with self.assertRaises(KeyError):
+                policy.decide(approval.id, True, secret=TYPED)
+        finally:
+            current_run.reset(token)
 
     async def test_an_owner_rule_that_denies_it_means_never_asking(self):
         policy = make_policy({"policy": {"rules": [{"kind": "files.password", "decision": "deny"}]}})
