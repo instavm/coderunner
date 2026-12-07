@@ -1050,6 +1050,7 @@ class BrowserBroker:
         if target:
             with contextlib.suppress(Exception):
                 await self._cdp.send("Target.activateTarget", {"targetId": target}, timeout=5)
+                self._fronted = target
                 url = str((self._read_urls.get(target) or ""))
                 return {"shown": True, "active_conversation": scope, "current_url": url}
         current = self._actives.get(active_conv) if active_conv else None
@@ -1077,6 +1078,8 @@ class BrowserBroker:
             table.pop(target, None)
         self._opened.discard(target)
         self._tab_owner.pop(target, None)
+        if self._fronted == target:
+            self._fronted = None
         for table in (self._actives, self._last):
             for scope in [scope for scope, active in table.items() if active == target]:
                 del table[scope]
@@ -1237,9 +1240,11 @@ class BrowserBroker:
 
     @contextlib.asynccontextmanager
     async def _acting(self, target: str, sid: str, tainted: bool = False):
-        if self.mode in ("computer", "mac") and self._fronted != target:
+        if self.mode == "computer" or (self.mode == "mac" and self._fronted != target):
             # The owner watches the computer's screen (or the app's Browser tab): the tab being worked in is the
-            # one shown.
+            # one shown. On the computer it is brought to the front before every action, as the owner (or the
+            # app showing another conversation) may have raised another window or tab since, which the broker
+            # cannot see; on the Mac only when the tab changes, so the owner's own windows keep their focus.
             with contextlib.suppress(CDPError):
                 await self._send(sid, "Page.bringToFront", timeout=5)
                 self._fronted = target
@@ -1948,6 +1953,7 @@ class BrowserBroker:
             self._active = other
             with contextlib.suppress(Exception):
                 await self._cdp.send("Target.activateTarget", {"targetId": other})
+                self._fronted = other
             self.audit.write("browser.tab_switched", ref=ref_int, tab=self._tab_id(other))
             return other
         return target
@@ -2663,6 +2669,7 @@ class BrowserBroker:
                 await self._send(sid, "Page.setInterceptFileChooserDialog", {"enabled": False})
             with contextlib.suppress(CDPError):
                 await self._send(sid, "Page.bringToFront")
+                self._fronted = target
             # Always a fresh request: a standing grant must not mark the hand-off as done.
             approval = await self.policy.request(action, self.origin)
             completed, note = await self._await_owner(approval.id, target, reason)

@@ -803,6 +803,40 @@ class OwnTabsTests(BrokerTestCase):
         # A page picture is of the task's own tab, whoever asks.
         self.assertEqual((await self.broker.peek(scope="app:a"))[1], "https://fares.example/")
 
+    async def test_the_screen_shows_the_tab_being_worked_in(self):
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        mode.start()
+        self.addCleanup(mode.stop)
+        a = self.as_task("app:a")
+        await self.broker.open("https://fares.example/")
+        browser, tab_a = self.launcher.browser, self.broker._active
+        fronts = lambda: [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+        await self.broker.snapshot()
+        await self.broker.snapshot()
+        current_run.reset(a)
+        # On the computer the tab comes to the front before every action: the owner (or the app showing another
+        # conversation) may have raised another window since, unseen by the broker.
+        self.assertEqual(fronts(), [tab_a] * 3)
+        b = self.as_task("app:b")
+        await self.broker.open("https://shop.example/")
+        tab_b = self.broker._active
+        current_run.reset(b)
+        self.assertEqual(fronts()[-1], tab_b)
+        # On the Mac only when the tab changes, so the owner's own windows keep their focus; showing another
+        # conversation's tab counts as a change.
+        mode.stop()
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="mac")
+        mode.start()
+        b = self.as_task("app:b")
+        await self.broker.snapshot()
+        self.assertEqual(len(fronts()), 4)
+        self.assertTrue((await self.broker.focus_info("app:a"))["shown"])
+        await self.broker.snapshot()
+        current_run.reset(b)
+        mode.stop()
+        self.assertEqual(fronts()[-1], tab_b)
+        self.assertEqual(len(fronts()), 5)
+
     async def test_two_tasks_on_one_site_do_not_step_at_the_same_moment(self):
         from coderunner.browser import broker as broker_module
         waited = []
