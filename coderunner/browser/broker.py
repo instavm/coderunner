@@ -29,6 +29,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -48,8 +49,8 @@ from .cdp import CDPError, CDPPipe
 from .errors import HEADLESS_HANDOFF, BrowserError
 from .links import plain_link
 from .page import PAGE_CHARS, ax_value, cut, fit, page_changes, render_ax, short_url, squash
-from .scripts import (ANCESTORS_JS, CONTAINS_JS, DESCRIBE_JS, FIELD_TEXT_JS, FOCUSED_JS, LIST_JS, OPTIONS_JS,
-                      SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
+from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_TEXT_JS, FOCUSED_JS, LIST_JS,
+                      OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
 from .urls import is_local_ip, local_problem, page_host, parse_url, same_site
 from .walls import WALL_JS, classify
 
@@ -254,6 +255,96 @@ def takes_text(node: dict) -> bool:
     return tag == "TEXTAREA" or attrs.get("contenteditable", "false").lower() in ("", "true", "plaintext-only")
 
 
+def read_only(node: dict) -> bool:
+    """Whether a field, from a DOM.describeNode result, is marked read-only: on travel sites a date field that
+    opens a calendar when clicked (all 13 date fields typed into in vain in a day's runs were such)."""
+    raw = node.get("attributes") or []
+    attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+    return "readonly" in attrs or attrs.get("aria-readonly", "").lower() == "true"
+
+
+# A calendar's day: a control whose name holds a day of the month on its own ("15", "Friday, 15 May 2031",
+# "15 25 EUR"), not as part of a longer number ("2031"). A calendar shows at least a week of them.
+DAY_NAME = re.compile(r"(?<![\d.,:])(?:0?[1-9]|[12]\d|3[01])(?![\d:])")
+DAY_ROLES = frozenset({"button", "gridcell", "link"})     # a list's options are hours and months as often
+CALENDAR_DAYS = 7
+YEAR_TEXT = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+PICKER_CONTROLS = 6         # other controls of an opened picker named in the note (month buttons, a month list)
+
+
+# A browser's own date and time fields (input types), and the form each takes its value in.
+DATE_FORMS = {"date": "2031-03-14 (year-month-day)", "datetime-local": "2031-03-14 07:30", "time": "07:30",
+              "month": "2031-03", "week": "2031-W11"}
+
+
+def input_type(node: dict) -> str:
+    """An input's type from a DOM.describeNode result ('' for anything else)."""
+    if node.get("nodeName", "").upper() != "INPUT":
+        return ""
+    raw = node.get("attributes") or []
+    return {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}.get("type", "text").lower()
+
+
+def _day(text: str) -> str | None:
+    """A date as year-month-day from 2031-03-14, 2031/3/14, 14/03/2031, 14.3.2031 or 03/14/2031; None where
+    the day and month could be either way round (03/04/2031) or it is no date."""
+    found = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
+    if found:
+        year, month, day = (int(part) for part in found.groups())
+    else:
+        found = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", text)
+        if not found:
+            return None
+        first, second, year = (int(part) for part in found.groups())
+        if first > 12 or first == second:
+            day, month = first, second
+        elif second > 12:
+            month, day = first, second
+        else:
+            return None
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _clock(text: str) -> str | None:
+    """A time of day as HH:MM from 07:30, 7:30, 19:30 or 7:30 pm."""
+    found = re.fullmatch(r"(\d{1,2})[:.h](\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?", text.lower())
+    if not found:
+        return None
+    hour, minute, half = int(found.group(1)), int(found.group(2)), found.group(3)
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half.startswith("p") else 0)
+    return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else None
+
+
+def date_value(kind: str, text: str) -> str | None:
+    """Typed text in the one form a browser's own date or time field takes (DATE_FORMS), or None."""
+    text = " ".join(str(text).split())
+    if kind == "date":
+        return _day(text)
+    if kind == "time":
+        return _clock(text)
+    if kind == "datetime-local":
+        day, _, clock = text.replace("T", " ").partition(" ")
+        day, clock = _day(day), _clock(clock.strip())
+        return f"{day}T{clock}" if day and clock else None
+    if kind == "month":
+        found = re.fullmatch(r"(\d{4})[-/.](\d{1,2})|(\d{1,2})[-/.](\d{4})", text)
+        if not found:
+            return None
+        year, month = (int(found.group(1)), int(found.group(2))) if found.group(1) else \
+            (int(found.group(4)), int(found.group(3)))
+        return f"{year:04d}-{month:02d}" if 1 <= month <= 12 else None
+    if kind == "week":
+        found = re.fullmatch(r"(\d{4})-?w(\d{1,2})", text.lower())
+        return f"{found.group(1)}-W{int(found.group(2)):02d}" if found and 1 <= int(found.group(2)) <= 53 else None
+    return None
+
+
 def field_kind(node: dict) -> str | None:
     """'password' for secret fields, 'payment' for card fields, 'captcha' for the box a CAPTCHA is typed into,
     from a DOM.describeNode result."""
@@ -409,6 +500,10 @@ class BrowserBroker:
         # again gets a new number, and a step that still names the old one is taken to the new one when the
         # same page has exactly one element of that role and name (_rebound).
         self._retired: dict[str, dict[int, tuple[str, str, str]]] = {}
+        # Numbers of the pages a tab has left, with what they were (role, name, address, a link's address): never
+        # acted on, but named when a step uses one. 15 of a day's 20 unknown numbers came from a page the tab had
+        # left (a link clicked, another address opened), and "take a new snapshot" did not say so.
+        self._earlier: dict[str, dict[int, tuple[str, str, str, str]]] = {}
         self._ref_urls: dict[str, str] = {}
         self._numbers: dict[str, dict] = {}       # tab -> element numbers kept across renderings (render_ax)
         self._lines: dict[str, list[str]] = {}    # tab -> the page as the model last saw it, line by line
@@ -527,7 +622,7 @@ class BrowserBroker:
                                           "submit": submit, "tab": tab,
                                           "tainted": tainted},
                                  lambda: self._type(ref, text, submit, tab, tainted, clear))
-        if target is None or result.get("ok") is False or result.get("handed_back"):
+        if result.pop("_no_pick", False) or target is None or result.get("ok") is False or result.get("handed_back"):
             return result
         option = await self._suggestion(target, str(text), tainted)
         if option is None:
@@ -789,8 +884,8 @@ class BrowserBroker:
     def _let_go(self, target: str) -> None:
         """Forget what the model knew of a page someone else changed (the owner): its element numbers and the
         text it last read. Numbers continue, so an old one cannot hit a new element."""
-        for table in (self._refs, self._retired, self._ref_urls, self._lines, self._read_urls, self._snapshots,
-                      self._shots, self._near, self._more):
+        for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._lines, self._read_urls,
+                      self._snapshots, self._shots, self._near, self._more):
             table.pop(target, None)
         if target in self._numbers:
             self._numbers[target]["ids"] = {}
@@ -1069,8 +1164,8 @@ class BrowserBroker:
         if not target:
             return
         self._forget_session(self._sessions.get(target))
-        for table in (self._refs, self._retired, self._ref_urls, self._numbers, self._lines, self._read_urls,
-                      self._snapshots, self._shots, self._marks, self._near, self._more,
+        for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._numbers, self._lines,
+                      self._read_urls, self._snapshots, self._shots, self._marks, self._near, self._more,
                       self._dialogs, self._dismissed, self._blocked,
                       self._committed, self._page_targets, self._spawned, self._new_tabs, self._expected,
                       self._built):
@@ -1419,6 +1514,7 @@ class BrowserBroker:
             if target in self._built and host not in (None, "about:blank") and \
                     self._own_origin(url, host) != self._built[target]:
                 del self._built[target]             # it left its own server: going back there is asked again
+            self._leave(target)
             self._refs.pop(target, None)            # element refs belong to the old document
             self._retired.pop(target, None)         # and so do the numbers it had retired
             self._ref_urls.pop(target, None)
@@ -2008,11 +2104,71 @@ class BrowserBroker:
             # A small model drops a digit ([39] for the page's only [639]): it is named, not taken for it.
             like = [n for n in self._refs.get(target, {}) if str(ref).isdigit() and str(n).endswith(str(ref))
                     and str(n) != str(ref)]
-            if len(like) == 1:
-                raise BrowserError(f"Unknown element [{ref}] in this tab; did you mean [{like[0]}]?") from None
+            guess = f"did you mean [{like[0]}]?" if len(like) == 1 else ""
+            said = self._unknown(target, ref)
+            if said:
+                raise BrowserError(f"{said}{'; or ' + guess if guess else '.'}") from None
+            if guess:
+                raise BrowserError(f"Unknown element [{ref}] in this tab; {guess}") from None
             here = self._ref_urls.get(target) or self._read_urls.get(target) or ""
             where = f" ({here[:72]})" if here else ""
             raise BrowserError(f"Unknown element [{ref}] in this tab{where}; take a new snapshot") from None
+
+    def _unknown(self, target: str, ref: Any) -> str:
+        """What a number the tab has no element for was, where that is known: an element gone from this page, one
+        of a page the tab has left (or of this page before it loaded again), or a number no page here has shown.
+        Never acted on: a page the tab has left, or loaded again, is in another state."""
+        try:
+            number = int(ref)
+        except (TypeError, ValueError):
+            return ""
+        now = self._refs.get(target) or {}
+        here = self._ref_urls.get(target) or same_page(self._read_urls.get(target) or "")
+
+        def twins(role: str, name: str) -> list[int]:
+            return [n for n, info in now.items() if info.get("role") == role and info.get("name") == name]
+        current = "Use the numbers of the page as it is now"
+        gone = (self._retired.get(target) or {}).get(number)
+        earlier = (self._earlier.get(target) or {}).get(number)
+        if gone and gone[2] != here:            # the page moved to another address since (a site's own route)
+            earlier, gone = (*gone, ""), None
+        if gone:
+            role, name, _ = gone
+            label = f"{role} {json.dumps(name, ensure_ascii=False)}"
+            same = twins(role, name)
+            if same:
+                return (f"Unknown element [{number}]: {label} was drawn again, and more than one element has that "
+                        f"name now: {', '.join(f'[{n}]' for n in same[:6])}; pick by what is around it")
+            return (f"Unknown element [{number}]: {label} is no longer on the page; the page changed since it was "
+                    f"shown (a dialog or menu that opened hides what is behind it). {current}")
+        if earlier:
+            role, name, address, link = earlier
+            link = link if link.startswith(("http://", "https://")) else ""
+            label = f"{role} {json.dumps(name, ensure_ascii=False)}"
+            if address and address == here:
+                same = twins(role, name)
+                return (f"Unknown element [{number}]: it was {label} before this page loaded again, which gave it "
+                        + (f"a new number: it is [{same[0]}] now" if len(same) == 1 else f"new numbers. {current}"))
+            return (f"Unknown element [{number}]: it was {label} on a page this tab has left ({address[:72]}); "
+                    f"the tab is on {here[:72]} now, and a page's numbers stop working once the tab leaves it. "
+                    + current + (f", or open that link: {link[:120]}" if link else ""))
+        if number <= 0 or number >= (self._numbers.get(target) or {}).get("next", 1):
+            return (f"Unknown element [{number}]: no page in this tab has shown that number; numbers come from the "
+                    "page text, take a new snapshot")
+        return ""
+
+    def _leave(self, target: str) -> None:
+        """The numbers of a page the tab leaves, kept to name them if a step still uses one (_unknown)."""
+        address = self._ref_urls.get(target, "")
+        earlier = self._earlier.setdefault(target, {})
+        for number, (role, name, url) in (self._retired.get(target) or {}).items():
+            earlier[number] = (role, name, url, "")
+        for number, info in (self._refs.get(target) or {}).items():
+            if info.get("name"):
+                earlier[number] = (info.get("role", ""), info["name"], address,
+                                   str(info.get("url") or "") if info.get("role") == "link" else "")
+        for number in list(earlier)[:-RETIRED_KEPT]:
+            del earlier[number]
 
     def _rebound(self, target: str, ref: Any) -> dict | None:
         """The element a retired number meant, where that is beyond doubt: still the same page, and exactly one
@@ -2174,7 +2330,8 @@ class BrowserBroker:
             raise BrowserError("No text field has the focus; click the field first")
         if dropdown:
             return await self._select(ref, text, tab, tainted)
-        return await self._type(ref, text, submit, tab, tainted, clear=clear, keystrokes=keystrokes)
+        # A field focused from a screenshot was clicked already: what it opened is on the screen.
+        return await self._type(ref, text, submit, tab, tainted, clear=clear, keystrokes=keystrokes, by_number=False)
 
     async def _numbered(self, sid: str, target: str, url: str, backend: int | None) -> int | None:
         """The number of the nearest element at or above a node that the page text numbers (a button around an
@@ -2340,7 +2497,7 @@ class BrowserBroker:
         return await self._describe(sid, target, other, closest=True) or {"tag": "unknown", "text": ""}
 
     async def _type(self, ref: int, text: str, submit: bool, tab: str | None, tainted: bool, clear: bool,
-                    keystrokes: bool = False) -> dict:
+                    keystrokes: bool = False, by_number: bool = True) -> dict:
         text = str(text)
         target = await self._target_for_ref(tab, ref)
         url, host = await self._web_page(target)
@@ -2355,6 +2512,12 @@ class BrowserBroker:
         if field == "captcha" or CAPTCHA_FIELD.search(element.get("name") or ""):
             self.audit.write("browser.captcha_left", page=url)
             raise BrowserError(CAPTCHA_HINT)
+        if node.get("nodeName", "").upper() == "SELECT" and text:
+            # A dropdown list takes a typed option as a person's keys choose one (a day list given "15").
+            return {**await self._select(ref, text, tab, tainted), "_no_pick": True}
+        if by_number and read_only(node) and text and field != "password" and element["role"] != "slider" and \
+                (element["role"] in TEXT_ROLES or takes_text(node)):
+            return await self._click_for_typing(target, ref, label, node, tab, tainted)
         if element["role"] not in TEXT_ROLES and not takes_text(node):
             # A chat's send button beside its message box took the text in a run, and nothing went anywhere.
             raise BrowserError(self._not_a_field(target, ref, label))
@@ -2381,6 +2544,8 @@ class BrowserBroker:
         async with self._acting(target, sid, tainted):
             if element["role"] == "slider":
                 return await self._slide(target, sid, backend, text, tainted)
+            if input_type(node) in DATE_FORMS and text:
+                return await self._set_date(target, sid, backend, ref, input_type(node), text, tainted)
             try:
                 await self._send(sid, "DOM.focus", {"backendNodeId": backend})
             except CDPError:
@@ -2432,6 +2597,84 @@ class BrowserBroker:
         if named:
             return head + f"Type into a text field instead: {named}."
         return head + "If clicking it opens a field, click it first and then type into the field the page shows."
+
+    async def _click_for_typing(self, target: str, ref: int, label: str, node: dict, tab: str | None,
+                                tainted: bool) -> dict:
+        """A read-only field is used by clicking it, which opens its picker (a calendar): it is clicked, checked as
+        any click is, and the note names what opened. Typed into, such fields failed 13 times in a day's runs,
+        and the note then pointed at other text fields."""
+        raw = node.get("attributes") or []
+        attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+        head = f"[{ref}] {label} takes no typing (it is read-only)"
+        if attrs.get("aria-expanded", "").lower() == "true":
+            raise BrowserError(f"{head}, and what it opens is open: choose there (a calendar's day, say) by number")
+        before = dict(self._refs.get(target) or {})
+        result = await self._click(ref, tab, tainted)
+        new = self._new_refs(target, before)
+        if not new and self._days(before) and not self._days(self._refs.get(target) or {}):
+            # The click closed a calendar that was already open (the model had clicked the field before typing).
+            before = dict(self._refs.get(target) or {})
+            result = await self._click(ref, tab, tainted)
+            new = self._new_refs(target, before)
+        result["note"] = " ".join(filter(None, [self._picker_note(target, head, new), result.get("note")]))
+        result["_no_pick"] = True
+        result["untyped"] = True        # the text is not in the field: a batch's later steps wait (agent.tools)
+        return result
+
+    def _new_refs(self, target: str, before: dict[int, dict]) -> dict[int, dict]:
+        return {number: info for number, info in (self._refs.get(target) or {}).items() if number not in before}
+
+    @staticmethod
+    def _days(refs: dict[int, dict]) -> list[int]:
+        days = [number for number, info in refs.items()
+                if info.get("role") in DAY_ROLES and DAY_NAME.search(info.get("name") or "")]
+        return days if len(days) >= CALENDAR_DAYS else []
+
+    def _picker_note(self, target: str, head: str, new: dict[int, dict]) -> str:
+        """What clicking a read-only field opened, by number: a calendar's month, its days and its other controls."""
+        if not new:
+            return (f"{head}, so it was clicked, and nothing new appeared. A button beside it may open its "
+                    "calendar.")
+        days = self._days(new)
+        others = [number for number, info in new.items() if number not in days and info.get("role") != "option"]
+        if days:        # those nearest the days: a calendar's month buttons sit next to them, a close button apart
+            others = sorted(sorted(others, key=lambda number: abs(number - days[0]))[:PICKER_CONTROLS])
+        controls = "; ".join(f'[{number}] {new[number].get("role", "")} '
+                             f'{json.dumps(new[number].get("name") or "", ensure_ascii=False)}'
+                             for number in others[:PICKER_CONTROLS])
+        if not days:
+            return f"{head}, so it was clicked; it opened what is shown below{': ' + controls if controls else ''}."
+        lines = self._lines.get(target) or []
+        at = [i for i, line in enumerate(lines) if any(line.startswith(f"[{number}] ") for number in new)]
+        month = next((line for line in (lines[max(0, at[0] - 3):at[-1] + 1] if at else [])
+                      if not line.startswith("[") and YEAR_TEXT.search(line)), "")
+        lists = [number for number, info in new.items() if info.get("role") in ("combobox", "listbox")]
+        return (f"{head}, so it was clicked: it opened a calendar" + (f" showing {month[:40]}" if month else "")
+                + f". Click the day you want: days are [{days[0]}] to [{days[-1]}], each named by its day"
+                + (f"; its other controls (another month's button among them): {controls}" if controls else "")
+                + (f" (a month list is set with browser_select [{lists[0]}])" if lists else "") + ".")
+
+    async def _set_date(self, target: str, sid: str, backend: int, ref: int, kind: str, text: str,
+                        tainted: bool) -> dict:
+        """A browser's own date or time field is set, not typed into: typed text did not reach its day, month and
+        year parts, and nothing changed. The typed date is put in the field's one form first."""
+        value = date_value(kind, text)
+        if value is None:
+            raise BrowserError(f"[{ref}] is a {kind.replace('-local', '')} field: type it as {DATE_FORMS[kind]}")
+        obj = await self._object(sid, backend, await self._world(sid, target))
+        watch = self._watch_navigation(sid, target)
+        state = await self._call(sid, obj, DATE_FIELD_JS, {"value": value}) or {}
+        if not state.get("ok"):
+            raise BrowserError(f"[{ref}] did not take {value}"
+                               + (f" (it takes {state.get('min') or 'any'} to {state.get('max') or 'any'})"
+                                  if state.get("min") or state.get("max") else ""))
+        navigated = await self._settle(sid, watch)
+        result = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
+                                     "load" if navigated else "type")
+        result["note"] = f"The field now holds {value}." + (
+            "" if state.get("valid", True) else
+            f" The page counts it as not allowed (from {state.get('min') or 'any'} to {state.get('max') or 'any'}).")
+        return result
 
     async def _slide(self, target: str, sid: str, backend: int, text: str, tainted: bool) -> dict:
         """Typing a number into a slider sets it (a price filter's "Max."): typed text, clicks and arrow keys

@@ -425,7 +425,7 @@ def browser_tools(svc) -> list[Tool]:
         """A browser result as plain text: page text inside JSON would escape every quote and line break."""
         if not isinstance(value, dict):
             return value
-        hidden = {"ok", "content", "changes"}
+        hidden = {"ok", "content", "changes", "untyped"}
         if value.get("navigated") is False:
             hidden |= {"url", "title"}            # still the same page: its long address adds nothing
         if isinstance(value.get("url"), str):
@@ -671,9 +671,17 @@ def browser_tools(svc) -> list[Tool]:
             changed = bool(raw.get("navigated") or "content" in raw or (address and now and now != address))
             address = now or address
             text = _text(raw)
-            if not (i == len(steps) or changed) and len(text) > BATCH_STEP_CHARS:
+            if not (i == len(steps) or changed or raw.get("untyped")) and len(text) > BATCH_STEP_CHARS:
                 text = text[:BATCH_STEP_CHARS] + " …"
             parts.append(f"{label(i, step)}:\n{text}")
+            if raw.get("untyped") and i < len(steps):
+                # A read-only date field was clicked open instead of typed into: a search clicked next would
+                # run without the date, so the steps after it wait for the day to be chosen.
+                parts.append("\n".join(f"{label(k, later)}: not done: the text did not go in"
+                                       for k, later in enumerate(steps[i:], i + 1))
+                             + f"\nStep {i} opened a picker instead of taking the text: choose in it (see the note), "
+                             "then send the remaining steps again.")
+                break
             if changed and i < len(steps):
                 # That step's result comes in full above (the whole page, or every change on a moved address);
                 # the rest is left for the model to send again from it.
@@ -710,9 +718,12 @@ def browser_tools(svc) -> list[Tool]:
                                       "Read the page again before going on."]))
 
     tools = [
-        Tool("browser_open", "Open a URL in a new tab of the CodeRunner browser window or tab group, which the "
-             "owner can watch. Returns the page as text with numbered elements [N]. A page read before in this task "
-             "comes back as its key lines; fresh=true loads it again.",
+        # The page opens in the tab the task is on, not a new one: told "a new tab", the model opened two pages in
+        # one turn and used the first one's numbers on the second (2 of a day's 20 unknown numbers).
+        Tool("browser_open", "Open a URL in the current tab of the CodeRunner browser window or tab group, which "
+             "the owner can watch; the page it shows is left, and its element numbers with it, so open the next "
+             "page after acting on this one. Returns the page as text with numbered elements [N]. A page read "
+             "before in this task comes back as its key lines; fresh=true loads it again.",
              _params({"url": STR, "fresh": BOOL}, ["url"]), open_, True),
         Tool("browser_search", "Search the web and get the results, one line each with its link. This is how to "
              "find a page: an address written from memory is often not there.",
