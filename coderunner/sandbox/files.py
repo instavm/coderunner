@@ -8,8 +8,10 @@ to show one a command made. Everything runs in the sandbox: nothing here touches
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
+import os
 
 SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
 WORKSPACE = "/workspace"        # where a new shell starts (shell_session.WORKSPACE), so a relative path means one place
@@ -18,10 +20,13 @@ READ_MOST = 400_000             # characters the Code tab reads of a file a comm
 CHANGED_MOST = 40               # files a command made or changed that are named to the app
 SKIP_DIRS = ("node_modules", ".git", "__pycache__", ".venv", "venv", ".cache", ".next")
 IMAGE_SIDE = 1600
-# Copies of the owner's files for code to work on (agent.tools files_copy), a folder per conversation, removed with
-# the conversation (server.tasks) as the files the owner attached are. Never in the outputs folder, which the owner
-# opens and the Mac shares with the VM: an unlocked statement must not be left there.
+# Copies of the owner's files for code to work on (agent.tools files_copy), a folder per conversation, removed when
+# the task that made them ends (server.daemon): every conversation's code runs in the same VM, so a copy left there
+# could be read by a later task that never asked for the owner's files. A folder that could not be removed (the
+# sandbox was down) stays listed in PENDING and is removed on a later try. Never in the outputs folder, which the
+# owner opens and the Mac shares with the VM: an unlocked statement must not be left there.
 COPIES = "/tmp/owner-files"
+PENDING = "sandbox-copies.json"     # in the assistant folder: copy folders in the sandbox not yet removed
 PUT_CHUNK = 4 << 20             # bytes of a file sent to the sandbox in one call
 
 # Run in the kernel as one function, so nothing it names is left behind there.
@@ -151,9 +156,59 @@ async def put(sandbox, path: str, data: bytes) -> dict:
     return found
 
 
+def _pending_file():
+    from ..core import paths
+    return paths.assistant_dir() / PENDING
+
+
+def pending() -> set[str]:
+    """Copy folders in the sandbox that are not known to be removed: made by a task still running, or left when the
+    sandbox could not be reached."""
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        return {str(folder) for folder in json.loads(_pending_file().read_text())}
+    return set()
+
+
+def _save_pending(folders: set[str]) -> None:
+    path = _pending_file()
+    with contextlib.suppress(OSError):
+        if not folders:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+            json.dump(sorted(folders), out)
+
+
+def note_copies(conversation: str) -> None:
+    """A conversation's copy folder is in use: listed before anything is written there."""
+    folder = copies_dir(conversation)
+    folders = pending()
+    if folder not in folders:
+        _save_pending(folders | {folder})
+
+
+async def _forget(sandbox, folder: str) -> dict:
+    found = await run(sandbox, "forget", path=folder)
+    if found.get("gone"):
+        _save_pending(pending() - {folder})
+    return found
+
+
 async def forget_copies(sandbox, conversation: str) -> dict:
-    """Remove a conversation's copies of the owner's files from the sandbox."""
-    return await run(sandbox, "forget", path=copies_dir(conversation))
+    """Remove a conversation's copies of the owner's files from the sandbox. Raises what the sandbox client raises
+    when it is down; the folder then stays listed for forget_pending."""
+    return await _forget(sandbox, copies_dir(conversation))
+
+
+async def forget_pending(sandbox, keep: set[str] | frozenset = frozenset()) -> int:
+    """Remove every listed copy folder but those of tasks still running (keep, conversations); how many went."""
+    kept = {copies_dir(conversation) for conversation in keep}
+    gone = 0
+    for folder in sorted(pending() - kept):
+        with contextlib.suppress(Exception):
+            gone += bool((await _forget(sandbox, folder)).get("gone"))
+    return gone
 
 
 def problem(path: str, found: dict) -> str:

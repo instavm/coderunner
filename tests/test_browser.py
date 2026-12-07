@@ -458,6 +458,13 @@ class RenderTests(unittest.TestCase):
             "Late fees: $45 for payments over 30 days late; $90 over 60 days."])
         self.assertEqual(refs, {})
 
+    def test_two_equal_rows_are_two_lines(self):
+        # Two charges of the same amount on the same day are two transactions, not one line said twice.
+        same = json.loads(json.dumps(self.fee_table()).replace("Season 2026 rate", "Season 2025 rate")
+                          .replace("$1,240", "$1,210").replace("$2,480", "$2,420").replace("$1,860", "$1,815"))
+        content, _ = render_ax(same)
+        self.assertEqual(content.splitlines().count("Season 2025 rate | $1,210 | $2,420 | $1,815"), 2)
+
     def test_a_layout_table_and_rows_with_controls_keep_their_lines(self):
         nodes = [ax(1, "RootWebArea", "Page", children=[2, 10, 20], backend=1),
                  # A table only placing things: Chrome names its parts LayoutTable*, not table, row and cell.

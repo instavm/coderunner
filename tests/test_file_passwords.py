@@ -170,6 +170,20 @@ class SecretApprovalTests(unittest.IsolatedAsyncioTestCase):
         allowed = make_policy({"policy": {"rules": [{"kind": "files.password", "decision": "allow"}]}})
         self.assertIsNotNone(await allowed.ask_secret(password_action(), "owner"))     # still asks
 
+    def test_a_file_an_owner_rule_keeps_closed_is_reported_not_asked_for_in_chat(self):
+        from coderunner.agent.tools import locked_line
+        line = locked_line("march.pdf", False, False, refused=True)
+        self.assertIn("stayed locked", line)
+        self.assertIn("do not ask for its password", line)
+        self.assertNotIn("pass it as password", line)
+
+    def test_the_cli_asks_again_on_the_same_card_after_a_wrong_password(self):
+        from coderunner.cli import _prompt_key
+        first = {"id": "ab12", "detail": {"name": "march.pdf"}}
+        again = {"id": "ab12", "detail": {"name": "march.pdf", "tries": 1, "wrong": True}}
+        self.assertNotEqual(_prompt_key(first), _prompt_key(again))
+        self.assertEqual(_prompt_key(again), _prompt_key(dict(again)))
+
     async def test_a_stopped_call_closes_its_card(self):
         policy = make_policy()
         approval = await policy.ask_secret(password_action(), "owner")

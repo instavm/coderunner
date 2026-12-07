@@ -1080,8 +1080,8 @@ async def password_for(svc, args: dict, path, ctx, attempt: Callable[[str], Awai
     asked = Action("files.password", str(path), f"Password for {path.name}",
                    {"name": path.name, "folder": str(path.parent)}, tainted=getattr(ctx, "tainted", False))
     approval = await svc.policy.ask_secret(asked, origin=ctx.origin)
-    if approval is None:                # an owner rule says never to ask
-        raise Locked("the PDF is password protected")
+    if approval is None:                # an owner rule says never to ask: it stays locked, not asked in chat
+        raise Locked("the PDF is password protected", refused=True)
     ended = False
     try:
         for tries in range(1, PASSWORD_TRIES + 1):
@@ -1115,8 +1115,11 @@ async def password_for(svc, args: dict, path, ctx, attempt: Callable[[str], Awai
     raise Locked("the PDF is password protected", asked=True)       # not reached: the loop returns or raises
 
 
-def locked_line(name: str, wrong: bool, asked: bool = False) -> str:
+def locked_line(name: str, wrong: bool, asked: bool = False, refused: bool = False) -> str:
     """What a file that stayed locked tells the model: which way, and what to do."""
+    if refused:
+        return (f"{name} is password-protected, and the owner's settings keep it closed to tasks. Say it stayed "
+                "locked; do not ask for its password.")
     if asked:
         if wrong:
             return f"The passwords the owner typed do not open {name}. Say so; do not guess."
@@ -1221,7 +1224,7 @@ def file_tools(svc) -> list[Tool]:
                 text = await files.media.text(path, password=str(args.get("password") or ""))
         except Locked as exc:
             # Not an error: the calls after it in the same reply (the other statements) still run.
-            return locked_line(path.name, exc.wrong, exc.asked)
+            return locked_line(path.name, exc.wrong, exc.asked, getattr(exc, "refused", False))
         lines = text.splitlines()
         start = max(1, int(args.get("start_line", 1)))
         count = max(1, min(int(args.get("lines", 400)), 2000))
@@ -1262,7 +1265,12 @@ def file_tools(svc) -> list[Tool]:
             notes.append(f"Only the first {MAX_COPIES} files were copied; copy the rest in another call.")
             chosen = chosen[:MAX_COPIES]
         target = sandbox_files.copies_dir(ctx.conversation)
-        copied, used, names, locked = [], 0, set(), False
+        # The name each file has in the folder, kept over the task's calls: a second statement.csv from another
+        # folder gets "statement (2).csv" rather than replacing the first; the same file copied again keeps its name.
+        names = getattr(ctx, "_copy_names", None)
+        if names is None:
+            names = ctx._copy_names = {}
+        copied, used, locked = [], 0, False
         for path in dict.fromkeys(chosen):
             name, how = path.name, ""
             if used + path.stat().st_size > MAX_COPY_BYTES:
@@ -1286,7 +1294,7 @@ def file_tools(svc) -> list[Tool]:
                 else:
                     data = path.read_bytes()
             except Locked as exc:
-                notes.append(locked_line(path.name, exc.wrong, exc.asked))
+                notes.append(locked_line(path.name, exc.wrong, exc.asked, getattr(exc, "refused", False)))
                 locked = True
                 continue
             except Exception as exc:
@@ -1295,13 +1303,18 @@ def file_tools(svc) -> list[Tool]:
             if used + len(data) > MAX_COPY_BYTES:
                 notes.append(f"{path.name} was left out: one call copies up to {MAX_COPY_BYTES >> 20} MB.")
                 continue
-            stem, dot, suffix = name.rpartition(".")
-            for n in itertools.count(2):
-                if name not in names:
-                    break
-                name = f"{stem} ({n}).{suffix}" if dot else f"{name} ({n})"
-            names.add(name)
-            where = f"{target}/{name}"
+            key = f"{path}|{name}"          # an unlocked copy and the text of the same PDF are two files
+            if key not in names:
+                stem, dot, suffix = name.rpartition(".")
+                taken = set(names.values())
+                for n in itertools.count(2):
+                    if name not in taken:
+                        break
+                    name = f"{stem} ({n}).{suffix}" if dot else f"{name} ({n})"
+                names[key] = name
+            where = f"{target}/{names[key]}"
+            sandbox_files.note_copies(ctx.conversation)     # listed before it is written: removed when the task ends
+            ctx._copied = True
             try:
                 found = await sandbox_files.put(svc.sandbox, where, data)
             except (httpx.TransportError, OSError):
@@ -1314,8 +1327,8 @@ def file_tools(svc) -> list[Tool]:
         if not copied:
             # A locked file is not an error (as in file_read): the calls after it in the same reply still run.
             return ("Nothing was copied. " if locked else "Error: nothing was copied. ") + " ".join(notes)
-        return ("Copied to your VM; work on them there with run_python or run_shell, and save a chart in "
-                "/app/uploads/outputs:\n" + "\n".join(copied + notes))
+        return ("Copied to your VM for this task (they are removed when it ends); work on them there with run_python "
+                "or run_shell, and save a chart in /app/uploads/outputs:\n" + "\n".join(copied + notes))
 
     async def view_own(path: str, ctx) -> str:
         """A picture the assistant made on its own computer (a screenshot of a page it built, a chart), read in
