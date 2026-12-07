@@ -521,7 +521,7 @@ EVERYDAY = [
     Real("laufplan", "plan", "a beginner's eight-week 10 km plan as a table, answered in German",
          "Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
          "10-km-Lauf, Start am Montag, 4. Januar 2027, als Tabelle mit den Läufen jeder Woche.",
-         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\b8\.\s*woche|\|\s*(w(oche)?\s*)?8\.?\s*\|", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
+         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\b8\.\s*woche|\|\s*(w(oche)?\s*)?8\.?\s*(\||\()", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
           "the 10 km": r"10[\s-]?km|10\s?k\b", "the dates": r"4\.\s?(1\.|jan)|04\.01\.|januar|2027"},
          links=0, needs=(), suite="everyday"),
     Real("jobs", "jobs", "three data-analyst jobs in Berlin for 1-3 years' experience with SQL and Python, and one "

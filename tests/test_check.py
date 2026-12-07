@@ -399,6 +399,16 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(re.search(one, said, re.I | re.S), said)
         self.assertFalse(re.search(one, "a 2-bed flat on the 11th floor", re.I | re.S))
 
+    def test_a_plans_eighth_week_with_its_date_in_the_cell_counts_as_eight_weeks(self):
+        import re
+
+        from coderunner.server import realworld
+        eight = next(t for t in realworld.EVERYDAY if "eight weeks" in t.parts).parts["eight weeks"]
+        plan = "| Woche | Montag | Samstag |\n|---|---|---|\n| 7 (15. Feb) | 3 km | 6 km |\n| 8 (22. Feb) | 2,5 km | ruhen |"
+        self.assertTrue(re.search(eight, plan, re.I | re.S))
+        self.assertFalse(re.search(eight, plan.replace("| 8 (22. Feb) | 2,5 km | ruhen |", "| 7b | 8 km | ruhen |"),
+                                   re.I | re.S))
+
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF
         from coderunner.server import realworld
