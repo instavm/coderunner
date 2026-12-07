@@ -142,6 +142,13 @@ class Approval:
             "created", "scope", "decided", "decided_by")}
 
 
+def _copies_elsewhere(run) -> bool:
+    """Whether another conversation's copies of the owner's files are in the sandbox, where this run's code can read
+    them (sandbox.files COPIES): a task running beside this one, or copies left while the sandbox was down."""
+    from ..sandbox import files as sandbox_files
+    return bool(sandbox_files.pending() - {sandbox_files.copies_dir(getattr(run, "conversation", ""))})
+
+
 def _matches(pattern: str, target: str) -> bool:
     pattern, target = pattern.lower(), target.lower()
     if pattern == target or pattern == "*":
@@ -245,7 +252,7 @@ class Policy:
         run, destination = current_run.get(), self._leak_destination(action)
         if decision is not Decision.DENY and destination is not None and destination not in run.shared \
                 and ANYWHERE not in run.shared:
-            sources = sorted(run.private_sources)
+            sources = sorted(run.private_sources) or ["files copied into the VM by another task"]
             note = (f"This task has read untrusted content and holds data from your {', '.join(sources)}; "
                     f"allow it to use that data on {destination} for the rest of the task.")
             if decision is Decision.ASK:
@@ -292,7 +299,7 @@ class Policy:
     def _leak_destination(self, action: Action) -> str | None:
         """Where this action could carry the owner's data, if the current run could be steered to leak it."""
         run = current_run.get()
-        if run is None or not run.content_tainted or not run.private_sources:
+        if run is None or not run.content_tainted or not (run.private_sources or _copies_elsewhere(run)):
             return None
         if action.kind == "browser.navigate" and action.detail.get("chosen"):
             return action.target  # the model wrote this URL; its path and query can carry data

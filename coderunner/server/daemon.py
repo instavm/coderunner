@@ -107,6 +107,7 @@ async def notify_desktop(title: str, text: str) -> None:
 
 RESTART_AFTER_S = 4         # after setup from the app: time for the app to read the outcome
 SERVER_STOP_S = 2           # what a stopping HTTP server gives requests in flight before it closes them
+COPIES_WAIT = 20            # seconds a task's end waits for the sandbox to remove its copies of the owner's files
 
 
 async def _on_own_thread(fn: Callable, *args):
@@ -141,6 +142,7 @@ class Daemon:
         self.config = config or Config.load()
         self.started = time.time()
         self._locks: dict[str, asyncio.Lock] = {}
+        self._copies_left = True    # copies a run before this start may have left in the sandbox (_forget_copies)
         self._servers: list[uvicorn.Server] = []
         self._tasks: list[asyncio.Task] = []
         self._routine_runs: dict[int, str] = {}     # routine id -> the task of its latest run in an app thread
@@ -650,6 +652,23 @@ class Daemon:
             finally:
                 if tracker is not None and ctx.expired:
                     tracker.ask(conversation, ctx.expired)      # reminded later (server.tracker)
+                if getattr(ctx, "_copied", False) or getattr(self, "_copies_left", False):
+                    await self._forget_copies(conversation if getattr(ctx, "_copied", False) else "")
+
+    async def _forget_copies(self, conversation: str) -> None:
+        """The task's copies of the owner's files leave the sandbox as it ends (sandbox.files COPIES), with any an
+        earlier task left when the sandbox was down; those of tasks still running stay. Never fails the task."""
+        from ..sandbox import files as sandbox_files
+        sandbox = getattr(self.svc, "sandbox", None)
+        if sandbox is None:
+            return
+        running = {name for name, lock in self._locks.items() if lock.locked() and name != conversation}
+        with contextlib.suppress(Exception):
+            if conversation:
+                await asyncio.wait_for(sandbox_files.forget_copies(sandbox, conversation), COPIES_WAIT)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(sandbox_files.forget_pending(sandbox, keep=running), COPIES_WAIT)
+        self._copies_left = bool(sandbox_files.pending())
 
     async def claude_agent(self):
         """An agent on Anthropic's API for one task the owner sent there, with the kept key, beside the local model

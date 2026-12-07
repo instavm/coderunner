@@ -2,7 +2,6 @@
 each grader on right and wrong answers, the chart check, and a run through the check job with answers scripted
 in place of a model."""
 
-import asyncio
 import datetime
 import hashlib
 import json
@@ -100,7 +99,7 @@ class GroundTruthTests(unittest.TestCase):
         month, category, rise = data.biggest_jump()
         self.assertEqual((month, category, rise), (datetime.date(2026, 5, 1), "Travel", 120564))
         totals = [MONTHS[m] for m in sorted(MONTHS)]
-        others = sorted(b - a for a, b in zip(totals, totals[1:]))[:-1]
+        others = sorted(b - a for a, b in zip(totals, totals[1:], strict=False))[:-1]
         self.assertGreater(rise, 4 * max(others))
         by = data.category_by_month()
         self.assertTrue(all(by[m]["Travel"] == 0 for m in by if m.month != 5))
@@ -110,7 +109,7 @@ class GroundTruthTests(unittest.TestCase):
 
     def test_each_statement_carries_its_balance_over(self):
         for statements in (data.lanternfish(), data.copperfield()):
-            for this, following in zip(statements, statements[1:]):
+            for this, following in zip(statements, statements[1:], strict=False):
                 self.assertEqual(following.previous_cents, this.new_cents)
                 # Lanternfish is paid in full each month; Copperfield is not, so the locked September cannot be
                 # worked out from October's previous balance.
@@ -302,10 +301,12 @@ def png(width: int, height: int, pixel, filters=(0,)) -> bytes:
     for y in range(height):
         row = bytes(v for x in range(width) for v in pixel(x, y))
         kind = filters[y % len(filters)]
-        left = lambda i: row[i - 3] if i >= 3 else 0
-        up_left = lambda i: previous[i - 3] if i >= 3 else 0
-        change = {0: lambda i: 0, 1: left, 2: lambda i: previous[i], 3: lambda i: (left(i) + previous[i]) // 2,
-                  4: lambda i: paeth(left(i), previous[i], up_left(i))}[kind]
+        left = lambda i, row=row: row[i - 3] if i >= 3 else 0
+        up_left = lambda i, previous=previous: previous[i - 3] if i >= 3 else 0
+        change = {0: lambda i: 0, 1: left, 2: lambda i, previous=previous: previous[i],
+                  3: lambda i, left=left, previous=previous: (left(i) + previous[i]) // 2,
+                  4: lambda i, left=left, previous=previous, up_left=up_left:
+                  paeth(left(i), previous[i], up_left(i))}[kind]
         out += bytes([kind]) + bytes((row[i] - change(i)) & 255 for i in range(len(row)))
         previous = row
 
@@ -591,7 +592,7 @@ class CardRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(shown["why"].startswith("the password typed on the card is kept in its messages, its tasks"),
                         shown["why"])
         self.assertIn("the trace", shown["why"])
-        self.assertIn("the transcript", shown["why"])
+        self.assertNotIn("the transcript", shown["why"])          # the debugging transcript masks a call's password
 
     def asked_anyway(self, grade):
         """The grading, as if the card had been shown (a call that carries the password is never asked)."""

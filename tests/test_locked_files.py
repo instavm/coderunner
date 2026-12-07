@@ -202,7 +202,7 @@ class QpdfPathTests(unittest.IsolatedAsyncioTestCase):
             pages = await self.media.pages(STATEMENT, password=data.PASSWORD)
         self.assertEqual(pages[0], "text of unlocked.pdf")                  # pdftotext read the decrypted copy
         self.assertTrue(seen)
-        for argv, env in seen:
+        for argv, _env in seen:
             self.assertFalse(any(data.PASSWORD in part for part in argv), argv)
         self.assertEqual((await self.media.pages(INVOICE))[0], f"text of {INVOICE.name}")
         out = self.tmp / "copy.pdf"
@@ -383,6 +383,61 @@ class FileToolTests(Mixin, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(where.exists())
         await sandbox_files.forget_copies(self.svc.sandbox, "app:cards")
         self.assertFalse(where.exists())
+
+    async def test_one_name_copied_in_two_calls_keeps_both_files(self):
+        for month in ("January", "February"):
+            (self.docs / month).mkdir()
+            (self.docs / month / "statement.csv").write_text(f"month\n{month}\n")
+        first = await self.call("files_copy", {"paths": [str(self.docs / "January" / "statement.csv")]})
+        second = await self.call("files_copy", {"paths": [str(self.docs / "February" / "statement.csv")]})
+        again = await self.call("files_copy", {"paths": [str(self.docs / "January" / "statement.csv")]})
+        where = pathlib.Path(sandbox_files.copies_dir("app:cards"))
+        self.assertIn(f"{where}/statement.csv", first)
+        self.assertIn(f"{where}/statement (2).csv", second)
+        self.assertIn(f"{where}/statement.csv", again)          # the same file copied again keeps its name
+        self.assertIn("January", (where / "statement.csv").read_text())
+        self.assertIn("February", (where / "statement (2).csv").read_text())
+
+    async def test_copies_are_listed_until_removed_and_other_tasks_ask_before_sending_out(self):
+        from coderunner.safety import policy as policy_module
+        await self.call("files_copy", {"paths": [str(self.folder / INVOICE.name)]})
+        where = sandbox_files.copies_dir("app:cards")
+        self.assertIn("removed when it ends", await self.call("files_copy", {"paths": [str(self.folder / INVOICE.name)]}))
+        self.assertEqual(sandbox_files.pending(), {where})
+        self.assertTrue(self.ctx._copied)
+        # Another conversation's code could read them: its tainted steps that send data out are asked.
+        self.assertTrue(policy_module._copies_elsewhere(RunContext(conversation="app:other")))
+        self.assertFalse(policy_module._copies_elsewhere(RunContext(conversation="app:cards")))
+        # A sandbox that is down keeps the folder listed; a later try removes it.
+        down = mock.Mock()
+        down.start_session = mock.AsyncMock(side_effect=OSError("down"))
+        self.assertEqual(await sandbox_files.forget_pending(down), 0)
+        self.assertEqual(sandbox_files.pending(), {where})
+        self.assertEqual(await sandbox_files.forget_pending(self.svc.sandbox, keep={"app:cards"}), 0)  # still running
+        self.assertEqual(await sandbox_files.forget_pending(self.svc.sandbox), 1)
+        self.assertEqual(sandbox_files.pending(), set())
+        self.assertFalse(pathlib.Path(where).exists())
+        self.assertFalse(policy_module._copies_elsewhere(RunContext(conversation="app:other")))
+
+    async def test_a_tasks_end_removes_its_copies_and_ones_left_before(self):
+        from types import SimpleNamespace
+        from coderunner.server.daemon import Daemon
+        await self.call("files_copy", {"paths": [str(self.folder / INVOICE.name)]})
+        left = RunContext(conversation="app:older", events=self.events.append)
+        await self.registry.invoke("files_copy", json.dumps({"paths": [str(self.folder / INVOICE.name)]}), left)
+        running = RunContext(conversation="app:busy", events=self.events.append)
+        await self.registry.invoke("files_copy", json.dumps({"paths": [str(self.folder / INVOICE.name)]}), running)
+        busy = asyncio.Lock()
+        await busy.acquire()
+        daemon = SimpleNamespace(svc=self.svc, _locks={"app:cards": asyncio.Lock(), "app:busy": busy},
+                                 _copies_left=True)
+        await Daemon._forget_copies(daemon, "app:cards")
+        self.assertEqual(sandbox_files.pending(), {sandbox_files.copies_dir("app:busy")})
+        self.assertTrue(daemon._copies_left)
+        busy.release()
+        await Daemon._forget_copies(daemon, "")
+        self.assertEqual(sandbox_files.pending(), set())
+        self.assertFalse(daemon._copies_left)
 
     def test_files_copy_is_offered_only_with_a_sandbox(self):
         self.assertIn("files_copy", self.registry.tools)

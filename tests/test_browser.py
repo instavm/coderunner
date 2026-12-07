@@ -501,7 +501,7 @@ class RenderTests(unittest.TestCase):
         for k, text in enumerate(heads):
             nodes += [ax(13 + k, "columnheader", text, parent=12, children=[130 + k], backend=13 + k),
                       ax(130 + k, "StaticText", text, parent=13 + k)]
-        for r, (row, cells) in enumerate(zip((21, 31), rows)):
+        for r, (row, cells) in enumerate(zip((21, 31), rows, strict=False)):
             nodes.append(ax(row, "row", parent=20, children=[row + 1 + k for k in range(4)], backend=row))
             for k, text in enumerate(cells):
                 nodes += [ax(row + 1 + k, "cell", text, parent=row, children=[500 + 10 * r + k], backend=row + 1 + k),
@@ -521,6 +521,13 @@ class RenderTests(unittest.TestCase):
             "Season 2026 rate | $1,240 | $2,480 | $1,860",
             "Late fees: $45 for payments over 30 days late; $90 over 60 days."])
         self.assertEqual(refs, {})
+
+    def test_two_equal_rows_are_two_lines(self):
+        # Two charges of the same amount on the same day are two transactions, not one line said twice.
+        same = json.loads(json.dumps(self.fee_table()).replace("Season 2026 rate", "Season 2025 rate")
+                          .replace("$1,240", "$1,210").replace("$2,480", "$2,420").replace("$1,860", "$1,815"))
+        content, _ = render_ax(same)
+        self.assertEqual(content.splitlines().count("Season 2025 rate | $1,210 | $2,420 | $1,815"), 2)
 
     def test_a_layout_table_and_rows_with_controls_keep_their_lines(self):
         nodes = [ax(1, "RootWebArea", "Page", children=[2, 10, 20], backend=1),
@@ -2507,7 +2514,8 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         refs = self.broker._refs[self.broker._active]
         for item, title, address in zip(listed["items"], ("Weather Radar | Radar One", "Rain Maps",
                                                           "2026 Tide Tables for the Coast", "Forecast Radar"),
-                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar")):
+                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar"),
+                                        strict=False):
             with self.subTest(title=title):
                 # The title's link, not the site link before it or the thumbnail's image search; clicked, the page's
                 # own link (the engine's redirect) is followed, as it was.

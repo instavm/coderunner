@@ -80,7 +80,7 @@ def draw(blocks: list[tuple], path: pathlib.Path, title: str) -> None:
             for number, row in enumerate([columns, *rows]):
                 room(ROW)
                 page.setFont("Helvetica-Bold" if number == 0 else "Helvetica", 9)
-                for index, (x, cell) in enumerate(zip(xs, row)):
+                for index, (x, cell) in enumerate(zip(xs, row, strict=False)):
                     if index == right:
                         page.drawRightString(MARGIN + x, y - 10, cell)
                     else:

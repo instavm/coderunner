@@ -25,7 +25,6 @@ import httpx
 
 from coderunner import cli
 from coderunner.agent import RunContext, build_registry
-from coderunner.agent import tools as tools_module
 from coderunner.core import native
 from coderunner.core.audit import AuditLog
 from coderunner.core.config import Config
@@ -151,16 +150,18 @@ class SecretApprovalTests(unittest.IsolatedAsyncioTestCase):
         policy = make_policy({"agent": {"approval_timeout": 0.05}})
         run = SimpleNamespace(unanswered=0, expired=[])
         token = current_run.set(run)
-        self.addCleanup(current_run.reset, token)
-        approval = await policy.ask_secret(password_action(), "owner")
-        self.assertIsNone(await policy.secret(approval.id))
-        self.assertEqual(policy.get(approval.id).status, "expired")
-        self.assertEqual(run.unanswered, 1)
-        self.assertEqual(run.expired[0]["what"], "Password for a.pdf")
-        with mock.patch("coderunner.safety.policy.AWAY_WAIT", 0.01):
-            self.assertEqual(policy._timeout(None), 0.01)
-        with self.assertRaises(KeyError):
-            policy.decide(approval.id, True, secret=TYPED)
+        try:        # reset here, not in a cleanup: Python 3.10 runs a cleanup in another context, where reset fails
+            approval = await policy.ask_secret(password_action(), "owner")
+            self.assertIsNone(await policy.secret(approval.id))
+            self.assertEqual(policy.get(approval.id).status, "expired")
+            self.assertEqual(run.unanswered, 1)
+            self.assertEqual(run.expired[0]["what"], "Password for a.pdf")
+            with mock.patch("coderunner.safety.policy.AWAY_WAIT", 0.01):
+                self.assertEqual(policy._timeout(None), 0.01)
+            with self.assertRaises(KeyError):
+                policy.decide(approval.id, True, secret=TYPED)
+        finally:
+            current_run.reset(token)
 
     async def test_an_owner_rule_that_denies_it_means_never_asking(self):
         policy = make_policy({"policy": {"rules": [{"kind": "files.password", "decision": "deny"}]}})
@@ -168,6 +169,20 @@ class SecretApprovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(policy.store.query("SELECT * FROM approvals"), [])
         allowed = make_policy({"policy": {"rules": [{"kind": "files.password", "decision": "allow"}]}})
         self.assertIsNotNone(await allowed.ask_secret(password_action(), "owner"))     # still asks
+
+    def test_a_file_an_owner_rule_keeps_closed_is_reported_not_asked_for_in_chat(self):
+        from coderunner.agent.tools import locked_line
+        line = locked_line("march.pdf", False, False, refused=True)
+        self.assertIn("stayed locked", line)
+        self.assertIn("do not ask for its password", line)
+        self.assertNotIn("pass it as password", line)
+
+    def test_the_cli_asks_again_on_the_same_card_after_a_wrong_password(self):
+        from coderunner.cli import _prompt_key
+        first = {"id": "ab12", "detail": {"name": "march.pdf"}}
+        again = {"id": "ab12", "detail": {"name": "march.pdf", "tries": 1, "wrong": True}}
+        self.assertNotEqual(_prompt_key(first), _prompt_key(again))
+        self.assertEqual(_prompt_key(again), _prompt_key(dict(again)))
 
     async def test_a_stopped_call_closes_its_card(self):
         policy = make_policy()

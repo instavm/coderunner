@@ -456,8 +456,10 @@ def cmd_browser(args, config: Config) -> int:
 
 def _approval_prompt(config: Config, approval: dict) -> None:
     if approval["kind"] == "files.password":
-        # Typed here, hidden, and sent to the waiting call only (safety.policy SECRET_KINDS).
-        password = getpass.getpass(f"\n🔐 {approval['summary']} ({approval['target']}), Enter to skip: ")
+        # Typed here, hidden, and sent to the waiting call only (safety.policy SECRET_KINDS). A password that did
+        # not open the file keeps the same card, asked again (_prompt_key).
+        wrong = "That did not open it. " if (approval.get("detail") or {}).get("wrong") else ""
+        password = getpass.getpass(f"\n🔐 {wrong}{approval['summary']} ({approval['target']}), Enter to skip: ")
         try:
             _admin(config, "POST", f"/api/approvals/{approval['id']}", {"allow": bool(password), "password": password})
         except RuntimeError as exc:
@@ -472,6 +474,11 @@ def _approval_prompt(config: Config, approval: dict) -> None:
                                                                      "scope": scope or "once"})
     except RuntimeError as exc:
         print(f"   ({exc})")
+
+
+def _prompt_key(approval: dict) -> str:
+    """One prompt per card and try: a password that did not open its file asks again on the same card."""
+    return f"{approval['id']}:{(approval.get('detail') or {}).get('tries', 0)}"
 
 
 def _chat_once(config: Config, message: str, conversation: str) -> str:
@@ -491,8 +498,8 @@ def _chat_once(config: Config, message: str, conversation: str) -> str:
     while thread.is_alive():
         try:
             for approval in _admin(config, "GET", "/api/approvals", timeout=5):
-                if approval["id"] not in seen:
-                    seen.add(approval["id"])
+                if _prompt_key(approval) not in seen:
+                    seen.add(_prompt_key(approval))
                     if sys.stdin.isatty():
                         _approval_prompt(config, approval)
                     else:

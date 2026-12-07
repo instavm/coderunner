@@ -781,7 +781,8 @@ class Tasks:
         sandbox = getattr(self.daemon.svc, "sandbox", None)
         if copied and sandbox is not None:
             # The copies of shared files its tasks put in the sandbox (files_copy), unlocked PDFs among them, go with
-            # the files the owner attached. A sandbox that cannot be reached now keeps them in its /tmp.
+            # the files the owner attached (a task removes its own as it ends; this is for one that could not). A
+            # sandbox that cannot be reached now keeps them listed, and a later task's end removes them.
             from ..sandbox import files as sandbox_files
 
             async def forget() -> None:

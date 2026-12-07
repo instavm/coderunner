@@ -378,6 +378,7 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
     lines: list[str] = []
     refs: dict[int, dict] = {}
     last = [""]                     # the text of the line above: an element's name or a text block
+    last_row = [False]              # whether that line is a table row: two equal rows are two rows (two charges)
     parts: list[str] = []
     owner: list[Any] = [None]
 
@@ -389,9 +390,10 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
         refs[ref] = {"backend": backend, "role": role, "name": name, "password": backend in secret}
         return ref
 
-    def emit(line: str, text: str) -> None:
+    def emit(line: str, text: str, row: bool = False) -> None:
         lines.append(line)
         last[0] = text
+        last_row[0] = row
 
     def flush() -> None:
         text = squash("".join(parts))
@@ -475,8 +477,8 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
         elif role == "row" and (cells := _row_cells(by_id, node_id, clickable)) is not None:
             flush()
             line = CELL_GAP.join(cells)
-            if line != last[0]:
-                emit(line, line)
+            if line != last[0] or last_row[0]:
+                emit(line, line, row=True)
         elif role in INLINE:
             descend(block, covered)
         elif role in REGIONS:

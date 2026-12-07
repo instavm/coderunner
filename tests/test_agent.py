@@ -1308,6 +1308,24 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("No space left on device", logged.output[0])
 
 
+    def test_a_transcript_masks_the_password_a_call_carries(self):
+        import pathlib
+        import tempfile
+        from unittest import mock
+        svc = Svc({"agent": {"transcript": True}})
+        agent = Agent(svc, None, None)
+        call = {"id": "c1", "type": "function",
+                "function": {"name": "file_read", "arguments": json.dumps({"path": "a.pdf", "password": "made-up-pw"})}}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("coderunner.core.paths.assistant_dir", return_value=pathlib.Path(home)):
+            agent._transcript(RunContext(conversation="t-pw"), [{"role": "assistant", "content": "", "tool_calls": [call]}])
+            written = (pathlib.Path(home) / "logs" / "transcripts" / "t-pw.jsonl").read_text()
+        self.assertNotIn("made-up-pw", written)
+        self.assertIn("[hidden]", written)
+        self.assertIn("a.pdf", written)
+        self.assertIn("made-up-pw", call["function"]["arguments"])       # the conversation itself is untouched
+
+
 class AddressTests(unittest.TestCase):
     def test_long_parameter_values_are_cut_but_the_search_stays(self):
         from coderunner.agent.tools import _short_address
