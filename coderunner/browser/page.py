@@ -3,6 +3,8 @@ changes between two renderings."""
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import difflib
 import json
 import re
@@ -28,6 +30,7 @@ SHOWN_REMOVED = 5           # removed lines listed per change; more are counted
 CHANGES_SHARE = 0.7         # changes longer than this share of the page are sent as the whole page
 SMALL_PAGE = 1500           # below this size a page's changes are always sent as changes
 LINK_CHARS = 60             # link addresses are cut to this
+RESULT_LINK_CHARS = 120     # a search result's address, taken out of the engine's redirect (link_target)
 FOOTERS = frozenset({"contentinfo"})     # a page's footer: shown as one line unless the whole page is asked for
 # Landmarks whose lines render_ax records (marks): the main content, and menus that a long page shows as one line.
 REGIONS = frozenset({"main", "navigation"})
@@ -40,6 +43,14 @@ MORE = ("browser_snapshot more=true reads on, start=<text> reads from a later li
 DRAWN_TEXT = 300            # a pointer-cursor box with more text than this is a region, not a control
 DRAWN_NAME = 100            # a drawn control's name, taken from its text, is cut to this
 ELEMENT = re.compile(r'^\[(\d+)\] (\w+)(?: ("(?:[^"\\]|\\.)*"))?')
+# A data table's row is one line, its cells in order between CELL_GAP, the header row the same way: read one cell
+# per line, a row of three figures under three column names far above it gave the figures with nothing saying
+# which column each was in (a model took the third column's figure for the first's). Chrome tells data tables
+# from layout ones: only a data table's rows have the role "row" (a layout table's are "LayoutTableRow").
+CELLS = frozenset({"cell", "gridcell", "columnheader", "rowheader"})
+CELL_GAP = " | "
+EMPTY_CELL = "–"            # an empty cell keeps its place, so the cells after it stay under their column names
+NOT_IN_ROW = INTERACTIVE | {"heading", "row", "table", "grid", "treegrid"}   # a row holding these keeps its lines
 
 
 def ax_value(field: Any) -> Any:
@@ -169,15 +180,70 @@ def fit(lines: list[str], limit: int, marks: dict | None = None, near: int | Non
     return "\n".join(out), entries[end - 1][1] if end else 0
 
 
+def _web_address(text: str) -> bool:
+    """A whole http(s) address: a host with a dot in it (a redirect cut short decodes to "https://ta")."""
+    if not text or len(text) > 2048 or any(c.isspace() or ord(c) < 32 or c in '<>"' for c in text):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(text)
+        parts.port                                      # noqa: B018 - a port that is not a number raises
+    except ValueError:
+        return False
+    host = parts.hostname or ""
+    return parts.scheme in ("http", "https") and ("." in host.strip(".") or ":" in host)
+
+
+def _engine(host: str, name: str) -> bool:
+    """A search engine's own host: bing.com and its subdomains, google.com or google.co.in, ..."""
+    if name == "google":
+        return re.fullmatch(r"(?:[\w-]+\.)*google\.(?:com?\.)?[a-z]{2,3}", host) is not None
+    return host == f"{name}.com" or host.endswith(f".{name}.com")
+
+
+def link_target(url: str) -> str:
+    """Where a link leads: the address inside a search engine's redirect (Bing /ck/a?…&u=a1<URL-safe base64>,
+    DuckDuckGo /l/?uddg=<address>, Google /url?q=<address>), else the link itself. Shown the redirect cut short,
+    a planner made up the result addresses it wanted to read: 18 of 35 web_read addresses failed in one bench, 9
+    of them 404s. Only a value that is a whole http(s) address is taken; anything else leaves the link as it is."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host, path = (parts.hostname or "").lower(), parts.path
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+    found = ""
+    if _engine(host, "bing") and path == "/ck/a":
+        value = (query.get("u") or [""])[0]
+        if value.startswith("a1") and re.fullmatch(r"[A-Za-z0-9_-]+", value[2:]):
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                found = base64.urlsafe_b64decode(value[2:] + "=" * (-len(value[2:]) % 4)).decode("utf-8")
+    elif _engine(host, "duckduckgo") and path in ("/l", "/l/"):
+        found = (query.get("uddg") or [""])[0]
+    elif _engine(host, "google") and path == "/url":
+        found = (query.get("q") or query.get("url") or [""])[0]
+    return found if _web_address(found) else url
+
+
+def cut_address(url: str, limit: int) -> str:
+    """An address in at most about `limit` characters. Tracking parameters fill most long links and the path says
+    where a link goes, so the parameters go first ("?…"); a path longer than the limit is cut."""
+    if len(url) <= limit:
+        return url
+    path = url.split("?", 1)[0]
+    return path + "?…" if "?" in url and len(path) < limit else url[:limit - 1] + "…"
+
+
 def short_url(url: str, page_url: str) -> str:
+    """A link's address as shown: where it leads (link_target), on the same site as the page its path. A search
+    result's address keeps its whole path up to RESULT_LINK_CHARS, so the model can open it again; other links
+    are cut to LINK_CHARS."""
+    target_url = link_target(url)
+    limit = RESULT_LINK_CHARS if target_url != url else LINK_CHARS
+    url = target_url
     target, page = urllib.parse.urlsplit(url), urllib.parse.urlsplit(page_url)
     if target.scheme in ("http", "https") and (target.scheme, target.netloc) == (page.scheme, page.netloc):
         url = urllib.parse.urlunsplit(("", "", target.path or "/", target.query, target.fragment))
-    if len(url) <= LINK_CHARS:
-        return url
-    # Tracking parameters fill most long links; the path says where a link goes.
-    path = url.split("?", 1)[0]
-    return path + "?…" if "?" in url and len(path) < LINK_CHARS else url[:LINK_CHARS - 1] + "…"
+    return cut_address(url, limit)
 
 
 def _element_line(ref: int, role: str, name: str, node: dict, props: dict, page_url: str, secret: bool) -> str:
@@ -220,6 +286,46 @@ def _subtree_text(by_id: dict, root: str, limit: int) -> str:
                 continue
         stack.extend(reversed(node.get("childIds") or []))
     return " ".join(words)
+
+
+def _row_cells(by_id: dict, row: str, clickable: frozenset | set) -> list[str] | None:
+    """The text of a table row's cells in order, or None when the row is not plain text (it holds a link, a
+    button, a heading, a box the page draws as a control, or a table of its own: those keep their own lines and
+    numbers) or has fewer than two cells."""
+    cells: list[str] = []
+    stack = list(reversed(by_id[row].get("childIds") or []))
+    while stack:
+        node = by_id.get(stack.pop())
+        if node is None:
+            continue
+        role = str(ax_value(node.get("role")) or "")
+        if role in CELLS:
+            words, inside = [], list(reversed(node.get("childIds") or []))
+            while inside:
+                part = by_id.get(inside.pop())
+                if part is None:
+                    continue
+                kind = str(ax_value(part.get("role")) or "")
+                props = {p.get("name"): ax_value(p.get("value")) for p in part.get("properties", [])}
+                if (kind in NOT_IN_ROW and not part.get("ignored")) or part.get("backendDOMNodeId") in clickable \
+                        or props.get("editable") in ("richtext", "plaintext"):
+                    return None
+                if (kind == "StaticText" or kind in IMAGES) and not part.get("ignored"):
+                    text = squash(str(ax_value(part.get("name")) or ""))
+                    if text:
+                        words.append(text)
+                    if kind == "StaticText":
+                        continue
+                inside.extend(reversed(part.get("childIds") or []))
+            text = " ".join(words) or squash(str(ax_value(node.get("name")) or ""))
+            cells.append(text or EMPTY_CELL)
+        elif role in NOT_IN_ROW or role == "StaticText":
+            return None                     # text or controls outside the cells: not a plain row
+        else:
+            stack.extend(reversed(node.get("childIds") or []))
+    if len(cells) < 2 or all(cell == EMPTY_CELL for cell in cells):
+        return None
+    return cells
 
 
 def _drawn_control(by_id: dict, node: dict, props: dict, clickable: frozenset | set) -> str | None:
@@ -267,6 +373,7 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
     lines: list[str] = []
     refs: dict[int, dict] = {}
     last = [""]                     # the text of the line above: an element's name or a text block
+    last_row = [False]              # whether that line is a table row: two equal rows are two rows (two charges)
     parts: list[str] = []
     owner: list[Any] = [None]
 
@@ -278,9 +385,10 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
         refs[ref] = {"backend": backend, "role": role, "name": name, "password": backend in secret}
         return ref
 
-    def emit(line: str, text: str) -> None:
+    def emit(line: str, text: str, row: bool = False) -> None:
         lines.append(line)
         last[0] = text
+        last_row[0] = row
 
     def flush() -> None:
         text = squash("".join(parts))
@@ -352,6 +460,11 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
             ref = number(node["backendDOMNodeId"], drawn, text)
             refs[ref]["drawn"] = True
             emit(_element_line(ref, drawn, text, node, {}, page_url, False), text)   # its text is its name
+        elif role == "row" and (cells := _row_cells(by_id, node_id, clickable)) is not None:
+            flush()
+            line = CELL_GAP.join(cells)
+            if line != last[0] or last_row[0]:
+                emit(line, line, row=True)
         elif role in INLINE:
             descend(block, covered)
         elif role in REGIONS:

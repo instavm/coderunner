@@ -166,7 +166,7 @@ class ClaudeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await check.commits("Site: x"))                       # no letter: the owner is asked
         sent = self.requests[0][1]
         self.assertIn("commit", sent["system"][0]["text"])
-        self.assertEqual(len(sent["messages"]), 19)                             # nine examples, then the step
+        self.assertEqual(len(sent["messages"]), 23)                             # eleven examples, then the step
         self.assertEqual(json.loads(sent["messages"][-1]["content"][0]["text"])["state"],
                          'Site: x\nAction: click button "Next month"')
         self.assertFalse({"temperature", "tools"} & set(sent))

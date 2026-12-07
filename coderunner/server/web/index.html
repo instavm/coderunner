@@ -132,29 +132,48 @@ function speak(text) {
   speechSynthesis.speak(utterance);
 }
 
-async function decide(id, allow, scope) {
-  await api("/api/approvals/" + id, {method: "POST", body: JSON.stringify({allow, scope})});
+async function decide(id, allow, scope, password) {
+  const body = password === undefined ? {allow, scope} : {allow, password};
+  await api("/api/approvals/" + id, {method: "POST", body: JSON.stringify(body)});
   loadApprovals();
 }
 async function loadApprovals() {
   if (!paired) return;
+  // A password being typed is not wiped by the list redrawing under it.
+  if (document.activeElement?.type === "password" && $("approvalList").contains(document.activeElement)) return;
   const items = await api("/api/approvals");
   $("count").innerHTML = items.length ? `<span class="badge">${items.length}</span>` : "";
   $("approvalList").innerHTML = items.length ? "" : '<p class="muted">Nothing waiting for you.</p>';
   for (const a of items) {
     const div = document.createElement("div");
     div.className = "card" + (a.risk === "high" ? " risk-high" : "");
-    const scopes = a.risk === "high" ? [["once", "Allow once"]] :
+    // A file's password: typed in its own field and sent to the waiting call only (safety.policy SECRET_KINDS).
+    const secret = a.kind === "files.password";
+    const scopes = secret ? [] : a.risk === "high" ? [["once", "Allow once"]] :
       [["once", "Allow once"], ["session", "Until restart"], ["day", "For a day"], ["always", "Always"]];
     div.innerHTML = `<div><strong>${esc(a.summary)}</strong></div>
       <div class="muted">${esc(a.kind)} · ${esc(a.target)} · from ${esc(a.origin)}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"></div>`;
     const row = div.lastElementChild;
+    if (secret) {
+      if (a.detail?.wrong) row.insertAdjacentHTML("beforebegin", '<div class="muted">That did not open it.</div>');
+      const field = document.createElement("input");
+      field.type = "password"; field.placeholder = "Password"; field.autocomplete = "off";
+      const open = document.createElement("button"); open.className = "act"; open.textContent = "Open";
+      open.onclick = () => {
+        const typed = field.value;
+        if (!typed) return;
+        field.value = ""; field.blur();         // the card redraws: asked again if it did not open the file
+        decide(a.id, true, "once", typed);
+      };
+      field.onkeydown = (ev) => { if (ev.key === "Enter") open.onclick(); };
+      row.append(field, open);
+    }
     for (const [scope, label] of scopes) {
       const b = document.createElement("button"); b.className = "act"; b.textContent = label;
       b.onclick = () => decide(a.id, true, scope); row.appendChild(b);
     }
-    const d = document.createElement("button"); d.className = "act deny"; d.textContent = "Deny";
+    const d = document.createElement("button"); d.className = "act deny"; d.textContent = secret ? "Skip" : "Deny";
     d.onclick = () => decide(a.id, false, "once"); row.appendChild(d);
     $("approvalList").appendChild(div);
   }

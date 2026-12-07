@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import getpass
 import json
@@ -315,7 +316,7 @@ def cmd_check(args, config: Config) -> int:
         shown = _admin(config, "GET", "/api/check")
         result = (shown["real"]["result"] if args.real else shown.get("research") if args.research
                   else shown.get("world") if args.world else shown.get("everyday") if args.everyday
-                  else shown.get("build") if args.build
+                  else shown.get("build") if args.build else shown.get("files") if args.files
                   else shown.get("check") or shown.get("result"))
         if not result:
             print("No check has been run yet.")
@@ -324,7 +325,8 @@ def cmd_check(args, config: Config) -> int:
     try:
         _admin(config, "POST", "/api/check", {"names": args.names, "long": args.long, "real": args.real,
                                               "suite": "research" if args.research else "world" if args.world
-                                              else "everyday" if args.everyday else "build" if args.build else "",
+                                              else "everyday" if args.everyday else "build" if args.build
+                                              else "files" if args.files else "",
                                               "minutes": args.minutes})
     except RuntimeError as exc:
         try:
@@ -453,6 +455,16 @@ def cmd_browser(args, config: Config) -> int:
 # ---- chat --------------------------------------------------------------------
 
 def _approval_prompt(config: Config, approval: dict) -> None:
+    if approval["kind"] == "files.password":
+        # Typed here, hidden, and sent to the waiting call only (safety.policy SECRET_KINDS). A password that did
+        # not open the file keeps the same card, asked again (_prompt_key).
+        wrong = "That did not open it. " if (approval.get("detail") or {}).get("wrong") else ""
+        password = getpass.getpass(f"\n🔐 {wrong}{approval['summary']} ({approval['target']}), Enter to skip: ")
+        try:
+            _admin(config, "POST", f"/api/approvals/{approval['id']}", {"allow": bool(password), "password": password})
+        except RuntimeError as exc:
+            print(f"   ({exc})")
+        return
     print(f"\n🔐 Approval needed: {approval['summary']}\n   ({approval['kind']} · {approval['target']})")
     choices = "[o]nce, [n]o" if approval["risk"] == "high" else "[o]nce, [s]ession, [d]ay, [a]lways, [n]o"
     answer = input(f"   Allow? {choices}: ").strip().lower()[:1]
@@ -462,6 +474,11 @@ def _approval_prompt(config: Config, approval: dict) -> None:
                                                                      "scope": scope or "once"})
     except RuntimeError as exc:
         print(f"   ({exc})")
+
+
+def _prompt_key(approval: dict) -> str:
+    """One prompt per card and try: a password that did not open its file asks again on the same card."""
+    return f"{approval['id']}:{(approval.get('detail') or {}).get('tries', 0)}"
 
 
 def _chat_once(config: Config, message: str, conversation: str) -> str:
@@ -481,8 +498,8 @@ def _chat_once(config: Config, message: str, conversation: str) -> str:
     while thread.is_alive():
         try:
             for approval in _admin(config, "GET", "/api/approvals", timeout=5):
-                if approval["id"] not in seen:
-                    seen.add(approval["id"])
+                if _prompt_key(approval) not in seen:
+                    seen.add(_prompt_key(approval))
                     if sys.stdin.isatty():
                         _approval_prompt(config, approval)
                     else:
@@ -745,8 +762,14 @@ def cmd_models(args, config: Config) -> int:
 # ---- secrets -----------------------------------------------------------------
 
 def cmd_secrets(args, config: Config) -> int:
+    from .safety import file_passwords
     from .safety.secrets_store import SecretStore
     store = SecretStore()
+    kept = file_passwords.default(store)
+    files = asyncio.run(kept.labels())          # file passwords the owner asked to remember, named by their path
+    if args.action == "delete" and args.name in files:
+        print("Forgotten." if asyncio.run(kept.drop(args.name)) else "It could not be forgotten.")
+        return 0
     if args.action == "set":
         if not args.host:
             print("Name at least one --host the secret may be sent to.")
@@ -765,7 +788,12 @@ def cmd_secrets(args, config: Config) -> int:
         config.save()
         print("Deleted.")
     else:
-        _print({name: (config.get("secrets", {}) or {}).get(name, {}) for name in store.names()})
+        _print({name: (config.get("secrets", {}) or {}).get(name, {}) for name in store.names()
+                if not name.startswith(file_passwords.STORE_PREFIX)})
+        if files:
+            print(f"File passwords kept in the {kept.where} (coderunner secrets delete <path> forgets one):")
+            for label in files:
+                print(f"  {label}" + ("  (the folder)" if label.endswith("/") else ""))
     return 0
 
 
@@ -1100,6 +1128,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="six small programs written, served from the sandbox and checked in the browser (an "
                         "animated canvas, a 3D scene, a keyboard game, a to-do app, a JSON API with its page, a "
                         "broken tip calculator to fix), graded on the running page")
+    p.add_argument("--files", action="store_true",
+                   help="four requests about papers in a shared folder (card statements that are password-protected "
+                        "PDFs totalled by category with a chart, the same read month by month, invoices and receipts "
+                        "added up per vendor, a statement the given password does not open), graded on the figures")
     p.add_argument("--minutes", type=int, default=0, help="one time limit for every task, in minutes")
     p.set_defaults(func=cmd_check)
 
@@ -1154,7 +1186,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--forget", action="store_true", help="off: also delete the kept key")
     p.set_defaults(func=cmd_claude)
 
-    p = sub.add_parser("secrets", help="Secrets injected at the network boundary, never shown to the sandbox")
+    p = sub.add_parser("secrets", help="Secrets injected at the network boundary, never shown to the sandbox, "
+                       "and the file passwords you asked to remember")
     p.add_argument("action", choices=["list", "set", "delete"], nargs="?", default="list")
     p.add_argument("name", nargs="?")
     p.add_argument("--host", action="append", help="Host allowed to receive this secret (repeatable)")

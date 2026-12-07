@@ -80,7 +80,20 @@ DEFAULTS: dict[str, Decision] = {
     "schedule.create": Decision.ALLOW,
     "schedule.update": Decision.ALLOW,
     "data.share": Decision.ASK,           # see the module docstring
+    "files.password": Decision.ASK,       # the owner types a protected file's password on a card (ask_secret)
 }
+
+# Approvals answered with something the owner types (a file's password) rather than a yes. The typed secret is
+# held in memory for that approval alone and handed to the waiting tool call: it is never stored with the
+# approval, written to the audit log or shown in Approval.public(), and no standing grant answers one.
+SECRET_KINDS = {"files.password"}
+
+
+def asks_owner_to_type(origin: str) -> bool:
+    """Whether a task from this origin may ask the owner to type a secret on a card: the app's own tasks (the
+    owner's session or a paired device, as server.tasks.by_owner). A chat channel would carry the secret in its
+    messages, and a routine or the check runs with nobody at the app."""
+    return origin in ("owner", "admin-token") or origin.startswith("device:")
 
 # High-risk kinds never accept standing grants, only one-time approval.
 HIGH_RISK = {"browser.sensitive", "channel.send", "connector.send", "system.setting", "phone.call"}
@@ -129,6 +142,13 @@ class Approval:
             "created", "scope", "decided", "decided_by")}
 
 
+def _copies_elsewhere(run) -> bool:
+    """Whether another conversation's copies of the owner's files are in the sandbox, where this run's code can read
+    them (sandbox.files COPIES): a task running beside this one, or copies left while the sandbox was down."""
+    from ..sandbox import files as sandbox_files
+    return bool(sandbox_files.pending() - {sandbox_files.copies_dir(getattr(run, "conversation", ""))})
+
+
 def _matches(pattern: str, target: str) -> bool:
     pattern, target = pattern.lower(), target.lower()
     if pattern == target or pattern == "*":
@@ -146,6 +166,10 @@ class Policy:
         self._session_grants: list[tuple[str, str]] = []
         self._waiters: dict[str, asyncio.Future] = {}
         self._listeners: list[Callable[[Approval], Awaitable[None] | None]] = []
+        # Secret approval id -> (what the owner typed, remember it), until the waiting call takes it; and who
+        # answered, until the approval ends.
+        self._secrets: dict[str, tuple[str, bool]] = {}
+        self._answered_by: dict[str, str] = {}
 
     # ---- decisions -------------------------------------------------------
 
@@ -224,16 +248,11 @@ class Policy:
 
     async def check(self, action: Action, origin: str = "agent", wait: float | None = None) -> bool:
         decision = self.evaluate(action)
-        timeout = wait if wait is not None else float(self.config.get("agent.approval_timeout", 300))
+        timeout = self._timeout(wait)
         run, destination = current_run.get(), self._leak_destination(action)
-        if wait is None and getattr(run, "unanswered", 0):
-            # The owner let an approval of this task expire: they are away. The next ones are still shown, but
-            # the task waits a short while for each, not the full time again (four expired one after another
-            # held a real task for twenty minutes). Declining is the safe side.
-            timeout = min(timeout, AWAY_WAIT)
         if decision is not Decision.DENY and destination is not None and destination not in run.shared \
                 and ANYWHERE not in run.shared:
-            sources = sorted(run.private_sources)
+            sources = sorted(run.private_sources) or ["files copied into the VM by another task"]
             note = (f"This task has read untrusted content and holds data from your {', '.join(sources)}; "
                     f"allow it to use that data on {destination} for the rest of the task.")
             if decision is Decision.ASK:
@@ -258,6 +277,17 @@ class Policy:
             run.shared.add(destination)
         return allowed
 
+    def _timeout(self, wait: float | None) -> float:
+        if wait is not None:
+            return wait
+        timeout = float(self.config.get("agent.approval_timeout", 300))
+        if getattr(current_run.get(), "unanswered", 0):
+            # The owner let an approval of this task expire: they are away. The next ones are still shown, but
+            # the task waits a short while for each, not the full time again (four expired one after another
+            # held a real task for twenty minutes). Declining is the safe side.
+            timeout = min(timeout, AWAY_WAIT)
+        return timeout
+
     async def _decide(self, action: Action, decision: Decision, origin: str, timeout: float) -> bool:
         if decision is not Decision.ASK:
             self.audit.write("policy", kind=action.kind, target=action.target, decision=decision.value,
@@ -269,7 +299,7 @@ class Policy:
     def _leak_destination(self, action: Action) -> str | None:
         """Where this action could carry the owner's data, if the current run could be steered to leak it."""
         run = current_run.get()
-        if run is None or not run.content_tainted or not run.private_sources:
+        if run is None or not run.content_tainted or not (run.private_sources or _copies_elsewhere(run)):
             return None
         if action.kind == "browser.navigate" and action.detail.get("chosen"):
             return action.target  # the model wrote this URL; its path and query can carry data
@@ -318,23 +348,103 @@ class Policy:
             if not expire:
                 still_open = True
                 return None
-            self._finish(approval_id, "expired", "once", "timeout")
-            run = current_run.get()
-            if run is not None and hasattr(run, "unanswered"):
-                run.unanswered += 1
-            if run is not None and isinstance(getattr(run, "expired", None), list):
-                row = self.get(approval_id)
-                if row is not None and row.summary:
-                    run.expired.append({"what": row.summary, "at": time.time()})
+            self._expire(approval_id)
             return False
         finally:
             if not still_open:
                 self._waiters.pop(approval_id, None)
 
-    def decide(self, approval_id: str, allow: bool, scope: str = "once", decided_by: str = "owner") -> Approval:
+    def _expire(self, approval_id: str) -> None:
+        """An approval nobody answered in time: closed, and counted against the run that asked."""
+        self._finish(approval_id, "expired", "once", "timeout")
+        run = current_run.get()
+        if run is not None and hasattr(run, "unanswered"):
+            run.unanswered += 1
+        if run is not None and isinstance(getattr(run, "expired", None), list):
+            row = self.get(approval_id)
+            if row is not None and row.summary:
+                run.expired.append({"what": row.summary, "at": time.time()})
+
+    # ---- approvals answered with a typed secret (SECRET_KINDS) -------------------------------------------
+
+    async def ask_secret(self, action: Action, origin: str) -> Approval | None:
+        """Ask the owner to type a secret (a file's password) on a card; None where an owner rule denies the
+        kind. Rules and grants that allow it change nothing: only a typed secret answers it."""
+        if self.evaluate(action) is Decision.DENY:
+            self.audit.write("policy", kind=action.kind, target=action.target, decision="deny", origin=origin,
+                             tainted=action.tainted)
+            return None
+        return await self.request(action, origin)
+
+    async def secret(self, approval_id: str, wait: float | None = None) -> tuple[str, bool] | None:
+        """What the owner typed for a secret approval and whether to remember it, or None when they declined or
+        let it expire (approval_timeout, shorter once the owner looks away). The approval stays open while the
+        caller tries the secret: it ends it with settle(), or asks again on the same card with again()."""
+        future = self._waiters.get(approval_id)
+        if future is None:
+            return None
+        try:
+            allowed = await asyncio.wait_for(asyncio.shield(future), self._timeout(wait))
+        except asyncio.TimeoutError:
+            self._waiters.pop(approval_id, None)
+            self._expire(approval_id)
+            return None
+        secret, remember = self._secrets.pop(approval_id, ("", False))
+        if not allowed or not secret:
+            self._waiters.pop(approval_id, None)
+            self._answered_by.pop(approval_id, None)
+            return None
+        return secret, remember
+
+    def again(self, approval_id: str, tries: int) -> None:
+        """The secret typed did not work: the same card asks again, saying so (approval.again in the thread)."""
+        approval = self.get(approval_id)
+        if approval is None or approval.status != "pending":
+            return
+        detail = {**approval.detail, "tries": tries, "wrong": True}
+        self.store.execute("UPDATE approvals SET detail = ? WHERE id = ?", (json.dumps(detail), approval_id))
+        self._waiters[approval_id] = asyncio.get_running_loop().create_future()
+        self.audit.write("approval.again", id=approval_id, kind=approval.kind, tries=tries)
+
+    def settle(self, approval_id: str, opened: bool) -> None:
+        """A secret approval ends: what the owner typed worked ("approved"), or the last try did not ("failed")."""
+        self._secrets.pop(approval_id, None)
+        self._waiters.pop(approval_id, None)
+        decided_by = self._answered_by.pop(approval_id, "") or "owner"
+        self._finish(approval_id, "approved" if opened else "failed", "once", decided_by)
+
+    def close(self, approval_id: str) -> None:
+        """A secret approval whose call stopped before it ended (the task was stopped): closed, nothing kept."""
+        self._secrets.pop(approval_id, None)
+        self._answered_by.pop(approval_id, None)
+        if self._waiters.pop(approval_id, None) is not None:
+            self._finish(approval_id, "expired", "once", "stopped")
+
+    def _answer_secret(self, approval: Approval, allow: bool, decided_by: str, secret: str,
+                       remember: bool) -> Approval:
+        future = self._waiters.get(approval.id)
+        if future is None or future.done() or approval.id in self._secrets:
+            # Being tried now (its card asks again if it did not work), or nobody waits for it any more.
+            raise KeyError(f"No pending approval {approval.id}")
+        if allow and not secret:
+            raise ValueError("This needs the password, typed in the app.")
+        if allow:
+            self._secrets[approval.id] = (secret, bool(remember))
+            self._answered_by[approval.id] = decided_by
+        else:
+            self._finish(approval.id, "denied", "once", decided_by)
+        future.get_loop().call_soon_threadsafe(future.set_result, bool(allow))
+        return self.get(approval.id)
+
+    def decide(self, approval_id: str, allow: bool, scope: str = "once", decided_by: str = "owner",
+               secret: str = "", remember: bool = False) -> Approval:
+        """The owner's answer. A secret approval (SECRET_KINDS) is allowed only with the secret typed, which
+        goes to the waiting call alone; its approval ends when that call has tried it (settle)."""
         approval = self.get(approval_id)
         if approval is None or approval.status != "pending":
             raise KeyError(f"No pending approval {approval_id}")
+        if approval.kind in SECRET_KINDS:
+            return self._answer_secret(approval, allow, decided_by, secret, remember)
         if scope not in SCOPES:
             raise ValueError(f"scope must be one of {', '.join(SCOPES)}")
         if not allow or approval.kind in HIGH_RISK:

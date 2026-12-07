@@ -117,6 +117,25 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("Davidoff coffee" in str(c) for c in said), said)
             self.assertTrue(any("did not finish" in str(c) for c in said), said)
 
+    async def test_an_answer_written_beside_a_tool_call_is_told_it_is_not_shown(self):
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.sandbox = FakeSandbox()
+            svc.llm = LLM(fake.base_url, "test")
+            svc.registry = build_registry(svc)
+            answer = ("Six months of purchases total $640.10. By category: Rent $400.00, Food $180.10 and Bus $60.00. "
+                      "The shop you spent the most at is Alder Foods, at $150.00, ahead of Birch Books at $30.10. "
+                      "The chart is saved below.")
+            remark = "Adding these up."
+            fake.script = [{**tool_call("run_python", {"code": "print(1)"}), "content": remark},
+                           {**tool_call("run_python", {"code": "print(2)"}), "content": answer},
+                           {"role": "assistant", "content": "Rent $400.00, Food $180.10, Bus $60.00."}]
+            await Agent(svc, svc.llm, svc.registry).run(RunContext(conversation="t-beside"), "Total by category?")
+            results = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
+            self.assertNotIn("not shown to the owner", results[0])       # a remark on the step is left alone
+            self.assertIn("not shown to the owner", results[1])
+            await svc.llm.aclose()
+
     async def test_a_line_in_a_calls_say_field_is_said_in_the_thread_and_not_given_to_the_tool(self):
         with FakeOpenAI() as fake:
             svc = Svc()
@@ -357,6 +376,28 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.read, ["Cola Zero 500 ml ₹40 (https://shop.example/p/1)", "Lemon Fizz ₹25"])
         from coderunner.agent.journal import CTX_FIELDS
         self.assertEqual(CTX_FIELDS["read"], 40)                             # kept over a restart
+
+    async def test_a_search_result_shows_the_address_it_leads_to(self):
+        import base64
+        from types import SimpleNamespace
+        from coderunner.agent.tools import browser_tools
+        address = "https://tide-notes.example/data/all/coast/2026-tide-tables/"
+        wrapped = ("https://www.bing.com/ck/a?!&&p=7c3e9a1f0b5d2e8c4a6f1b9d3e7a0c5f2b8d4e61&ptn=3&ver=2&hsh=4"
+                   "&fclid=1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b&u=a1"
+                   + base64.urlsafe_b64encode(address.encode()).decode().rstrip("=") + "&ntb=1")
+
+        class Broker:
+            async def items(self, **options):
+                return {"ok": True, "url": "https://www.bing.com/search?q=tide+tables", "total": 2,
+                        "items": [{"text": "2026 Tide Tables", "href": wrapped, "ref": 4397},
+                                  {"text": "More news", "href": "https://www.bing.com/news/search?q=tides", "ref": 4398}]}
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, read=[])
+        listed = await tools["browser_list"].handler({}, ctx)
+        self.assertIn(f"[4397] 2026 Tide Tables -> {address}\n", listed)
+        self.assertIn("[4398] More news -> /news/search?q=tides", listed)         # the engine's own page, as it was
+        self.assertNotIn("ck/a", listed)
+        self.assertEqual(ctx.read[0], f"2026 Tide Tables ({address})")
 
     async def test_a_tool_that_fails_and_a_model_that_stops_answering_are_said_without_plumbing(self):
         with FakeOpenAI() as fake:
@@ -1249,6 +1290,40 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TranscriptTests(unittest.TestCase):
+    def test_a_transcript_that_cannot_be_written_does_not_fail_the_run(self):
+        import errno
+        import pathlib
+        import tempfile
+        from unittest import mock
+        svc = Svc({"agent": {"transcript": True}})
+        agent = Agent(svc, None, None)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("coderunner.core.paths.assistant_dir", return_value=pathlib.Path(home)), \
+                mock.patch("builtins.open", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+                self.assertLogs("coderunner.agent.loop", "WARNING") as logged:
+            agent._transcript(RunContext(conversation="t-full"), [{"role": "user", "content": "hi"}])
+        self.assertIn("No space left on device", logged.output[0])
+
+
+    def test_a_transcript_masks_the_password_a_call_carries(self):
+        import pathlib
+        import tempfile
+        from unittest import mock
+        svc = Svc({"agent": {"transcript": True}})
+        agent = Agent(svc, None, None)
+        call = {"id": "c1", "type": "function",
+                "function": {"name": "file_read", "arguments": json.dumps({"path": "a.pdf", "password": "made-up-pw"})}}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("coderunner.core.paths.assistant_dir", return_value=pathlib.Path(home)):
+            agent._transcript(RunContext(conversation="t-pw"), [{"role": "assistant", "content": "", "tool_calls": [call]}])
+            written = (pathlib.Path(home) / "logs" / "transcripts" / "t-pw.jsonl").read_text()
+        self.assertNotIn("made-up-pw", written)
+        self.assertIn("[hidden]", written)
+        self.assertIn("a.pdf", written)
+        self.assertIn("made-up-pw", call["function"]["arguments"])       # the conversation itself is untouched
 
 
 class AddressTests(unittest.TestCase):

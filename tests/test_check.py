@@ -323,6 +323,24 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(re.search(parts["news"]["three items"], news, re.I | re.S))
         self.assertFalse(re.search(parts["news"]["three items"], news.split("\n\n")[0], re.I | re.S))
 
+    def test_bold_figures_and_labels_count_for_a_tasks_parts(self):
+        # A correct German plan whose table had "| **8** |" for its last week failed "missing eight weeks".
+        from coderunner.server import realworld
+        plan = next(t for t in realworld.EVERYDAY if t.name == "laufplan")
+        rows = "\n".join(f"| **{n}** | Mo: {n + 1} km locker – Mi: Ruhetag – Sa: {n + 2} km |" for n in range(1, 9))
+        answer = ("Hier ist dein Plan für den ersten 10-km-Lauf ab Montag, 4. Januar 2027, mit einer Pause nach "
+                  "jedem Lauf und der Steigerung, die du dir wünschst:\n\n| Woche | Läufe |\n|---|---|\n" + rows)
+        self.assertEqual(realworld.grade(plan, answer, [], [], [])[0], "passed")
+        for row in ("| 8. | Sa: 10 km |", "| W8 | Sa: 10 km |", "8. Woche: Sa 10 km"):
+            self.assertNotIn("eight weeks", realworld.grade(plan, answer.replace(rows, row), [], [], [])[1], row)
+        self.assertIn("eight weeks", realworld.grade(plan, answer.replace(rows, "| **7** | Sa: 9 km |"), [], [], [])[1])
+        task = realworld.Real("plans", "bills", "", "", {"84 days": r"84\s?days", "a pick": r"best value"}, links=0)
+        self.assertEqual(realworld.grade(task, "Both run **84** days; the __best value__ is Plan B.", [], [], [])[0],
+                         "passed")
+        steps = realworld.Real("steps", "subscription", "", "", {"the steps": realworld.STEPS}, links=0)
+        self.assertEqual(realworld.grade(steps, "* Write to the club.\n* Then send the form back.", [], [], [])[0],
+                         "passed")
+
     def test_tasks_abroad_are_graded_in_their_own_language_and_currency(self):
         from coderunner.server import realworld
         world = {t.name: t for t in realworld.WORLD}
@@ -348,6 +366,48 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state, "passed", why)
         self.assertIn("scores of 90% or more", realworld.grade(world["streaming"], films.replace("96%", "86%")
                                                                .replace("100%", "88%"), [], [], [])[1])
+
+    def test_a_short_answer_in_portuguese_is_graded_as_portuguese(self):
+        import re
+
+        from coderunner.server import realworld
+        short = ("Você tem três boas opções de manhã, saídas de São Paulo no dia 5, todas via Viação Azul: 06:00 → 13:30 "
+                 "(R$ 131,90), 10:00 → 16:30 (R$ 269,50) e 11:30 → 19:20 (R$ 124,90).")
+        english = ("Three morning departures that day from Rodoviária do Tietê to Rio de Janeiro: 07:30 → 13:45 "
+                   "(R$ 149,99), 08:15 → 14:20 and 09:30 → 15:40. Preço médio on the page: R$ 160.")
+        self.assertTrue(re.search(realworld.PORTUGUESE, short, re.I | re.S))
+        self.assertFalse(re.search(realworld.PORTUGUESE, english, re.I | re.S))
+
+    def test_five_dinners_named_in_one_sentence_count_as_five(self):
+        import re
+
+        from coderunner.server import realworld
+        five = next(t for t in realworld.EVERYDAY if t.name == "dinners").parts["five dinners"]
+        named = ("Five dinners for two (next week): veggie chilli, chickpea tikka masala, mushroom risotto, "
+                 "butternut squash lasagne, tofu stir-fry.\n\nPriced at one shop:\n- Kidney beans 400 g x2: 0.78")
+        self.assertTrue(re.search(five, named, re.I | re.S))
+        self.assertTrue(re.search(five, named.replace("lasagne, tofu", "lasagne and tofu"), re.I | re.S))
+        self.assertFalse(re.search(five, named.replace(", tofu stir-fry", ""), re.I | re.S))      # four of them
+
+    def test_a_one_bed_flat_written_with_a_hyphen_counts_as_one_bedroom(self):
+        import re
+
+        from coderunner.server import realworld
+        task = next(t for group in (realworld.WORLD, realworld.EVERYDAY) for t in group if "one bedroom" in t.parts)
+        one = task.parts["one bedroom"]
+        for said in ("£2,450 pcm, 1-bed furnished flat", "a 1 bed flat", "1 bedroom flat", "one-bedroom flat"):
+            self.assertTrue(re.search(one, said, re.I | re.S), said)
+        self.assertFalse(re.search(one, "a 2-bed flat on the 11th floor", re.I | re.S))
+
+    def test_a_plans_eighth_week_with_its_date_in_the_cell_counts_as_eight_weeks(self):
+        import re
+
+        from coderunner.server import realworld
+        eight = next(t for t in realworld.EVERYDAY if "eight weeks" in t.parts).parts["eight weeks"]
+        plan = "| Woche | Montag | Samstag |\n|---|---|---|\n| 7 (15. Feb) | 3 km | 6 km |\n| 8 (22. Feb) | 2,5 km | ruhen |"
+        self.assertTrue(re.search(eight, plan, re.I | re.S))
+        self.assertFalse(re.search(eight, plan.replace("| 8 (22. Feb) | 2,5 km | ruhen |", "| 7b | 8 km | ruhen |"),
+                                   re.I | re.S))
 
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF

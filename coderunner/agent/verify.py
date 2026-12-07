@@ -30,10 +30,11 @@ TABLE_ASK_RE = re.compile(
     r"\b(?:in a table|as a table|give a table|comparison table|als tabelle|en un tableau|en una tabla|em uma tabela)\b|表で",
     re.I,
 )
+# A request for a choice between options. "Tell me which" alone is not one: "tell me which shop I spent the most
+# at" asks for a fact, and an answer told to add a recommendation gave advice on cutting spending that nobody asked for.
 RECOMMEND_ASK_RE = re.compile(
     r"\b(?:recommend one|recommend\b|which one to get|which is cheapest|which is better value|"
-    r"which is best|best value|which day is best|empfiehl(?:e)?\s+einen|mais barat[oa]|say which is cheapest|"
-    r"tell me which)\b",
+    r"which is best|best value|which day is best|empfiehl(?:e)?\s+einen|mais barat[oa]|say which is cheapest)\b",
     re.I,
 )
 RECOMMEND_HAS_RE = re.compile(
@@ -88,19 +89,79 @@ def _word_count(pattern: str, text: str) -> int:
     return len(re.findall(rf"\b(?:{pattern})\b", text, re.I))
 
 
+# The prose of an answer, for telling its language: no code, no links (their text is mostly a name or a title),
+# no bare addresses, no quoted text (an English title or a page's own words), no table pipes.
+PROSE_DROP = (
+    re.compile(r"```.*?```", re.S),
+    re.compile(r"`[^`\n]*`"),
+    re.compile(r"!?\[[^\]\n]*\]\([^)\s]*\)"),
+    URL_RE,
+    re.compile(r"\"[^\"\n]{1,80}\"|“[^”\n]{1,80}”|„[^“”\n]{1,80}[“”]|«[^»\n]{1,80}»"),
+)
+SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+|\s*\n\s*")
+# Short words common in English prose and in none of the four languages below ("a", "on", "as", "no", "do", "in",
+# "an", "was", "also", "so" and "me" are words there too).
+ENGLISH_PROSE = ("the|and|of|to|for|with|from|that|this|these|those|is|are|were|be|been|it|its|you|your|they|their|"
+                 "there|at|but|not|only|which|what|have|has|had|will|would|can|could|should|than|then|each|more|"
+                 "if|by|about|after|before|into|just|here")
+
+
+def _prose(text: str) -> str:
+    for pattern in PROSE_DROP:
+        text = pattern.sub(" ", text)
+    return text.replace("|", " ")
+
+
+def _latin_language(words: str, least: int):
+    """The check of an answer in a language written in Latin letters: at least `least` of its common short words
+    in the prose, no more English function words than its own, and no English paragraph after it. A Portuguese
+    request got an English answer whose few Portuguese words (two place names, "mesmo site") passed a count of the
+    language's words alone."""
+    def ok(text: str) -> bool:
+        prose = _prose(text)
+        own, english = _word_count(words, prose), _word_count(ENGLISH_PROSE, prose)
+        if own < least or english > own:
+            return False
+        # Whole sentences in English (a German table, then an English paragraph) are a reply half in English.
+        total = english_words = 0
+        for sentence in SENTENCE_END.split(prose):
+            size = len(re.findall(r"[^\W\d_]+", sentence))
+            total += size
+            if size >= 5:
+                en, mine = _word_count(ENGLISH_PROSE, sentence), _word_count(words, sentence)
+                if en >= 3 and en > 2 * mine:
+                    english_words += size
+        return english_words * 4 < total
+    return ok
+
+
+GERMAN_WORDS = ("und|mit|für|ist|nicht|der|die|das|den|dem|des|bei|auf|ein|eine|einen|einem|einer|liegt|kostet|"
+                "unter|im|zum|zur|vom|von|zu|sich|es|sie|ich|wir|du|auch|nur|noch|oder|aber|wenn|wird|sind|hat|"
+                "haben|nach|bis|aus|ab|keine|kein|sehr|mehr|dann|dort|hier|ohne|über|schon|wie|gibt|kann|kannst|"
+                "alle|um|uhr|pro|inkl|bzw")
+FRENCH_WORDS = ("avec|pour|dans|est|sont|le|la|les|des|du|une|et|au|aux|sur|par|mois|voici|de|un|il|elle|ce|cette|"
+                "ces|qui|que|en|pas|vous|votre|vos|nous|je|mon|ma|mes|ou|mais|très|aussi|peut|être|avez|tout|tous|"
+                "leur|sans|entre|chez|selon|depuis|à|été|ont|son|sa|ses|bien|moins")
+SPANISH_WORDS = ("con|para|por|sale|llega|el|los|las|del|una|que|es|y|de|la|lo|un|en|se|su|sus|al|más|muy|pero|"
+                 "como|está|están|son|hay|tiene|desde|hasta|entre|sin|sobre|también|cada|este|esta|estos|estas|"
+                 "mi|tu|te|ya|o|precio|salida|llegada|día|hora")
+PORTUGUESE_WORDS = ("não|é|mais|com|para|os|da|uma|que|em|são|preço|de|dos|das|o|um|na|nos|nas|ao|aos|se|seu|sua|"
+                    "mas|como|está|estão|tem|têm|há|já|até|também|muito|cada|este|esta|esse|essa|você|pelo|pela|"
+                    "entre|sem|sobre|ou|foi|ser|pode|só|saída|chegada|ônibus|dia|hora|opção|opções|mesmo|menos")
+
 LANG_CHECKS = (
     (re.compile(r"\bantworte\s+auf\s+deutsch\b|\bauf\s+deutsch\b", re.I),
      "German (auf Deutsch)",
-     lambda t: _word_count("und|mit|für|ist|nicht|der|die|das|den|dem|bei|auf|ein|eine|liegt|kostet|unter", t) >= 5),
+     _latin_language(GERMAN_WORDS, 3)),
     (re.compile(r"\bréponds?\s+en\s+fran[çc]ais\b|\ben\s+fran[çc]ais\b", re.I),
      "French (en français)",
-     lambda t: _word_count("avec|pour|dans|est|sont|le|la|les|des|du|une|et|au|aux|sur|par|mois|voici", t) >= 5),
+     _latin_language(FRENCH_WORDS, 3)),
     (re.compile(r"\bresponde\s+en\s+español\b|\ben\s+español\b", re.I),
      "Spanish (en español)",
-     lambda t: _word_count("con|para|por|sale|llega|el|los|las|del|una|que|es|y", t) >= 5),
+     _latin_language(SPANISH_WORDS, 3)),
     (re.compile(r"\bresponda\s+em\s+portugu[êe]s\b|\bem\s+portugu[êe]s\b", re.I),
      "Portuguese (em português)",
-     lambda t: _word_count("não|é|mais|com|para|os|da|uma|que|em|são|preço", t) >= 4),
+     _latin_language(PORTUGUESE_WORDS, 3)),
     (re.compile(r"日本語で"),
      "Japanese (日本語)",
      lambda t: len(re.findall(r"[\u3040-\u30ff]", t)) >= 4),
@@ -166,6 +227,13 @@ def needs_python_nudge(request: str, final: str, tools_used: set[str], has_pytho
             "figures (do not compute in your head), then write your complete final answer."
         )
     return ""
+
+
+# Tools that read pages this run's ledger does not see (the browser driver reports in its own words).
+PAGES_ELSEWHERE = frozenset({"browser_task"})
+LOCAL_URL_RE = re.compile(r"https?://(?:localhost|127\.|0\.0\.0\.0|\[::1\])", re.I)
+NO_PAGE_OPENED = ("No page opened in this task, so the links in your reply are not pages you read: take them out, "
+                  "and say plainly that the figures come from search results whose pages were not opened.")
 
 
 def _clean_url(url: str) -> str:
@@ -256,6 +324,13 @@ def build_repair_prompt(
                     "using ONLY the exact URLs listed below."
                 )
                 include_urls = True
+    elif read_pages and not pages and tools_used is not None and not tools_used & PAGES_ELSEWHERE:
+        # No page opened (each read failed, or none was tried) and the reply still gives addresses: they were
+        # written from search results or memory. A run whose four reads all came back 404 linked each plan to its site's front page, and nothing
+        # objected, since links are checked only against pages that opened.
+        asked = {normal_url(u) for u in URL_RE.findall(request)}
+        if any(not is_search_url(u) and normal_url(u) not in asked and not LOCAL_URL_RE.match(u) for u in raw_urls):
+            issues.append(NO_PAGE_OPENED)
 
     # 2. Table explicitly requested
     if TABLE_ASK_RE.search(request) and not re.search(r"\|.+\|", text):

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import os
 import re
 import time
@@ -21,7 +22,9 @@ from . import compaction, profile as owner_profile, recovery, verify
 from .digest import Readings, cut_level, digest, is_cut, let_go, normal_url, request_words
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
-from .tools import ToolRegistry, progress_line
+from .tools import ToolRegistry, progress_line, shown_arguments
+
+log = logging.getLogger(__name__)
 
 SYSTEM = """You are a private assistant running entirely on {owner}'s own computer.
 
@@ -39,7 +42,7 @@ How you work:
 - When the exact item asked for (a size, a variant) is not among the first page or two of results, sorted or filtered, the site most likely does not sell it: answer with the closest match there (its size or variant, price and link) and say the exact one was not found, rather than reading every page or opening each product.
 - Dates, figures and names in your answer come from the pages you read in this task, not from what you remember: where the two differ, the page is right. Take them from the line that answers the question, not from a nearby line with a date or figure you expected.
 - Steps that pay, book, send, post, delete or change settings wait for {owner}'s approval. If a step is not allowed, do not retry it or look for a way around: it is {owner}'s to take. Say it as a person would ("It is in the cart; I stopped before checkout."), never as something a policy or an approval blocked.
-- A password, a one-time code, a sign-in or a CAPTCHA is {owner}'s step: never type or solve it. Fill in everything else, call browser_handoff so {owner} does that step on the screen, and carry on from the result when they are done. Do not end the task to ask for it. If {owner} took control of the browser, carry on from the page as they left it; do not redo what they did.
+- A site password, one-time code, sign-in or CAPTCHA is {owner}'s step: never type or solve it. Fill in everything else, call browser_handoff so {owner} does that step on the screen, and carry on from the result when they are done. Do not end the task to ask for it. If {owner} took control of the browser, carry on from the page as they left it; do not redo what they did.
 - A site that blocks the sandbox browser with a bot check can continue in the browser on {owner}'s Mac with their OK; that is asked and done for you, so carry on from the page you are given.
 - Big research: split_work for independent parts, record_finding for each candidate, totals with run_python from the recorded rows, check_file on files you made.
 - Prefer the primary source (the brand's, regulator's or issuer's own page). A deal only on one unknown site is unverified; site_check an unfamiliar shop before buying there.
@@ -125,10 +128,17 @@ def call_key(name: str, arguments: Any) -> tuple[str, str]:
 REPEAT_SEARCH = ("\nNote: you searched for nearly this at step {step}. If it did not give you what you need then, "
                  "it will not now: try another source, or answer with what you have.")
 REPEAT_OPEN = "\nNote: you opened this page at step {step} already."
+# Text of this length beside a tool call is an answer or a large part of one, not a remark on the step.
+UNSEEN_TEXT = 200
+UNSEEN_NOTE = ("\nNote: the text you wrote beside this call is not shown to the owner. Only your final message is "
+               "shown: put the whole answer in it, with every figure asked for.")
 # Coming back a second time to a page whose key lines it has: the 27B on the owner's server opened one product page
 # five times and another four, its readings trimmed away. Said on the second return, not only after three late ones.
 REVISITED = ("\nNote: this is visit {times} to this page (first at step {step}). What it says is above: use it and "
              "move on, or answer with what you have.")
+# The same when what is above is only the page's key lines (its whole text was given back once and cut since).
+REVISITED_KEY_LINES = ("\nNote: this is visit {times} to this page (first at step {step}). Its key lines are above: "
+                       "use them and move on, or answer with what you have.")
 # The same call giving back the same thing: a 27B read one Wikipedia section with browser_snapshot 78 times,
 # scrolling between, for a score that was in its first reading.
 SAME_RESULT = ("\nNote: this gave back exactly what it gave at step {step}. Reading it again will not change it: use "
@@ -156,9 +166,9 @@ class Repeats:
         self.pages: dict[str, list[int]] = {}
         self.results: dict[tuple[str, str], tuple[int, int]] = {}
 
-    def check(self, name: str, arguments: Any, step: int, kept: bool = False) -> str:
+    def check(self, name: str, arguments: Any, step: int, kept: bool = False, partial: bool = False) -> str:
         """A note for a call that repeats an earlier one, or "". kept: the call is answered with what the page
-        said before (Readings), which says when it was read."""
+        said before (Readings), which says when it was read; partial: with its key lines only."""
         try:
             args = json.loads(arguments) if isinstance(arguments, str) else arguments
         except ValueError:
@@ -175,7 +185,7 @@ class Repeats:
             seen = self.pages.setdefault(normal_url(args["url"]), [])
             seen.append(step)
             if len(seen) > 2:
-                return REVISITED.format(times=len(seen), step=seen[0] + 1)
+                return (REVISITED_KEY_LINES if partial else REVISITED).format(times=len(seen), step=seen[0] + 1)
             if len(seen) == 2 and not kept:
                 return REPEAT_OPEN.format(step=seen[0] + 1)
         return ""
@@ -220,6 +230,13 @@ def dropped(text: str) -> str:
 
 def shrunk(text: str) -> bool:
     return text.endswith(DROPPED) or is_cut(text)
+
+
+def holds(messages: list[dict], text: str) -> bool:
+    """Whether a tool result in the conversation starts with `text` unchanged: a page's reading not cut to its key
+    lines, not cut short to fit, not let go with a compaction (notes added after it are fine)."""
+    return any(m.get("role") == "tool" and isinstance(m.get("content"), str) and m["content"].startswith(text)
+               for m in messages)
 
 
 def cut_down(text: str, step: int, words: frozenset[str]) -> str:
@@ -486,6 +503,9 @@ class RunContext:
     def emit(self, event: dict) -> None:
         if self.events is not None:
             try:
+                if event.get("type") == "tool" and "arguments" in event:
+                    # Kept with the task and shown in the app: a password the call carries is masked there.
+                    event = {**event, "arguments": shown_arguments(event["arguments"])}
                 self.events(event)
             except Exception:       # showing progress must never stop the task
                 pass
@@ -984,15 +1004,24 @@ class Agent:
         """With agent.transcript on, keep every message of the run (page text included) for debugging, locally."""
         if not self.svc.config.get("agent.transcript", False):
             return
-        folder = paths.assistant_dir() / "logs" / "transcripts"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        name = re.sub(r"[^\w.-]", "_", ctx.conversation)[:100] or "run"
-        # Readable by the owner alone: a transcript holds whatever the pages and files of the run said.
-        with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
-            for message in messages:
-                if isinstance(message.get("content"), list):
-                    message = {**message, "content": "[message with images]"}
-                out.write(json.dumps(message, ensure_ascii=False) + "\n")
+        try:
+            folder = paths.assistant_dir() / "logs" / "transcripts"
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            name = re.sub(r"[^\w.-]", "_", ctx.conversation)[:100] or "run"
+            # Readable by the owner alone: a transcript holds whatever the pages and files of the run said.
+            with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+                for message in messages:
+                    if isinstance(message.get("content"), list):
+                        message = {**message, "content": "[message with images]"}
+                    if message.get("tool_calls"):       # a password a call carries is masked, as in the task's events
+                        message = {**message, "tool_calls": [
+                            {**call, "function": {**call["function"],
+                                                  "arguments": shown_arguments(call["function"].get("arguments"))}}
+                            if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
+                            for call in message["tool_calls"]]}
+                    out.write(json.dumps(message, ensure_ascii=False) + "\n")
+        except OSError as exc:      # a debugging record never fails the task (a full disk, a folder it cannot make)
+            log.warning("transcript not written: %s", exc)
 
     async def run(self, ctx: RunContext, text: str, images: list[tuple[str, str]] | None = None) -> str:
         token = current_run.set(ctx)
@@ -1230,7 +1259,7 @@ class Agent:
         late_repeats = 0                            # repeated searches and pages after WRAP_FROM steps
         slow_turns = 0                              # consecutive local turns below 30% of calibrated speed
         words = request_words(text)
-        readings = Readings(words)                  # the pages read, answered again from their key lines
+        readings = Readings(words)                  # the pages read, answered again from what was kept of them
         acts = 0                                    # the model's replies with tool calls: its steps, from 1
         # Speed-adaptive repeat threshold: slower local models check for loops sooner instead of waiting 15+ min.
         expected_tok_s = 0.0
@@ -1525,8 +1554,10 @@ class Agent:
                         ctx.emit({"type": "tool", "id": call.get("id", ""), "name": name, "arguments": arguments})
                         args = parsed(arguments)
                         dead_block = monitor.precheck_open(str(args.get("url") or "")) if name == "browser_open" else ""
-                        kept = "" if dead_block else readings.kept(name, args, acts)
-                        again = "" if dead_block else repeats.check(name, arguments, acts - 1, kept=bool(kept))
+                        kept = "" if dead_block else readings.kept(name, args, acts,
+                                                                   held=lambda text: holds(messages, text))
+                        again = "" if dead_block else repeats.check(name, arguments, acts - 1, kept=bool(kept),
+                                                                    partial=readings.answered == "key_lines")
                         if dead_block:
                             result = dead_block
                         elif kept:
@@ -1535,7 +1566,7 @@ class Agent:
                             if said:
                                 ctx.said.append(said)
                                 ctx.emit({"type": "note", "text": said})
-                            self.svc.audit.write("agent.page_kept", tool=name, step=acts)
+                            self.svc.audit.write("agent.page_kept", tool=name, step=acts, how=readings.answered)
                             result = kept
                         else:
                             if journal is not None:
@@ -1598,6 +1629,12 @@ class Agent:
                         journal.result(acts, pos, name, result, ctx_state(ctx))
             finally:
                 ctx._batch_page_chars = 0
+            # An answer written beside a tool call: said there, the model takes it as said. One wrote its totals
+            # beside the call that showed a chart, then sent "the numbers are in the message above"; replayed, the
+            # final message held the totals in 1 of 4 tries without this note and in 6 of 6 with it.
+            if (len(str(reply.get("content") or "").strip()) >= UNSEEN_TEXT and messages
+                    and messages[-1].get("role") == "tool"):
+                messages[-1] = {**messages[-1], "content": str(messages[-1].get("content") or "") + UNSEEN_NOTE}
             # On multi-open turns, give a compact tab map so the model queries tabs via tab='t1' instead of reopening.
             if len(opened_tabs) >= 2 and messages and messages[-1].get("role") == "tool":
                 tmap = ", ".join(f"{t}={u.replace('https://', '').replace('http://', '')[:60]}" for t, u in opened_tabs)

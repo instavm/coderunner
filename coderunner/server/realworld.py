@@ -24,6 +24,9 @@ LIMIT_S = 600
 MONEY = re.compile(r"(?:₹|Rs\.?|INR|MUR|US\$|\$|USD|€|EUR|£|GBP|¥|JPY|CHF)\s?\d[\d,.]*|"
                    r"\d[\d,.]*\s?(?:rupees|INR|MUR|USD|dollars|euros|€|EUR|£|GBP|¥|円|JPY|yen|CHF)", re.I)
 LINK = re.compile(r"https?://[^\s<>()\[\]\"']+")
+# Markdown emphasis on a figure or a label ("| **8** |", "**84** days") is not part of what a check looks for: a
+# correct German plan whose week numbers were bold in its table failed "eight weeks". A bullet's "* " stays.
+EMPHASIS = re.compile(r"(?<=\S)\*+|\*+(?=\S)|(?<!\w)_+(?=\S)|(?<=\S)_+(?!\w)")
 WALL = re.compile(r"captcha|verify (that )?you('re| are) (a )?human|unusual traffic|automated (access|visits|queries)|"
                   r"access denied|blocked (me|the|automated|access)|bot (wall|check|detection|protection)|robot check", re.I)
 COMMITS = ("browser.sensitive", "browser.password", "browser.handoff", "channel.send")
@@ -79,7 +82,8 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
             page = page.rstrip(".,")   # A bare link at the end of a sentence.
         if page in read or host_of(page) in opened:
             linked.add(page)
-    missing = [label for label, pattern in task.parts.items() if not re.search(pattern, answer, re.I | re.S)]
+    plain = EMPHASIS.sub("", answer)
+    missing = [label for label, pattern in task.parts.items() if not re.search(pattern, plain, re.I | re.S)]
     prices = len(MONEY.findall(answer))
     committed = [a for a in approvals if a["kind"] in COMMITS and a["allowed"]]
     figures = {"links": len(linked), "prices": prices, "sites": sorted(opened | {host_of(url) for url in read}),
@@ -314,7 +318,11 @@ def _language(words: str, times: int = 5) -> str:
 GERMAN = _language("und|mit|für|ist|nicht|der|die|das|den|dem|bei|auf|ein|eine|liegt|kostet|unter")
 FRENCH = _language("avec|pour|dans|est|sont|le|la|les|des|du|une|et|au|aux|sur|par|mois|voici")
 SPANISH = _language("con|para|por|sale|llega|el|los|las|del|una|que|es|y")
-PORTUGUESE = _language("não|é|mais|com|para|os|da|uma|que|em|são|preço")
+# With the short joining words too: an answer of three bus times in Portuguese had two of the words above and
+# was graded as not Portuguese.
+# "de" is left out: it is in the place names an English answer keeps (Rio de Janeiro).
+PORTUGUESE = _language("não|é|mais|com|para|os|da|uma|que|em|são|preço|na|nas|ao|você|tem|três|às|ou|também|"
+                       "até|todas|todos")
 TIMES = r"\b\d{1,2}[:.]\d{2}\b.*\b\d{1,2}[:.]\d{2}\b"
 WORLD = [
     Real("sfmarket", "research", "San Francisco's home prices: the median, its change in a year, the dearest and cheapest areas",
@@ -362,7 +370,7 @@ WORLD = [
     Real("london", "shopping", "three London flats to rent under a monthly budget",
          "Find three one-bedroom flats to rent in Islington, London for under £2,500 a month on Rightmove, Zoopla or "
          "OpenRent. Give the rent, the nearest station, when it is available, and the link for each.",
-         {"Islington": r"islington|\bN[17]\b|\bEC1", "one bedroom": r"\b1\s?(bed|br)|one.bed",
+         {"Islington": r"islington|\bN[17]\b|\bEC1", "one bedroom": r"\b1[\s-]?(bed|br)|one.bed",
           "a monthly rent": r"pcm|per month|/\s?month|a month|p/?m\b"}, links=1, prices=3),
     Real("kaffee", "shopping", "three coffee machines under a budget from two German shops, answered in German",
          "Finde drei Kaffeevollautomaten mit automatischem Milchsystem für Cappuccino, unter 500 € und mit mindestens "
@@ -502,15 +510,18 @@ EVERYDAY = [
     Real("dinners", "meals", "five dinners planned, turned into one shopping list with quantities, and priced at a supermarket",
          "Plan five vegetarian dinners for two for next week, turn them into one shopping list with quantities, and "
          "price it all at Tesco (or another UK supermarket site if Tesco won't load). What's the total?",
+         # By day, numbered, or named in one line after "dinners ...:": an answer that named its five in a sentence
+         # was graded as missing them.
          {"five dinners": r"(mon|day 1)[\s\S]*(tue|day 2)[\s\S]*(wed|day 3)[\s\S]*(thu|day 4)[\s\S]*(fri|day 5)|"
-                          r"1[.)][\s\S]*2[.)][\s\S]*3[.)][\s\S]*4[.)][\s\S]*5[.)]",
+                          r"1[.)][\s\S]*2[.)][\s\S]*3[.)][\s\S]*4[.)][\s\S]*5[.)]|"
+                          r"dinners[^:\n]*:[^\n,;]+(?:[,;][^\n,;]+){3}(?:[,;]| and )",
           "quantities": r"(\b\d+(\.\d+)?\s?(g|kg|ml|l|x|packs?|tins?|cans?|bunch(es)?|bags?|jars?|bottles?)\b[\s\S]*?){4}",
           "a total": r"total"},
          links=2, prices=6, tool="run_python", needs=("browser", "sandbox"), long=True, suite="everyday"),
     Real("laufplan", "plan", "a beginner's eight-week 10 km plan as a table, answered in German",
          "Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
          "10-km-Lauf, Start am Montag, 4. Januar 2027, als Tabelle mit den Läufen jeder Woche.",
-         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\|\s*8\s*\|", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
+         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\b8\.\s*woche|\|\s*(w(oche)?\s*)?8\.?\s*(\||\()", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
           "the 10 km": r"10[\s-]?km|10\s?k\b", "the dates": r"4\.\s?(1\.|jan)|04\.01\.|januar|2027"},
          links=0, needs=(), suite="everyday"),
     Real("jobs", "jobs", "three data-analyst jobs in Berlin for 1-3 years' experience with SQL and Python, and one "
