@@ -22,6 +22,7 @@ jobs:
           python-version: "3.13"
       - name: Install the image's requirements
         run: |
+          sudo apt-get update
           sudo apt-get install -y libcairo2-dev pkg-config
           pip install --require-hashes -r requirements.txt
       - name: Lint
