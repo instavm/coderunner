@@ -389,6 +389,16 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(re.search(five, named.replace("lasagne, tofu", "lasagne and tofu"), re.I | re.S))
         self.assertFalse(re.search(five, named.replace(", tofu stir-fry", ""), re.I | re.S))      # four of them
 
+    def test_a_one_bed_flat_written_with_a_hyphen_counts_as_one_bedroom(self):
+        import re
+
+        from coderunner.server import realworld
+        task = next(t for group in (realworld.WORLD, realworld.EVERYDAY) for t in group if "one bedroom" in t.parts)
+        one = task.parts["one bedroom"]
+        for said in ("£2,450 pcm, 1-bed furnished flat", "a 1 bed flat", "1 bedroom flat", "one-bedroom flat"):
+            self.assertTrue(re.search(one, said, re.I | re.S), said)
+        self.assertFalse(re.search(one, "a 2-bed flat on the 11th floor", re.I | re.S))
+
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF
         from coderunner.server import realworld

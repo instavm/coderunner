@@ -370,7 +370,7 @@ WORLD = [
     Real("london", "shopping", "three London flats to rent under a monthly budget",
          "Find three one-bedroom flats to rent in Islington, London for under £2,500 a month on Rightmove, Zoopla or "
          "OpenRent. Give the rent, the nearest station, when it is available, and the link for each.",
-         {"Islington": r"islington|\bN[17]\b|\bEC1", "one bedroom": r"\b1\s?(bed|br)|one.bed",
+         {"Islington": r"islington|\bN[17]\b|\bEC1", "one bedroom": r"\b1[\s-]?(bed|br)|one.bed",
           "a monthly rent": r"pcm|per month|/\s?month|a month|p/?m\b"}, links=1, prices=3),
     Real("kaffee", "shopping", "three coffee machines under a budget from two German shops, answered in German",
          "Finde drei Kaffeevollautomaten mit automatischem Milchsystem für Cappuccino, unter 500 € und mit mindestens "
