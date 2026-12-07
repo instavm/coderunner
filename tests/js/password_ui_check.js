@@ -18,6 +18,9 @@ fs.mkdirSync(OUT, {recursive: true});
 
 const now = () => Date.now() / 1000;
 const TYPED = "made-up-pw-4821";
+// A string as a JavaScript literal that is safe inside code run in the page.
+const UNSAFE = {"<": "\\u003C", ">": "\\u003E", "/": "\\u002F", "\u2028": "\\u2028", "\u2029": "\\u2029"};
+const literal = (text) => JSON.stringify(text).replace(/[<>/\u2028\u2029]/g, (char) => UNSAFE[char]);
 const ASK = {id: "p1", kind: "files.password", target: "/Users/owner/Documents/Card statements/Lanternfish-statement-2026-01.pdf",
              risk: "medium", status: "pending", origin: "owner", summary: "Password for Lanternfish-statement-2026-01.pdf"};
 const ANSWERS = {
@@ -38,9 +41,11 @@ const server = http.createServer((request, response) => {
   const url = new URL(request.url, "http://x");
   if (url.pathname.startsWith("/app/")) {
     const file = path.join(WEB, url.pathname.slice(5) || "index.html");
-    if (!file.startsWith(WEB) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { response.writeHead(404); return response.end(); }
+    let body = null;
+    try { if (file.startsWith(WEB)) body = fs.readFileSync(file); } catch (error) { body = null; }     // a folder, or nothing there
+    if (body === null) { response.writeHead(404); return response.end(); }
     response.writeHead(200, {"Content-Type": TYPES[path.extname(file)] || "application/octet-stream"});
-    return response.end(fs.readFileSync(file));
+    return response.end(body);
   }
   if (url.pathname === "/api/events") {
     response.writeHead(200, {"Content-Type": "text/event-stream"});
@@ -111,14 +116,14 @@ server.listen(port, "127.0.0.1", () => {
     await cardPicture(win.webContents, "password-card.png");
     step("asked");
     // Typed, Remember ticked, Enter: the request carries it; the page keeps none of it.
-    await js(`(() => { const f = document.querySelector(".ask-password input[type=password]"); f.focus(); f.value = ${JSON.stringify(TYPED)};
+    await js(`(() => { const f = document.querySelector(".ask-password input[type=password]"); f.focus(); f.value = ${literal(TYPED)};
       document.querySelector(".ask-password input[type=checkbox]").click(); true; })()`);
     win.webContents.sendInputEvent({type: "keyDown", keyCode: "Return"});
     win.webContents.sendInputEvent({type: "char", keyCode: "\r"});
     win.webContents.sendInputEvent({type: "keyUp", keyCode: "Return"});
     for (let i = 0; i < 20 && !decided.length; i++) await wait(150);
     const sent = await js(`(() => { const f = document.querySelector(".ask-password input[type=password]");
-      return {value: f.value, disabled: f.disabled, inPage: document.documentElement.outerHTML.includes(${JSON.stringify(TYPED)})}; })()`);
+      return {value: f.value, disabled: f.disabled, inPage: document.documentElement.outerHTML.includes(${literal(TYPED)})}; })()`);
     // It did not open the file: the same card asks again, saying so.
     send({type: "activity", event: "approval.again", id: "p1", kind: "files.password"});
     await wait(800);
