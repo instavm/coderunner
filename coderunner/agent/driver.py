@@ -181,8 +181,8 @@ class Driver:
 
     async def _screenshot(self, ctx) -> dict | str:
         result = await self.svc.browser.screenshot(format="png", tainted=ctx.tainted, tab=self.tab)
-        if not result.get("ok"):
-            return f"The browser driver could not see the page: {result.get('error', 'no screenshot')}"
+        if not result.get("ok") or not result.get("data_b64"):
+            return f"The browser driver could not see the page: {result.get('error') or result.get('note') or 'no screenshot'}"
         ctx.taint()                 # what the driver reads from here on is the web's, not the owner's
         return {"image": {"type": "image_url", "image_url": {"url": f"data:{result['mime']};base64,{result['data_b64']}"}},
                 "url": result.get("url", ""), "viewport": result.get("viewport") or [0, 0]}
