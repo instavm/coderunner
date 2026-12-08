@@ -198,6 +198,67 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.sandbox.codes, [])
         self.assertEqual(ctx.seen, [])
 
+    async def test_a_file_a_heredoc_wrote_is_shown_whole_and_one_it_only_made_is_named(self):
+        # Small models write code with cat > file <<'EOF' whatever the prompt says: the owner sees it as with write_file.
+        workspace = self.dir / "workspace"
+        workspace.mkdir()
+        (workspace / "app.py").write_text("print('hi')\n")
+        (workspace / "out.csv").write_text("a,b\n")
+        self.svc.sandbox.shell_cwd = "/data/workspace"          # where a new shell says it is
+        ctx = context()
+        command = "cat > /workspace/app.py <<'EOF'\nprint('hi')\nEOF\npython3 app.py > out.csv"
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)):
+            said = await self.tools["run_shell"].handler({"command": command}, ctx)
+        self.assertNotIn("print('hi')", said)
+        self.assertEqual(ctx.seen[0], {"type": "files_changed", "more": 0,
+                                       "paths": [str(workspace / "app.py"), str(workspace / "out.csv")]})
+        shown = [e for e in ctx.seen if e["type"] == "file"]
+        self.assertEqual([(e["path"], e["body"], e["op"]) for e in shown], [(str(workspace / "app.py"), "print('hi')\n", "written")])
+
+    async def test_a_command_that_writes_nothing_of_its_own_only_names_its_files(self):
+        workspace = self.dir / "workspace"
+        workspace.mkdir()
+        (workspace / "bundle.js").write_text("ok")
+        self.svc.sandbox.shell_cwd = "/data/workspace/app"
+        ctx = context()
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)):
+            await self.tools["run_shell"].handler({"command": "npm run build > build.log 2>&1"}, ctx)
+        self.assertEqual([e["type"] for e in ctx.seen], ["files_changed"])
+
+    async def test_a_command_writing_into_the_workspace_from_elsewhere_is_looked_at(self):
+        workspace = self.dir / "workspace"
+        workspace.mkdir()
+        (workspace / "index.html").write_text("<p>hi</p>\n")
+        self.svc.sandbox.shell_cwd = "/root"
+        ctx = context()
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)):
+            await self.tools["run_shell"].handler({"command": "echo '<p>hi</p>' > /workspace/index.html"}, ctx)
+        self.assertEqual([e["type"] for e in ctx.seen], ["files_changed", "file"])
+
+    def test_the_files_a_command_writes_text_of_its_own_into(self):
+        cases = {
+            "mkdir -p site && cat > site/a.html << 'EOF'\n<p>\nEOF": {"a.html"},
+            "cat <<'EOF' > /workspace/b.py\nx = 1\nEOF\ncat > c.js <<EOF\nlet y\nEOF": {"b.py", "c.js"},
+            "tee d.py <<EOF\nx\nEOF": {"d.py"},
+            "echo hi > f.txt && printf 'x\\n' >> notes.md": {"f.txt", "notes.md"},
+            "sed -i 's/a/b/' /workspace/g.py": {"g.py"},
+            "python3 - <<'EOF'\np = '/data/workspace/stats.py'\nopen(p, 'w').write(src)\nEOF": {"stats.py"},
+            "python3 app.py > out.csv": set(),
+            "nohup python3 -m http.server 8765 > /tmp/log 2>&1 &": set(),
+            "cat f.txt | grep x; echo $? > /dev/null": set(),
+            "python3 - <<'EOF'\nprint(open('a.txt').read())\nEOF": set(),
+            "curl -s localhost:5000/todos": set(),
+        }
+        for command, names in cases.items():
+            self.assertEqual(sandbox_files.written_names(command), names, command)
+
+    def test_the_workspace_has_one_name(self):
+        self.assertEqual(sandbox_files.resolve("app.py", "/data/workspace"), "/workspace/app.py")
+        self.assertEqual(sandbox_files.resolve("/data/workspace/game/x.js"), "/workspace/game/x.js")
+        self.assertEqual(sandbox_files.resolve("/data/workspaces/x"), "/data/workspaces/x")
+        self.assertTrue(sandbox_files.in_workspace("/data/workspace"))
+        self.assertFalse(sandbox_files.in_workspace("/data/workspaces"))
+
     async def test_the_tools_are_offered_with_the_sandbox(self):
         registry = build_registry(self.svc)
         self.assertTrue(registry.tools["write_file"].sandbox_output)

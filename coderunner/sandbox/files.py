@@ -12,9 +12,12 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 
 SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
 WORKSPACE = "/workspace"        # where a new shell starts (shell_session.WORKSPACE), so a relative path means one place
+WORKSPACE_REAL = ("/data/workspace",)   # where /workspace leads: a new shell's $PWD names it so
+WRITTEN_SHOWN = 3               # files a command wrote text into that the Code tab gets whole, as for write_file
 SHOWN = 64_000                  # characters of a file the app gets with a change (the event is kept with the thread)
 READ_MOST = 400_000             # characters the Code tab reads of a file a command made
 CHANGED_MOST = 40               # files a command made or changed that are named to the app
@@ -118,10 +121,40 @@ MARK = "\x1eCODERUNNER_FILE"
 
 
 def resolve(path: str, cwd: str | None = None) -> str:
-    """An absolute path in the sandbox: a relative one is taken from the shell's directory, as the model meant it."""
+    """An absolute path in the sandbox: a relative one is taken from the shell's directory, as the model meant it.
+    A file under /data/workspace is named by /workspace, as a command's changed files are, so the Code tab has it once."""
     import posixpath
     path = str(path or "").strip()
-    return posixpath.normpath(path if path.startswith("/") else posixpath.join(cwd or WORKSPACE, path))
+    path = posixpath.normpath(path if path.startswith("/") else posixpath.join(cwd or WORKSPACE, path))
+    for real in WORKSPACE_REAL:
+        if path == real or path.startswith(real + "/"):
+            return WORKSPACE + path[len(real):]
+    return path
+
+
+def in_workspace(path: str) -> bool:
+    """Whether a shell directory is in the workspace, by either of its names."""
+    return any(path == root or path.startswith(root + "/") for root in ("/workspace", *WORKSPACE_REAL))
+
+
+# Files a command writes text of its own into: cat or tee from a heredoc, echo or printf into a file, sed -i, or a Python
+# heredoc that writes one. The model wrote that text, so the Code tab shows those files whole, as for write_file; a
+# file a program it ran wrote (python3 app.py > out.csv) is only named.
+_PATH = r"([^\s<>;&|'\"()]+)"
+_INTO = re.compile(r"\b(?:cat|echo|printf)\b(?:'[^'\n]*'|\"[^\"\n]*\"|[^\n|;&'\"])*?>{1,2}\s*" + _PATH
+                   + r"|\btee(?:\s+-a)?\s+" + _PATH)
+_SED = re.compile(r"\bsed\s+-i\S*\s+(?:-e\s+)?(?:'[^']*'|\"[^\"]*\"|\S+)\s+" + _PATH)
+_HEREDOC = re.compile(r"<<-?\s*['\"]?\w+")
+_QUOTED_FILE = re.compile(r"['\"]([^'\"\s]+\.\w{1,6})['\"]")
+
+
+def written_names(command: str) -> set[str]:
+    """The names (last part of the path) of the files a command writes text of its own into."""
+    paths = [path for match in _INTO.finditer(command) for path in match.groups() if path]
+    paths += _SED.findall(command)
+    if _HEREDOC.search(command) and re.search(r"\bpython3?\b", command) and re.search(r"\.write(?:_text)?\(", command):
+        paths += _QUOTED_FILE.findall(command)
+    return {path.rsplit("/", 1)[-1] for path in paths if not path.startswith("/dev/")} - {""}
 
 
 async def run(sandbox, op: str, **args) -> dict:
