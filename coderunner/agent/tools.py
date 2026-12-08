@@ -301,13 +301,22 @@ def sandbox_tools(svc) -> list[Tool]:
         return (f"Edited {path} at line {line}{times}; it has {found.get('lines', 0)} lines now:\n"
                 + sandbox_files.excerpt(found.get("body", ""), line, new))
 
-    async def made_by(command_started: float, ctx) -> None:
-        """Files a command made or changed in the workspace, named to the app's Code tab (not to the model)."""
+    async def made_by(command_started: float, ctx, command: str = "") -> None:
+        """Files a command made or changed in the workspace, named to the app's Code tab (not to the model). A file
+        the command wrote text of its own into (a heredoc, echo into a file, sed -i) is sent whole, as write_file's
+        is: small models write code that way whatever the prompt says, and the owner should see it as it is written."""
         from ..sandbox import files as sandbox_files
         found = await file_op("changed", ctx, root=sandbox_files.WORKSPACE, since=command_started - 1,
                               skip=list(sandbox_files.SKIP_DIRS), most=sandbox_files.CHANGED_MOST)
-        if isinstance(found, dict) and found.get("paths"):
-            ctx.emit({"type": "files_changed", "paths": found["paths"], "more": found.get("more", 0)})
+        if not (isinstance(found, dict) and found.get("paths")):
+            return
+        ctx.emit({"type": "files_changed", "paths": found["paths"], "more": found.get("more", 0)})
+        names = sandbox_files.written_names(command)
+        written = [path for path in found["paths"] if path.rsplit("/", 1)[-1] in names]
+        for path in written[:sandbox_files.WRITTEN_SHOWN]:
+            body = await file_op("read", ctx, path=path)
+            if isinstance(body, dict) and not body.get("error"):
+                show_file(ctx, path, body, op="written")
 
     async def run_shell(args, ctx):
         command, session = in_sandbox(args["command"]), args.get("session") or own(ctx)
@@ -335,9 +344,11 @@ def sandbox_tools(svc) -> list[Tool]:
                     f"See its output with shell_job.\n{_fit(result.get('output', ''), limit)}").strip()
         if result.get("cwd"):
             cwds[session] = result["cwd"]
-        if str(result.get("cwd") or "").startswith("/workspace"):
-            with contextlib.suppress(Exception):     # the Code tab's list only: never the command's result
-                await made_by(started, ctx)
+        # A new shell starts in /data/workspace (where /workspace leads), and a command may write there from elsewhere.
+        from ..sandbox import files as sandbox_files
+        if sandbox_files.in_workspace(str(result.get("cwd") or "")) or "/workspace" in command:
+            with contextlib.suppress(Exception):     # the Code tab only: never the command's result
+                await made_by(started, ctx, command)
         notes = [f"exit code {result.get('exit_code')}", f"cwd {result.get('cwd', '')}"]
         if result.get("timed_out"):
             notes.append(f"stopped after {timeout} s; the shell lives on (for long work use background=true)")
