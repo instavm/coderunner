@@ -837,6 +837,8 @@ def browser_tools(svc) -> list[Tool]:
     if svc.vision:
         tools.append(Tool("browser_screenshot", "Take a screenshot of the current page to look at it.",
                           _params({}), screenshot, True))
+    if getattr(getattr(svc, "driver", None), "format", None) == "lfm-vl":
+        return svc.driver.browser_tools(tools)
     return tools
 
 

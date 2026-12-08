@@ -582,6 +582,13 @@ class Daemon:
         if not local_judge and (not settings.get("model") or served and (served["provider"] != remote.SERVER
                                                                           or not settings.get("with_server"))):
             return None
+        if settings.get("format") == "lfm-vl":
+            if local_judge:
+                return None
+            from ..agent.lfm import LFMDriver
+            url = settings.get("base_url") or "http://127.0.0.1:18976/v1"
+            return LFMDriver(svc, LLM(url, settings["model"], timeout=75), steps=int(settings.get("steps") or 30),
+                             format="lfm-vl")
         from ..agent.driver import Driver, Swap
         from ..models.runtimes import DriverRuntime, choose_runtime
         runtime = DriverRuntime(self.config)
@@ -970,6 +977,8 @@ class Daemon:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         await svc.sandbox.aclose()
+        if getattr(svc.driver, "format", None) == "lfm-vl":
+            await svc.driver.llm.aclose()
         await svc.llm.aclose()
 
 
