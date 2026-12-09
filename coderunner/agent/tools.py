@@ -301,12 +301,16 @@ def sandbox_tools(svc) -> list[Tool]:
         return (f"Edited {path} at line {line}{times}; it has {found.get('lines', 0)} lines now:\n"
                 + sandbox_files.excerpt(found.get("body", ""), line, new))
 
-    async def made_by(command_started: float, ctx, command: str = "") -> None:
+    async def made_by(command_started: float, ctx, command: str = "", outputs: bool = False) -> None:
         """Files a command made or changed in the workspace, named to the app's Code tab (not to the model). A file
         the command wrote text of its own into (a heredoc, echo into a file, sed -i) is sent whole, as write_file's
-        is: small models write code that way whatever the prompt says, and the owner should see it as it is written."""
+        is: small models write code that way whatever the prompt says, and the owner should see it as it is written.
+        With outputs, the outputs folder is looked at too: the prompt sends files the owner opens there."""
         from ..sandbox import files as sandbox_files
-        found = await file_op("changed", ctx, root=sandbox_files.WORKSPACE, since=command_started - 1,
+        roots = [sandbox_files.WORKSPACE]
+        if outputs:
+            roots.append(sandbox_files.OUTPUTS)
+        found = await file_op("changed", ctx, roots=roots, since=command_started - 1,
                               skip=list(sandbox_files.SKIP_DIRS), most=sandbox_files.CHANGED_MOST)
         if not (isinstance(found, dict) and found.get("paths")):
             return
@@ -344,11 +348,14 @@ def sandbox_tools(svc) -> list[Tool]:
                     f"See its output with shell_job.\n{_fit(result.get('output', ''), limit)}").strip()
         if result.get("cwd"):
             cwds[session] = result["cwd"]
-        # A new shell starts in /data/workspace (where /workspace leads), and a command may write there from elsewhere.
+        # A new shell starts in /data/workspace (where /workspace leads), and a command may write there from elsewhere;
+        # files for the owner go to the outputs folder.
         from ..sandbox import files as sandbox_files
-        if sandbox_files.in_workspace(str(result.get("cwd") or "")) or "/workspace" in command:
+        cwd = str(result.get("cwd") or "")
+        outputs = sandbox_files.in_outputs(cwd) or sandbox_files.OUTPUTS in command
+        if sandbox_files.in_workspace(cwd) or "/workspace" in command or outputs:
             with contextlib.suppress(Exception):     # the Code tab only: never the command's result
-                await made_by(started, ctx, command)
+                await made_by(started, ctx, command, outputs)
         notes = [f"exit code {result.get('exit_code')}", f"cwd {result.get('cwd', '')}"]
         if result.get("timed_out"):
             notes.append(f"stopped after {timeout} s; the shell lives on (for long work use background=true)")

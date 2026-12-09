@@ -17,6 +17,7 @@ import re
 SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
 WORKSPACE = "/workspace"        # where a new shell starts (shell_session.WORKSPACE), so a relative path means one place
 WORKSPACE_REAL = ("/data/workspace",)   # where /workspace leads: a new shell's $PWD names it so
+OUTPUTS = "/app/uploads/outputs"  # where the prompt says to save what the owner opens: code is often written there
 WRITTEN_SHOWN = 3               # files a command wrote text into that the Code tab gets whole, as for write_file
 SHOWN = 64_000                  # characters of a file the app gets with a change (the event is kept with the thread)
 READ_MOST = 400_000             # characters the Code tab reads of a file a command made
@@ -56,7 +57,7 @@ def _coderunner_file(a):
             p.write_text(text, encoding="utf-8")
         elif a["op"] == "changed":
             now, found, seen = time.time(), [], 0
-            for root, dirs, files in os.walk(a["root"]):
+            for root, dirs, files in (step for top in a["roots"] for step in os.walk(top)):
                 dirs[:] = [d for d in dirs if d not in a["skip"]]
                 for name in files:
                     seen += 1
@@ -135,6 +136,11 @@ def resolve(path: str, cwd: str | None = None) -> str:
 def in_workspace(path: str) -> bool:
     """Whether a shell directory is in the workspace, by either of its names."""
     return any(path == root or path.startswith(root + "/") for root in ("/workspace", *WORKSPACE_REAL))
+
+
+def in_outputs(path: str) -> bool:
+    """Whether a shell directory is in the outputs folder."""
+    return path == OUTPUTS or path.startswith(OUTPUTS + "/")
 
 
 # Files a command writes text of its own into: cat or tee from a heredoc, echo or printf into a file, sed -i, or a Python

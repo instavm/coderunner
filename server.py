@@ -781,9 +781,15 @@ async def shell_shown(session: str, command: str, timeout: float, background: bo
     return result
 
 
-async def python_shown(code: str, run) -> str:
-    """run_python for every caller: shown in the terminal as "python" and its first line, its output when it ends."""
-    echo = _echo(terminal.python_label(code)) if terminal is not None else None
+# Sessions the daemon keeps for its own work, not the task's code: the Code tab's file reads and writes ("files",
+# coderunner.sandbox.files.SESSION). Shown in the terminal they would print whole files as JSON after each command.
+QUIET_SESSIONS = {"files"}
+
+
+async def python_shown(code: str, run, session_id: Optional[str] = None) -> str:
+    """run_python for every caller: shown in the terminal as "python" and its first line, its output when it ends.
+    The daemon's own sessions (QUIET_SESSIONS) are not shown."""
+    echo = _echo(terminal.python_label(code)) if terminal is not None and session_id not in QUIET_SESSIONS else None
     try:
         result = await run()
     except BaseException:
@@ -845,7 +851,7 @@ async def execute_python_code(
         ctx: The MCP Context object, used for reporting progress.
         session_id: Optional named session created by start_python_session.
     """
-    return await python_shown(command, lambda: _execute_python(command, ctx, session_id))
+    return await python_shown(command, lambda: _execute_python(command, ctx, session_id), session_id)
 
 
 async def _execute_python(command: str, ctx: Context, session_id: Optional[str]) -> str:

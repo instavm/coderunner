@@ -235,6 +235,33 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
             await self.tools["run_shell"].handler({"command": "echo '<p>hi</p>' > /workspace/index.html"}, ctx)
         self.assertEqual([e["type"] for e in ctx.seen], ["files_changed", "file"])
 
+    async def test_a_page_written_into_the_outputs_folder_is_shown_whole(self):
+        # The prompt sends files the owner opens to the outputs folder, so a page is often written there.
+        workspace, outputs = self.dir / "workspace", self.dir / "outputs"
+        workspace.mkdir()
+        outputs.mkdir()
+        (outputs / "tip.html").write_text("<p>tip</p>\n")
+        self.svc.sandbox.shell_cwd = "/data/workspace"
+        ctx = context()
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)), \
+                mock.patch.object(sandbox_files, "OUTPUTS", str(outputs)):
+            command = f"cat > {sandbox_files.OUTPUTS}/tip.html << 'EOF'\n<p>tip</p>\nEOF"
+            await self.tools["run_shell"].handler({"command": command}, ctx)
+        shown = [e for e in ctx.seen if e["type"] == "file"]
+        self.assertEqual([(e["path"], e["op"]) for e in shown], [(str(outputs / "tip.html"), "written")])
+
+    async def test_the_outputs_folder_is_not_looked_at_for_a_command_that_does_not_name_it(self):
+        workspace, outputs = self.dir / "workspace", self.dir / "outputs"
+        workspace.mkdir()
+        outputs.mkdir()
+        (outputs / "old.png").write_text("x")
+        self.svc.sandbox.shell_cwd = "/data/workspace"
+        ctx = context()
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)), \
+                mock.patch.object(sandbox_files, "OUTPUTS", str(outputs)):
+            await self.tools["run_shell"].handler({"command": "ls"}, ctx)
+        self.assertEqual([e for e in ctx.seen if e["type"] == "files_changed"], [])
+
     def test_the_files_a_command_writes_text_of_its_own_into(self):
         cases = {
             "mkdir -p site && cat > site/a.html << 'EOF'\n<p>\nEOF": {"a.html"},
