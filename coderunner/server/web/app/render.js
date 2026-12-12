@@ -78,18 +78,20 @@ export function inline(node, text) {
   // A picture written as ![Chart](/app/uploads/outputs/chart.png) is the same link without its "!": the picture
   // itself is shown once, as the produced file's card. A link or address in angle brackets, <[name](...)> or
   // <https://...>, is the link without its brackets.
-  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|<\[[^\]]+\]\((?:https?:\/\/|file:\/\/|\/|~\/)[^\s)>]+\)>|<https?:\/\/[^\s<>]+>|!?\[[^\]]+\]\((?:https?:\/\/|file:\/\/|\/|~\/)[^\s)]+\)|!?\[[^\]]+\]\(<(?:file:\/\/|\/|~\/)[^>]+>\))/g;
-  for (let part of String(text).split(pattern)) {
+  // A web address in a link may hold one level of balanced brackets: [Foo](https://en.wikipedia.org/wiki/Foo_(bar)).
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`|<\[[^\]]+\]\((?:https?:\/\/(?:[^\s()>]|\([^\s()>]*\))+|(?:file:\/\/|\/|~\/)[^\s)>]+)\)>|<https?:\/\/[^\s<>]+>|!?\[[^\]]+\]\((?:https?:\/\/(?:[^\s()]|\([^\s()]*\))+|(?:file:\/\/|\/|~\/)[^\s)]+)\)|!?\[[^\]]+\]\(<(?:file:\/\/|\/|~\/)[^>]+>\))/g;
+  for (const part of String(text).split(pattern)) {
     if (!part) continue;
     // Bold may wrap a link (**[headline](https://...)**, as a routine's answer gave it): its inside is read too.
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) inline(node.appendChild(el("strong", "")), part.slice(2, -2));
     else if (part.startsWith("`") && part.endsWith("`") && part.length > 2) node.appendChild(el("code", "", part.slice(1, -1)));
-    else if (/^<https?:\/\/[^\s<>]+>$/.test(part)) richText(node, part.slice(1, -1));
+    // An address in angle brackets is the whole of what they hold, brackets and a closing "!" included.
+    else if (/^<https?:\/\/[^\s<>]+>$/.test(part)) node.appendChild(link(part.slice(1, -1), linkLabel(part.slice(1, -1)), false));
     else {
-      if (/^<\[.*\)>$/.test(part)) part = part.slice(1, -1);
-      else if (/^!\[/.test(part)) part = part.slice(1);
-      const m = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-      const f = !m && (part.match(/^\[([^\]]+)\]\(<([^>]+)>\)$/) || part.match(/^\[([^\]]+)\]\(([^\s)]+)\)$/));
+      // A picture's "!" and a link's angle brackets go only when what they hold is a link; else all is shown as written.
+      const inner = /^<\[.*\)>$/.test(part) ? part.slice(1, -1) : /^!\[/.test(part) ? part.slice(1) : part;
+      const m = inner.match(/^\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)$/);
+      const f = !m && (inner.match(/^\[([^\]]+)\]\(<([^>]+)>\)$/) || inner.match(/^\[([^\]]+)\]\(([^\s)]+)\)$/));
       if (m) node.appendChild(link(m[2], m[1].replace(/\*\*/g, ""), true));      // the page's name is the link
       else if (f && FILE_PATH.test(f[2])) node.appendChild(fileLink(f[2], f[1].replace(/\*\*/g, "")));
       else richText(node, part);                // also text that only begins with a bracket
