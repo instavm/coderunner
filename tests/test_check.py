@@ -603,6 +603,28 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
                 changed = changed.replace("Apache-2.0", "BSD")
             self.assertEqual(realworld.grade(task, changed, visited, [], [])[0], "failed", task.name)
 
+    def test_the_picks_and_files_checks_are_registered_and_run_and_shown_from_the_command_line(self):
+        from coderunner import cli
+        from coderunner.server import filesuite, realworld
+        self.assertIs(check_module.SUITES["picks"], realworld.PICKS)
+        self.assertIs(check_module.SUITES["files"], filesuite.TASKS)
+        self.assertIn("picks", check_module.WEB)                # only the picks go on the web
+        self.assertNotIn("files", check_module.WEB)
+        shown = {"check": {"x": 0}, "picks": {"x": "picks"}, "files": {"x": "files"}, "real": {"result": None}}
+        for flag in ("picks", "files"):
+            args = cli.build_parser().parse_args(["check", f"--{flag}", "--last"])
+            with mock.patch.object(cli, "_daemon_up", return_value=True), \
+                    mock.patch.object(cli, "_admin", return_value=shown), \
+                    mock.patch.object(cli, "_print_check", return_value=0) as printed:
+                self.assertEqual(args.func(args, None), 0)
+            printed.assert_called_once_with({"x": flag})
+            args = cli.build_parser().parse_args(["check", f"--{flag}"])
+            with mock.patch.object(cli, "_daemon_up", return_value=True), \
+                    mock.patch.object(cli, "_admin", side_effect=RuntimeError("409: {\"error\": \"busy\"}")) as sent, \
+                    mock.patch("builtins.print"):
+                self.assertEqual(args.func(args, None), 1)
+            self.assertEqual(sent.call_args.args[3]["suite"], flag)
+
     def test_the_everyday_tasks_are_registered_and_worded_as_the_owner_would(self):
         import re
         from coderunner.server import realworld
