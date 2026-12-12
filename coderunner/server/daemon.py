@@ -693,9 +693,16 @@ class Daemon:
             await asyncio.to_thread(remote.install_sdk, lambda line: None)
             from ..core.claude import Claude
             from ..agent.loop import Agent
-            from ..agent.tools import ToolRegistry
-            tools = [tool for name, tool in self.svc.registry.tools.items() if name != "browser_task"]
-            self._claude = kept = Agent(self.svc, Claude(remote.key(), chosen), ToolRegistry(self.svc, tools))
+            from ..agent.tools import ToolRegistry, browser_tools
+            tools = {name: tool for name, tool in self.svc.registry.tools.items() if name != "browser_task"}
+            if getattr(self.svc, "browser", None) is not None and getattr(self.svc, "driver", None) is not None:
+                # Its browser tools are those of a planner without a driver: numbered elements and browser_batch,
+                # never a local driver's own versions (a visual operator's screenshot clicks).
+                for name in [name for name in tools if name.startswith("browser_")]:
+                    del tools[name]
+                tools.update({tool.name: tool for tool in browser_tools(self.svc, driver=None)})
+            self._claude = kept = Agent(self.svc, Claude(remote.key(), chosen),
+                                        ToolRegistry(self.svc, list(tools.values())))
         return kept
 
     async def _on_channel_message(self, message) -> str | None:
