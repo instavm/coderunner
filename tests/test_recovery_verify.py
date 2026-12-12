@@ -237,12 +237,25 @@ class VerifyUnitTests(unittest.TestCase):
         self.assertIn("at least 2 more", nudge)
         three = [search, blog, page("https://www.timeout.com/osaka/ramen"), page("https://kadoya.example/")]
         self.assertEqual(verify.needs_sources_nudge("find best ramen spots osaka", "Try Kadoya.", three), "")
-        for request in ("best day hikes near denver", "good budget noise cancelling headphones under $100?",
-                        "what are the best coffee shops in lisbon"):
+        from coderunner.server import realworld
+        picks = [task.prompt for task in realworld.PICKS]
+        self.assertEqual(len(picks), 6)
+        # Open picks: every request of the picks check, and the same asked other ways. "on a budget" and "on sale"
+        # name no site, and "from France" is where the thing is from.
+        for request in (*picks, "what are the best coffee shops in lisbon", "best laptop on a budget",
+                        "best wireless earbuds on sale", "best cheese from France", "top three ramen shops in osaka",
+                        "Best ramen in Osaka?", "best news apps for android"):
             self.assertTrue(verify.needs_sources_nudge(request, "An answer.", [blog]), request)
-        # Not an open pick: a best month or day, a source named, or a long, detailed request.
+        # Not an open pick: a best month or day, a greeting, a deal hunt, the news, a source named or ruled out, or
+        # a long, detailed request.
         for request in ("what's the best month to visit goa", "best day for a picnic this week",
                         "best price for this phone on amazon.in", "top three headlines from The Hindu",
+                        "top three headlines from the hindu", "top 5 news stories today",
+                        "Find the best deals", "find the best deals on flights", "good morning",
+                        "Good morning! What's on today?", "great job, thanks", "good day", "top up my phone",
+                        "best ramen osaka, no browsing", "best ramen osaka from memory",
+                        "best ramen osaka, don't search the web", "best ramen osaka from tabelog only",
+                        "best ramen osaka on reddit", "best ramen near the station on Tabelog",
                         "Which is the best phone under 30000 according to two review sites?",
                         "best laptop under $1000 " + "with a long list of needs " * 6):
             self.assertEqual(verify.needs_sources_nudge(request, "An answer.", [blog]), "", request)

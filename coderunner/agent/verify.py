@@ -213,15 +213,31 @@ def needs_extraction_nudge(request: str, final: str, read_pages: bool) -> str:
     return ""
 
 
-# "best ramen spots osaka", "good budget headphones under $100?": the best of something, asked with nothing said
-# about where from. Not "the best month" of a sheet or "the top three headlines from The Hindu".
+# "best ramen spots osaka", "good budget headphones under $100?": the best of a kind of thing, asked with nothing
+# said about where from. Not what else follows those words: a greeting or thanks ("good morning", "great job"), the
+# cheapest offer ("find the best deals", a deal hunt), the news ("top three headlines"), or a time ("the best month
+# to visit").
+NOT_A_PICK = (r"(?:morning|afternoon|evening|night|job|work|luck|one|point|idea|question|catch|call|thanks?|to|up|and|"
+              r"so|enough|way|deals?|prices?|offers?|rates?|fares?|discounts?|bargains?|coupons?|headlines?|stories|"
+              r"articles|news(?!\s+(?:apps?|podcasts?|channels?))|(?:day|month|time|week|season|year)s?\s+(?:to|for|of|in))"
+              r"\b|day\W*$")
+COUNT = r"(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)"
 OPEN_PICK_RE = re.compile(
     r"^\s*(?:please\s+)?(?:(?:find|show|suggest|recommend|list|give|tell|research)\s+(?:me\s+)?|"
     r"(?:what|which|where)(?:'s|\s+is|\s+are)?\s+|any\s+)?(?:the\s+|some\s+)?"
-    r"(?:best|top|good|great|nice|must[- ]try)\b(?!\s+(?:(?:day|month|time|week|season)s?\s+(?:to|for|of|in)|way|deal|price)\b)", re.I)
+    rf"(?:best|top|good|great|nice|must[- ]try)\s+(?!(?:{COUNT}\s+)?(?:{NOT_A_PICK}))\w", re.I)
+# Where to read from, or not to read at all. Case counts only in "on Amazon" and "from The Hindu", so "on a budget"
+# and "on sale" stay open picks; "from Paris" is where the thing is from, not a source.
 NAMED_SOURCE_RE = re.compile(
-    r"\b(?:according to|sites?|websites?|reviews?\s+sites?|cite|sources?|links?|attached|sheet|file)\b|"
-    r"\b(?:from|on)\s+(?:the\s+)?[A-Z]|\b[\w-]+\.(?:com|org|net|in|co|io|gov|uk)\b")
+    r"(?i:\b(?:according to|sites?|websites?|reviews?\s+sites?|cite|sources?|links?|attached|sheet|file)\b)|"
+    r"\bon\s+(?:the\s+)?[A-Z]|\bfrom\s+(?:[Tt]he\s+[A-Z]|The\b)|\b[\w-]+\.(?:com|org|net|in|co|io|gov|uk)\b|"
+    r"(?i:\b(?:on|from|per|via|using)\s+(?:the\s+)?(?:reddit|tripadvisor|yelp|google(?:\s+maps)?|amazon|flipkart|"
+    r"michelin|eater|wirecutter|rtings|time\s?out|tabelog|zomato|youtube)\b|"
+    r"\b[\w-]+'s\s+(?:list|guide|ranking|picks|reviews?)\b|"
+    r"\b(?:only|just)\s+(?:from|on|use|using|check)\b|\b(?:from|on|using|via)\s+[\w&'.-]+(?:\s+[\w&'.-]+){0,3}\s+only\b|"
+    r"\b(?:no|without|don'?t|do\s+not|never)\s+(?:browsing|browse|searching|search|googling|lookups?|"
+    r"look(?:ing)?\s+(?:it\s+|them\s+|anything\s+)?up|(?:the\s+)?(?:web|internet)|online)\b|"
+    r"\bfrom\s+(?:memory|your\s+(?:own\s+)?knowledge|what\s+you\s+know)\b|\boffline\b|\boff\s+the\s+top\s+of\s+your\s+head\b)")
 PICK_SITES = 3
 
 
