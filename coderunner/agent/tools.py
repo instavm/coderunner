@@ -60,6 +60,11 @@ BATCH_STEPS = 12
 SEARCH_ELSE = "https://html.duckduckgo.com/html/?q={}"     # when the first search site shows a challenge
 LIST_HINT_ITEMS = 8             # a page with a list this long says browser_list reads it
 BATCH_STEP_CHARS = 1500         # what each earlier step changed; the last step's result comes in full
+# A read-only date field clicked open instead of typed into (the broker's "untyped"): told as an error, so the
+# agent loop skips the calls sent after it in the same reply (a Search clicked next would run without the date),
+# with what the click opened (the calendar's days) kept below it for the next step.
+UNTYPED = ("Error: the text did not go in: the field was clicked open instead, so the steps sent after this one "
+           "in this reply are not taken. Choose in what opened (see the note), then go on.")
 INT = {"type": "integer"}
 BOOL = {"type": "boolean"}
 
@@ -545,9 +550,14 @@ def browser_tools(svc) -> list[Tool]:
 
     async def type_(args, ctx):
         name = element(args["ref"])
-        return _text(_result(mark(ctx, "type", await _followed(await b.type(
+        raw = await _followed(await b.type(
             int(args["ref"]), args["text"], submit=bool(args.get("submit")), pick=args.get("pick", True) is not False,
-            tainted=ctx.tainted), ctx), label=name, text=str(args["text"]), submit=bool(args.get("submit")))))
+            tainted=ctx.tainted), ctx)
+        if isinstance(raw, dict) and raw.get("untyped"):
+            # What happened was a click that opened a picker: kept as one, with no typed text or Enter.
+            return UNTYPED + "\n" + _text(mark(ctx, "click", raw, label=name))
+        return _text(_result(mark(ctx, "type", raw, label=name, text=str(args["text"]),
+                                  submit=bool(args.get("submit")))))
 
     async def press(args, ctx):
         return _text(_result(mark(ctx, "press", await _followed(await b.press(args["key"], tainted=ctx.tainted), ctx),
@@ -635,7 +645,7 @@ def browser_tools(svc) -> list[Tool]:
         def label(i: int, step: dict) -> str:
             return f"Step {i} ({step.get('action', '')}{' [' + str(step.get('ref')) + ']' if 'ref' in step else ''})"
 
-        parts, address = [], ""
+        parts, address, untyped = [], "", False
         for i, step in enumerate(steps, 1):
             action = str(step.get("action", ""))
             # Auto-recover common local-model batch schema slips (e.g., action="type" with "option" for a <select>).
@@ -660,9 +670,14 @@ def browser_tools(svc) -> list[Tool]:
             except (KeyError, TypeError, ValueError):
                 parts.append(f"Error: step {i} ({action}) needs a numeric ref")
                 break
-            raw = mark(ctx, action, await _followed(raw, ctx), label=name,
-                       **{key: str(step[key]) for key in ("text", "option", "key") if key in step},
-                       **({"submit": bool(step.get("submit"))} if action == "type" else {}))
+            raw = await _followed(raw, ctx)
+            if isinstance(raw, dict) and raw.get("untyped"):
+                untyped = True
+                mark(ctx, "click", raw, label=name)         # a picker clicked open: no typed text or Enter
+            else:
+                raw = mark(ctx, action, raw, label=name,
+                           **{key: str(step[key]) for key in ("text", "option", "key") if key in step},
+                           **({"submit": bool(step.get("submit"))} if action == "type" else {}))
             if raw.get("ok") is False:
                 parts.append(f"{label(i, step)} Error: {raw.get('error', 'browser action failed')}"
                              + (f"; steps {i + 1}-{len(steps)} were not taken" if i < len(steps) else ""))
@@ -690,7 +705,8 @@ def browser_tools(svc) -> list[Tool]:
                              + f"\nStep {i} changed the page, so the element numbers of the later steps may now "
                              "point elsewhere. Look at the page above and go on.")
                 break
-        return "\n\n".join(parts)
+        # A step that opened a picker instead of taking its text stops the calls after this one in the reply too.
+        return "\n\n".join(([UNTYPED] if untyped else []) + parts)
 
     async def tabs(args, ctx):
         return _result(await b.tabs(tainted=ctx.tainted))

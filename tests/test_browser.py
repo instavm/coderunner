@@ -19,8 +19,8 @@ from coderunner.browser import broker as broker_module
 from coderunner.browser import launcher
 from coderunner.browser.broker import CHALLENGE_JS, date_value
 from coderunner.browser.page import cut_address, fit, link_target, page_changes, render_ax, short_url
-from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, OPTIONS_JS, SCROLL_JS,
-                                        SELECT_OPTION_JS, SETTLE_JS)
+from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, OPTIONS_JS,
+                                        SCROLL_JS, SELECT_OPTION_JS, SETTLE_JS)
 from coderunner.browser.urls import parse_url
 from coderunner.browser.cdp import CDPError, CDPPipe
 from coderunner.core.config import Config
@@ -343,6 +343,47 @@ class ResultAddressTests(unittest.TestCase):
         self.assertEqual(refs[1]["url"], self.wrapped(TIDES))          # what a click follows and is checked against
 
 
+def run_page_script(function: str, setup: str, calls: str) -> list:
+    """What a page script returns, run in Node on stand-in elements (setup) for each call: calls is a JS list of
+    [element, argument] pairs."""
+    code = f"const f = {function};\n{setup}\nconsole.log(JSON.stringify(({calls}).map(([e, a]) => [f.call(e, a), e.value])));"
+    done = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
+    if done.returncode:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+@unittest.skipIf(shutil.which("node") is None, "node not installed")
+class PageScriptTests(unittest.TestCase):
+    def test_a_dropdown_option_is_the_exact_one_then_a_whole_number(self):
+        # "1" chose "10 Fri", the first option holding it, on a day list that had "1 Mon".
+        setup = """const sel = labels => ({tagName: 'SELECT', value: '', dispatchEvent() {},
+          options: labels.map((l, i) => ({label: l, text: l, value: 'v' + i}))});"""
+        calls = """[[sel(['10 Fri', '1 Mon', '15 Sat']), '1'], [sel(['10 Fri', '11 Sat']), '1'],
+                    [sel(['14 Fri', '15 Sat', '16 Sun']), '15'], [sel(['Economy class', 'Business']), 'econ'],
+                    [sel(['Any', '2 adults']), 'v1'], [sel(['1 \u00a0 (\u20b91,242)', '10 (\u20b99,999)']), '1']]"""
+        got = [(r.get("selected") or r.get("error"), value) for r, value in run_page_script(SELECT_OPTION_JS, setup,
+                                                                                            calls)]
+        self.assertEqual(got, [("1 Mon", "v1"), ("no such option", ""), ("15 Sat", "v1"), ("Economy class", "v0"),
+                               ("2 adults", "v1"), ("1 (\u20b91,242)", "v0")])
+
+    def test_a_date_field_keeps_its_value_when_it_refuses_one_and_says_when_the_page_resets_it(self):
+        # A week a field refused emptied it; a change handler that reset the field was reported as set.
+        setup = """class HTMLInputElement {
+          constructor(value, reset) { this.tagName = 'INPUT'; this._v = value; this.reset = reset;
+            this.min = ''; this.max = ''; this.validity = {valid: true}; }
+          get value() { return this._v; }
+          set value(v) { this._v = /^\\d{4}-W(0[1-9]|[1-4]\\d|5[0-2])$/.test(v) ? v : ''; }
+          dispatchEvent(e) { if (e.type === 'change' && this.reset) this._v = ''; }
+        }
+        const field = (value, reset) => new HTMLInputElement(value, reset);"""
+        calls = "[[field('2031-W10'), '2031-W53'], [field('2031-W10'), '2031-W11'], [field('', true), '2031-W11']]"
+        (refused, old), (taken, new), (reset, now) = run_page_script(DATE_FIELD_JS, setup, calls)
+        self.assertEqual((refused["ok"], old), (False, "2031-W10"))
+        self.assertEqual((taken["ok"], new), (True, "2031-W11"))
+        self.assertEqual((reset["ok"], reset["taken"], now), (False, True, ""))
+
+
 class RenderTests(unittest.TestCase):
     def test_compact_rendering_refs_and_dedupe(self):
         content, refs = render_ax(SHOP_AX, "https://shop.example/", secret={110})
@@ -417,7 +458,11 @@ class RenderTests(unittest.TestCase):
                                    ("date", "31/02/2031", None), ("date", "14 March", None),
                                    ("time", "7:30 pm", "19:30"), ("time", "07:05", "07:05"), ("time", "25:00", None),
                                    ("datetime-local", "14/03/2031 07:30", "2031-03-14T07:30"),
-                                   ("month", "03/2031", "2031-03"), ("week", "2031-W11", "2031-W11")):
+                                   ("month", "03/2031", "2031-03"), ("week", "2031-W11", "2031-W11"),
+                                   ("time", "07:30:15", "07:30:15"), ("time", "07:30:00", "07:30"),
+                                   ("time", "07:30:99", None), ("time", "7:30:15 pm", "19:30:15"),
+                                   ("week", "2031-W53", None), ("week", "2032-W53", "2032-W53"),
+                                   ("week", "2031-W00", None)):
             with self.subTest(kind=kind, typed=typed):
                 self.assertEqual(date_value(kind, typed), value)
 
@@ -1308,6 +1353,8 @@ class InteractionPolicyTests(BrokerTestCase):
             if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == DATE_FIELD_JS:
                 set_to.append(params["arguments"][0]["value"])
                 return {"result": {"value": {"ok": True, "value": set_to[-1], "valid": True}}}
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == FIELD_NOW_JS:
+                return {"result": {"value": {"connected": True, "value": set_to[-1], "focused": False}}}
             return handle(method, params, sid)
         browser.handle = page
         result = await self.broker.type(self.ref("Search"), "14/03/2031")
@@ -1319,6 +1366,122 @@ class InteractionPolicyTests(BrokerTestCase):
         either = await self.broker.type(self.ref("Search"), "03/04/2031")       # March 4 or April 3: asked
         self.assertIn("is a date field: type it as 2031-03-14 (year-month-day)", either["error"])
         self.assertEqual(set_to, ["2031-03-14"])
+
+    def native_date(self, browser, kind="date", reset=None, navigate=False, connected=True, focusable=True):
+        """The shop's search field as a browser's own date field. reset "now" empties it in its change handler,
+        "later" a moment after (a reactive form drawing itself again); navigate opens another page from it."""
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", kind]}
+        handle, field = browser.handle, {"value": "", "set": [], "reads": 0}
+
+        def page(method, params, sid):
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == DATE_FIELD_JS:
+                field["set"].append(params["arguments"][0]["value"])
+                field["value"] = field["set"][-1]
+                if reset == "now":
+                    field["value"] = ""
+                    return {"result": {"value": {"ok": False, "taken": True, "value": ""}}}
+                if reset == "later":
+                    field["value"] = ""
+                if navigate:
+                    browser.pages[sid[2:]] = {"url": "https://shop.example/results", "title": "Results"}
+                    browser.emit("Page.frameNavigated", {"frame": {"id": sid[2:], "url": "https://shop.example/results",
+                                                                   "loaderId": "LD"}}, sid)
+                    browser.emit("Page.lifecycleEvent", {"frameId": sid[2:], "loaderId": "LD", "name": "load"}, sid)
+                return {"result": {"value": {"ok": True, "taken": True, "value": field["set"][-1], "valid": True}}}
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == FIELD_NOW_JS:
+                field["reads"] += 1
+                return {"result": {"value": {"connected": connected, "value": field["value"],
+                                             "focused": focusable and browser.focused == 109}}}
+            return handle(method, params, sid)
+        browser.handle = page
+        return field
+
+    def enters(self, browser):
+        return [p for p in browser.sent("Input.dispatchKeyEvent") if p["key"] == "Enter" and p["type"] != "keyUp"]
+
+    async def test_a_date_field_the_page_resets_is_reported_and_not_set_again(self):
+        # A reactive form cleared the date after it was set, and the step still said the field held it.
+        for reset in ("now", "later"):
+            with self.subTest(reset=reset):
+                browser, _ = await self.load_shop()
+                field = self.native_date(browser, reset=reset)
+                result = await self.broker.type(self.ref("Search"), "14/03/2031", submit=True)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("took 2031-03-14, but the page emptied it again; it was not set again", result["error"])
+                self.assertEqual(field["set"], ["2031-03-14"])                  # not repeated
+                self.assertEqual(self.enters(browser), [])                      # nor sent with Enter
+
+    async def test_a_date_field_whose_page_moves_on_is_no_reset(self):
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser, navigate=True)
+        result = await self.broker.type(self.ref("Search"), "2031-03-14")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["navigated"])
+        self.assertIn("set to 2031-03-14, and the page moved on", result["note"])
+        self.assertEqual(field["reads"], 0)                 # the old document is gone: nothing there to read back
+
+    async def test_a_date_field_drawn_again_is_not_claimed_as_set(self):
+        browser, _ = await self.load_shop()
+        self.native_date(browser, connected=False)
+        result = await self.broker.type(self.ref("Search"), "2031-03-14")
+        self.assertTrue(result["ok"], result)
+        self.assertIn("the page drew it again; take a snapshot to see whether it still holds it", result["note"])
+        self.assertNotIn("now holds", result["note"])
+
+    async def test_a_date_field_with_submit_presses_enter_in_that_field(self):
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser)
+        browser.focused = 108                                   # something else had the focus
+        result = await self.broker.type(self.ref("Search"), "14/03/2031", submit=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(field["set"], ["2031-03-14"])
+        self.assertEqual(browser.sent("DOM.focus")[-1]["backendNodeId"], 109)
+        self.assertEqual(len(self.enters(browser)), 1)
+        self.assertIn("Enter was pressed in it", result["note"])
+        # A field that does not keep the focus gets no Enter: it would go to whatever has it.
+        browser, _ = await self.load_shop()
+        self.native_date(browser, focusable=False)
+        before = len(self.enters(browser))
+        result = await self.broker.type(self.ref("Search"), "14/03/2031", submit=True)
+        self.assertIn("holds 2031-03-14, but Enter was not pressed", result["error"])
+        self.assertEqual(len(self.enters(browser)), before)
+
+    async def test_a_date_or_time_that_does_not_exist_leaves_the_field_alone(self):
+        for kind, typed, said in (("time", "07:30:99", "type it as 07:30"), ("week", "2031-W53", "type it as 2031-W11"),
+                                  ("date", "31/02/2031", "type it as 2031-03-14")):
+            with self.subTest(typed=typed):
+                browser, _ = await self.load_shop()
+                field = self.native_date(browser, kind=kind)
+                result = await self.broker.type(self.ref("Search"), typed)
+                self.assertIn(said, result["error"])
+                self.assertEqual(field["set"], [])                              # never set, so never emptied
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser, kind="time")
+        self.assertTrue((await self.broker.type(self.ref("Search"), "07:30:15"))["ok"])
+        self.assertEqual(field["set"], ["07:30:15"])                            # its seconds kept
+
+    async def test_a_date_typed_beside_a_matching_suggestion_does_not_pick_it(self):
+        # A fare offered for that day matched the typed date and was clicked as if it were a suggestion.
+        browser, _ = await self.load_shop()
+        offer = [ax(40, "listbox", "Fares", parent=2, children=[41], backend=140),
+                 ax(41, "option", "2031-03-14 Premium flexible fare", parent=40, backend=141)]
+        browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] + SHOP_AX[2:] + offer
+        await self.broker.snapshot()
+        self.native_date(browser)
+        result = await self.broker.type(self.ref("Search"), "2031-03-14", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("picked", result)
+        self.assertNotIn("_no_pick", result)
+        self.assertEqual([e for e in self.audit.tail() if e["event"] == "browser.click"], [])
+
+    async def test_a_dropdown_list_is_not_submitted(self):
+        # Enter on a dropdown opens its list: refused before an option is chosen.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "SELECT", "attributes": ["name", "day"]}
+        browser.options[109] = ["14 (Fri)", "15 (Sat)"]
+        result = await self.broker.type(self.ref("Search"), "15", submit=True)
+        self.assertIn("is a dropdown list: choose \"15\" without submit", result["error"])
+        self.assertEqual(browser.selected, {})
 
     async def test_typing_into_a_dropdown_list_chooses_the_option(self):
         # A day list typed "15" into failed as "did not go into"; a person's keys choose the option.
@@ -1520,14 +1683,50 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
                 clicked.append(ref)
                 return {"ok": True, "url": "https://coach.example/results", "navigated": True, "content": "Results"}
         tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
         said = await tools["browser_batch"].handler({"steps": [{"action": "type", "ref": 4, "text": "14/03/2031"},
-                                                               {"action": "click", "ref": 7}]},
-                                                    SimpleNamespace(tainted=False))
+                                                               {"action": "click", "ref": 7}]}, ctx)
         self.assertEqual(clicked, [])
         self.assertIn('+ [9] button "14 March 2031"', said)
         self.assertIn("Step 2 (click [7]): not done: the text did not go in", said)
         self.assertIn("Step 1 opened a picker instead of taking the text", said)
         self.assertNotIn("untyped", said)
+        # A call sent after the batch in the same reply waits too (the agent loop stops at an error), and the
+        # step is kept as the click it was: no typed text, no Enter.
+        self.assertTrue(said.startswith("Error: the text did not go in"), said)
+        self.assertEqual([(e["action"], "text" in e, "submit" in e) for e in ctx.trail], [("click", False, False)])
+        # As the batch's last step it still holds back what comes after the batch.
+        said = await tools["browser_batch"].handler({"steps": [{"action": "type", "ref": 4, "text": "14/03/2031"}]},
+                                                    SimpleNamespace(tainted=False))
+        self.assertTrue(said.startswith("Error: the text did not go in"), said)
+        self.assertIn('+ [9] button "14 March 2031"', said)
+
+    async def test_a_date_field_typed_into_on_its_own_that_opened_a_calendar_stops_the_reply(self):
+        # Sent as its own call beside a Search click, the result hid that the date did not go in: the Search ran.
+        from coderunner.agent.tools import browser_tools
+
+        class Broker:
+            untyped = True
+
+            async def type(self, ref, text, submit=False, pick=True, tainted=False):
+                if not self.untyped:
+                    return {"ok": True, "url": "https://coach.example/", "navigated": False, "changes": "+ typed"}
+                return {"ok": True, "untyped": True, "url": "https://coach.example/", "navigated": False,
+                        "note": '[4] textbox "Departure" takes no typing (it is read-only), so it was clicked',
+                        "changes": '+ [9] button "14 March 2031"'}
+        broker = Broker()
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
+        said = await tools["browser_type"].handler({"ref": 4, "text": "14/03/2031", "submit": True}, ctx)
+        self.assertTrue(said.startswith("Error: the text did not go in"), said)      # the loop skips what follows
+        self.assertIn('+ [9] button "14 March 2031"', said)                         # the calendar, for next time
+        self.assertIn("takes no typing (it is read-only), so it was clicked", said)
+        self.assertNotIn("untyped", said)
+        self.assertEqual([(e["action"], "text" in e, "submit" in e) for e in ctx.trail], [("click", False, False)])
+        broker.untyped = False                                                      # typed: as before
+        said = await tools["browser_type"].handler({"ref": 4, "text": "Riverton"}, ctx)
+        self.assertFalse(said.startswith("Error"), said)
+        self.assertEqual((ctx.trail[-1]["action"], ctx.trail[-1]["text"]), ("type", "Riverton"))
 
     async def test_opening_a_page_says_it_replaces_the_one_in_the_tab(self):
         # It navigates the tab the task is on; told "a new tab", the model opened two pages in one turn and used

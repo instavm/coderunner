@@ -49,8 +49,8 @@ from .cdp import CDPError, CDPPipe
 from .errors import HEADLESS_HANDOFF, BrowserError
 from .links import plain_link
 from .page import PAGE_CHARS, ax_value, cut, fit, page_changes, render_ax, short_url, squash
-from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_TEXT_JS, FOCUSED_JS, LIST_JS,
-                      OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
+from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, FIELD_TEXT_JS, FOCUSED_JS,
+                      LIST_JS, OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
 from .urls import is_local_ip, local_problem, page_host, parse_url, same_site
 from .walls import WALL_JS, classify
 
@@ -309,16 +309,20 @@ def _day(text: str) -> str | None:
 
 
 def _clock(text: str) -> str | None:
-    """A time of day as HH:MM from 07:30, 7:30, 19:30 or 7:30 pm."""
-    found = re.fullmatch(r"(\d{1,2})[:.h](\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?", text.lower())
+    """A time of day as HH:MM from 07:30, 7:30, 19:30 or 7:30 pm, and as HH:MM:SS where it gives seconds other
+    than :00 (07:30:15); None for one that is no time (25:00, 07:30:99)."""
+    found = re.fullmatch(r"(\d{1,2})[:.h](\d{2})(?::(\d{2}))?\s*([ap]\.?m\.?)?", text.lower())
     if not found:
         return None
-    hour, minute, half = int(found.group(1)), int(found.group(2)), found.group(3)
+    hour, minute, half = int(found.group(1)), int(found.group(2)), found.group(4)
+    second = int(found.group(3) or 0)
     if half:
         if not 1 <= hour <= 12:
             return None
         hour = hour % 12 + (12 if half.startswith("p") else 0)
-    return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else None
+    if hour >= 24 or minute >= 60 or second >= 60:
+        return None
+    return f"{hour:02d}:{minute:02d}" + (f":{second:02d}" if second else "")
 
 
 def date_value(kind: str, text: str) -> str | None:
@@ -341,7 +345,13 @@ def date_value(kind: str, text: str) -> str | None:
         return f"{year:04d}-{month:02d}" if 1 <= month <= 12 else None
     if kind == "week":
         found = re.fullmatch(r"(\d{4})-?w(\d{1,2})", text.lower())
-        return f"{found.group(1)}-W{int(found.group(2)):02d}" if found and 1 <= int(found.group(2)) <= 53 else None
+        if not found:
+            return None
+        try:                            # a year has 52 weeks or 53: 2031-W53 is no week
+            datetime.date.fromisocalendar(int(found.group(1)), int(found.group(2)), 1)
+        except ValueError:
+            return None
+        return f"{found.group(1)}-W{int(found.group(2)):02d}"
     return None
 
 
@@ -677,9 +687,11 @@ class BrowserBroker:
         """Type into the field that has the focus (after a click on it), with the same checks as type(ref);
         clear replaces what the field holds, keystrokes types key by key; a focused dropdown list chooses the
         option with that text instead, checked as select() is."""
-        return await self._run("type_focused", {"chars": len(str(text)), "submit": submit, "tab": tab,
-                                                "tainted": tainted},
-                               lambda: self._type_focused(str(text), submit, tab, tainted, clear, keystrokes))
+        result = await self._run("type_focused", {"chars": len(str(text)), "submit": submit, "tab": tab,
+                                                  "tainted": tainted},
+                                 lambda: self._type_focused(str(text), submit, tab, tainted, clear, keystrokes))
+        result.pop("_no_pick", None)
+        return result
 
     async def items(self, start: int = 0, count: int = LIST_ITEMS, tab: str | None = None,
                     tainted: bool = False, numbered: bool = True) -> dict:
@@ -2513,11 +2525,19 @@ class BrowserBroker:
             self.audit.write("browser.captcha_left", page=url)
             raise BrowserError(CAPTCHA_HINT)
         if node.get("nodeName", "").upper() == "SELECT" and text:
-            # A dropdown list takes a typed option as a person's keys choose one (a day list given "15").
+            # A dropdown list takes a typed option as a person's keys choose one (a day list given "15"). Enter on
+            # one opens its list rather than sending the form, so submit is refused before anything is chosen.
+            if submit:
+                raise BrowserError(f"[{ref}] {label} is a dropdown list: choose {json.dumps(text, ensure_ascii=False)} "
+                                   "without submit, then click the form's button")
             return {**await self._select(ref, text, tab, tainted), "_no_pick": True}
         if by_number and read_only(node) and text and field != "password" and element["role"] != "slider" and \
                 (element["role"] in TEXT_ROLES or takes_text(node)):
             return await self._click_for_typing(target, ref, label, node, tab, tainted)
+        kind = input_type(node)
+        if kind in DATE_FORMS and text and date_value(kind, text) is None:
+            # Refused before the owner is asked and before the field changes: what it holds is kept.
+            raise BrowserError(f"[{ref}] is a {kind.replace('-local', '')} field: type it as {DATE_FORMS[kind]}")
         if element["role"] not in TEXT_ROLES and not takes_text(node):
             # A chat's send button beside its message box took the text in a run, and nothing went anywhere.
             raise BrowserError(self._not_a_field(target, ref, label))
@@ -2542,10 +2562,13 @@ class BrowserBroker:
                 typed=text, nearby=f"field text: {own.get('text', '')}; submit button: {own.get('submit', '')}")
             await self._allow("browser.sensitive" if risky else "browser.interact", host, summary, tainted, **detail)
         async with self._acting(target, sid, tainted):
+            # Neither is followed by a suggestion picked for the text (type): an option that only holds the date
+            # or the number (a premium fare on that day) is another choice.
             if element["role"] == "slider":
-                return await self._slide(target, sid, backend, text, tainted)
+                return {**await self._slide(target, sid, backend, text, tainted), "_no_pick": True}
             if input_type(node) in DATE_FORMS and text:
-                return await self._set_date(target, sid, backend, ref, input_type(node), text, tainted)
+                return {**await self._set_date(target, sid, element, ref, input_type(node), text, submit, tainted),
+                        "_no_pick": True}
             try:
                 await self._send(sid, "DOM.focus", {"backendNodeId": backend})
             except CDPError:
@@ -2654,27 +2677,95 @@ class BrowserBroker:
                 + (f"; its other controls (another month's button among them): {controls}" if controls else "")
                 + (f" (a month list is set with browser_select [{lists[0]}])" if lists else "") + ".")
 
-    async def _set_date(self, target: str, sid: str, backend: int, ref: int, kind: str, text: str,
+    async def _set_date(self, target: str, sid: str, element: dict, ref: int, kind: str, text: str, submit: bool,
                         tainted: bool) -> dict:
         """A browser's own date or time field is set, not typed into: typed text did not reach its day, month and
-        year parts, and nothing changed. The typed date is put in the field's one form first."""
+        year parts, and nothing changed. The typed date is put in the field's one form first. Once the page has
+        settled the field is read again in the same document: a reactive form that reset it (at once or a moment
+        later) is reported, and the date is not set again. With submit, Enter goes to that field once it is
+        confirmed, never to whatever else has the focus."""
         value = date_value(kind, text)
         if value is None:
             raise BrowserError(f"[{ref}] is a {kind.replace('-local', '')} field: type it as {DATE_FORMS[kind]}")
-        obj = await self._object(sid, backend, await self._world(sid, target))
+        obj = await self._object(sid, element["backend"], await self._world(sid, target))
         watch = self._watch_navigation(sid, target)
         state = await self._call(sid, obj, DATE_FIELD_JS, {"value": value}) or {}
         if not state.get("ok"):
+            for future in watch:
+                future.cancel()
+            if state.get("taken"):          # its own change handler put another value in at once
+                raise BrowserError(self._date_reset(ref, value, state.get("value")))
             raise BrowserError(f"[{ref}] did not take {value}"
                                + (f" (it takes {state.get('min') or 'any'} to {state.get('max') or 'any'})"
                                   if state.get("min") or state.get("max") else ""))
         navigated = await self._settle(sid, watch)
         result = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
                                      "load" if navigated else "type")
-        result["note"] = f"The field now holds {value}." + (
-            "" if state.get("valid", True) else
+        allowed = "" if state.get("valid", True) else (
             f" The page counts it as not allowed (from {state.get('min') or 'any'} to {state.get('max') or 'any'}).")
-        return result
+        if navigated:                       # the page went on from the field (its own change handler): no reset
+            result["note"] = f"The field was set to {value}, and the page moved on." + (
+                " Enter was not pressed: the page had moved on already." if submit else "")
+            return result
+        live = await self._field_now(sid, target, element, obj)
+        if live is None:
+            if submit:
+                raise BrowserError(f"[{ref}] was set to {value}, but the page drew the field again and it could not be "
+                                   "read back, so Enter was not pressed; take a new snapshot")
+            result["note"] = (f"The field was set to {value}, but the page drew it again; take a snapshot to see "
+                              "whether it still holds it.")
+            return result
+        backend, live_obj, now = live
+        if now.get("value") != value:
+            raise BrowserError(self._date_reset(ref, value, now.get("value")))
+        result["note"] = f"The field now holds {value}." + allowed
+        if not submit:
+            return result
+        with contextlib.suppress(CDPError):
+            await self._send(sid, "DOM.focus", {"backendNodeId": backend})
+        now = await self._call(sid, live_obj, FIELD_NOW_JS) or {}
+        if not (now.get("focused") and now.get("value") == value):
+            raise BrowserError(f"[{ref}] holds {value}, but Enter was not pressed: the field did not keep the focus. "
+                               "Click the form's own button to send it.")
+        watch = self._watch_navigation(sid, target)
+        await self._key(sid, "Enter")
+        navigated = await self._settle(sid, watch)
+        pressed = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
+                                      "load" if navigated else "type")
+        if "changes" in pressed and result.get("changes") not in (None, NO_CHANGE):
+            pressed["changes"] = result["changes"] + ("" if pressed["changes"] == NO_CHANGE
+                                                      else "\n" + pressed["changes"])
+        pressed["note"] = f"The field was set to {value}, and Enter was pressed in it." + allowed
+        return pressed
+
+    @staticmethod
+    def _date_reset(ref: int, value: str, now: Any) -> str:
+        held = f"changed it to {now}" if now else "emptied it"
+        return (f"[{ref}] took {value}, but the page {held} again; it was not set again. A form can need another "
+                "field first (the other date of a pair) or a day chosen in its own calendar: look at the page "
+                "before going on.")
+
+    async def _field_now(self, sid: str, target: str, element: dict, obj: str) -> tuple[int, str, dict] | None:
+        """The field as it is now: its node, object and FIELD_NOW_JS state, from the element itself or from the
+        one the page drew in its place (exactly one of the same role and name, read as the page text numbers it
+        now), or None where that cannot be told."""
+        try:
+            now = await self._call(sid, obj, FIELD_NOW_JS) or {}
+        except (BrowserError, CDPError):
+            return None
+        if now.get("connected"):
+            return element["backend"], obj, now
+        same = [info["backend"] for info in (self._refs.get(target) or {}).values()
+                if info.get("role") == element.get("role") and info.get("name") == element.get("name")
+                and info.get("backend") != element["backend"]]
+        if len(same) != 1:
+            return None
+        try:
+            other = await self._object(sid, same[0], await self._world(sid, target))
+            now = await self._call(sid, other, FIELD_NOW_JS) or {}
+        except (BrowserError, CDPError):
+            return None
+        return (same[0], other, now) if now.get("connected") else None
 
     async def _slide(self, target: str, sid: str, backend: int, text: str, tainted: bool) -> dict:
         """Typing a number into a slider sets it (a price filter's "Max."): typed text, clicks and arrow keys
