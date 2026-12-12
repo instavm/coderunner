@@ -57,6 +57,7 @@ SEARCH_HOSTS = frozenset({
     "search.yahoo.com", "startpage.com", "ecosia.org",
 })
 
+COUNTRY_GOOGLE = re.compile(r"google\.(?:com?\.)?[a-z]{2}")
 # Generic URL path tokens that do not identify a specific entity/product/location.
 GENERIC_SLUG_TOKENS = frozenset({
     "home", "homes", "city", "county", "state", "unit", "product", "products", "item", "items",
@@ -119,11 +120,16 @@ def reg_host(url: str) -> str:
 
 
 def is_search_url(url: str) -> bool:
-    parts = urllib.parse.urlsplit(url)
+    """A search engine's page: where sources are found, not one of them. Google and Yahoo search under a
+    country's own address too (google.co.uk, uk.search.yahoo.com); Yahoo's news and finance pages are sources."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
     host = (parts.hostname or "").lower().removeprefix("www.")
-    if host in SEARCH_HOSTS or reg_host(url) in SEARCH_HOSTS:
-        return True
-    return False
+    site = reg_host(url)
+    return (host in SEARCH_HOSTS or site in SEARCH_HOSTS or bool(COUNTRY_GOOGLE.fullmatch(site))
+            or host.endswith(".search.yahoo.com"))
 
 
 def _extract_headers(result: str) -> tuple[str, str, str]:

@@ -789,10 +789,13 @@ def browser_tools(svc) -> list[Tool]:
         for item in results:
             url = item.get("url") or ""
             if item.get("ok"):
-                if url and item["content"].strip():
-                    ctx.emit({"type": "web_read", "url": url})
+                has_text = bool(item["content"].strip())
+                if url and has_text:
+                    asked = str(item.get("asked") or "")
+                    ctx.emit({"type": "web_read", "url": url, **({"asked": asked} if asked and asked != url else {})})
                 if isinstance(trail, list):
-                    trail.append({"action": "open", "url": url, "ok": True})
+                    # A page with no text in it is no source read: not counted as one (verify.needs_sources_nudge).
+                    trail.append({"action": "open", "url": url, "ok": has_text})
                     del trail[:-200]
                 hdr = f"url: {url}" + (f"\ntitle: {item['title']}" if item.get("title") else "")
                 if item.get("distilled"):

@@ -118,6 +118,22 @@ class RecoveryUnitTests(unittest.TestCase):
                          ("news.example/world?", "3"))
         self.assertIsNone(recovery.result_list("https://shop.example/p/cola-500ml"))
 
+    def test_a_search_engines_pages_under_a_countrys_address_are_search_pages_and_its_news_is_not(self):
+        for url in ("https://www.google.co.uk/search?q=best+ramen", "https://www.google.de/search?q=x",
+                    "https://www.google.com.au/search?q=x", "https://uk.search.yahoo.com/search?p=ramen",
+                    "https://search.yahoo.com/search?p=ramen", "https://www.bing.com/search?q=ramen"):
+            self.assertTrue(recovery.is_search_url(url), url)
+        for url in ("https://news.yahoo.com/best-ramen-osaka", "https://finance.yahoo.com/quote/X",
+                    "https://www.googleblog.example/post", "https://brave.com/blog/"):
+            self.assertFalse(recovery.is_search_url(url), url)
+        # Counted as the run counts sites for the best of something: a news page is one, a results page is not.
+        page = lambda url: recovery.PageRecord(url, recovery.reg_host(url), "", 1)
+        nudge = verify.needs_sources_nudge("best ramen spots osaka", "Try Kadoya.", [
+            page("https://www.google.co.uk/search?q=best+ramen+osaka"), page("https://news.yahoo.com/ramen"),
+            page("https://ramenblog.example/osaka")])
+        self.assertIn("only 2 sites (ramenblog.example, yahoo.com)", nudge)
+
+
 class VerifyUnitTests(unittest.TestCase):
     def test_a_request_written_in_another_language_wants_the_answer_in_it(self):
         german = ("Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
@@ -460,6 +476,39 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
                   "| B | ₹550 | [Other](https://other.example/) |")
         repair, _ = await self._run_with_reads(pages, answer)
         self.assertIn(verify.NO_PAGE_OPENED, repair)
+
+    async def test_web_read_keeps_the_address_asked_for_and_an_empty_read_is_no_page_read(self):
+        import httpx
+
+        from coderunner.agent import reader
+
+        def handler(request):
+            if request.url.host == "cafes.example":       # moved: the address asked for redirects
+                return httpx.Response(301, headers={"location": "https://www.cafes.example/lisbon/"})
+            return httpx.Response(200, html="<html><head><title>Cafes</title></head><body><p>"
+                                            + "Cafe One opens at 7. " * 40 + "</p></body></html>")
+        read = await reader.read_many(["http://cafes.example/lisbon"], transport=httpx.MockTransport(handler))
+        self.assertEqual((read[0]["url"], read[0]["asked"]), ("https://www.cafes.example/lisbon/",
+                                                              "http://cafes.example/lisbon"))
+        from unittest import mock
+        svc = Svc()
+        svc.browser = FakeBrowser("")
+        registry = build_registry(svc)
+        events = []
+        ctx = RunContext(conversation="reads-2", events=events.append)
+        pages = [{"ok": True, "url": "https://www.cafes.example/lisbon/", "asked": "http://cafes.example/lisbon",
+                  "title": "Cafes", "content": "Cafe One opens at 7."},
+                 {"ok": True, "url": "https://blank.example/list", "asked": "https://blank.example/list",
+                  "title": "", "content": "  "}]
+        with mock.patch("coderunner.agent.reader.read_many", new=mock.AsyncMock(return_value=pages)):
+            await registry.invoke("web_read", {"urls": [p["asked"] for p in pages]}, ctx)
+        self.assertEqual([e for e in events if e.get("type") == "web_read"],
+                         [{"type": "web_read", "url": "https://www.cafes.example/lisbon/",
+                           "asked": "http://cafes.example/lisbon"}])
+        self.assertEqual([(t["url"], t["ok"]) for t in ctx.trail],
+                         [("https://www.cafes.example/lisbon/", True), ("https://blank.example/list", False)])
+        self.assertEqual([p.url for p in recovery.RunMonitor().verified_pages(ctx.trail)],
+                         ["https://www.cafes.example/lisbon/"])
 
     async def test_eval_runner_resolves_active_openai_server(self):
         from coderunner.core.config import Config

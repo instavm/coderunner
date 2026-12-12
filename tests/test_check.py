@@ -380,6 +380,56 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         state, why, _ = realworld.grade(ramen, answer, three, [], [])
         self.assertEqual(state, "passed", why)
 
+    def test_a_pick_of_the_best_links_only_pages_it_read(self):
+        from coderunner.server import realworld
+        ramen = next(t for t in realworld.PICKS if t.name == "ramen")
+        sites = ["https://www.bing.com/search?q=ramen", "https://ramen.example/osaka?area=namba#top",
+                 "https://www.guide.example/osaka/best-ramen", "https://news.example/ramen-ranking"]
+
+        def grade(*links, visited=sites, events=None):
+            answer = "Two picks: " + " and ".join(f"[Shop]({link})" for link in links) + "."
+            return realworld.grade(ramen, answer, visited, [], [], events=events)
+
+        # The very pages read, written with or without "www.", a fragment or a trailing slash, over http or https.
+        self.assertEqual(grade("https://ramen.example/osaka?area=namba", "http://guide.example/osaka/best-ramen/#a")[0],
+                         "passed")
+        # A made-up address on a site it read, or the same page with another query, is not a page it read.
+        state, why, _ = grade("https://ramen.example/osaka?area=namba", "https://ramen.example/osaka/kadoya")
+        self.assertEqual((state, why), ("failed", "1 of 2 links to pages it opened"))
+        self.assertEqual(grade("https://ramen.example/osaka?area=umeda", "https://news.example/ramen-ranking")[1],
+                         "1 of 2 links to pages it opened")
+        # Two pages of one site are two links, with three sites read.
+        two = [*sites, "https://news.example/ramen-ranking/page-2"]
+        self.assertEqual(grade("https://news.example/ramen-ranking", "https://news.example/ramen-ranking/page-2",
+                               visited=two)[0], "passed")
+        # A page that redirected: the browser and the reader each keep the address asked for and where it landed.
+        moved = [{"type": "activity", "event": "browser.open", "url": "http://old.example/ramen",
+                  "page": "https://ramen.example/osaka/best"},
+                 {"type": "web_read", "url": "https://www.guide.example/osaka/ramen/", "asked": "http://guide.example/r"}]
+        self.assertEqual(grade("http://old.example/ramen", "https://guide.example/r", events=moved)[0], "passed")
+        self.assertEqual(grade("https://ramen.example/osaka/best", "https://www.guide.example/osaka/ramen",
+                               events=moved)[0], "passed")
+        # A failed or blocked browser step opened nothing.
+        failed = [{"type": "activity", "event": "browser.open", "url": "https://made-up.example/a", "ok": False},
+                  {"type": "activity", "event": "browser.blocked", "url": "https://made-up.example/b"}]
+        self.assertEqual(grade("https://made-up.example/a", "https://made-up.example/b", events=failed)[1],
+                         "0 of 2 links to pages it opened")
+
+    def test_a_pick_counts_sites_as_the_run_does(self):
+        from coderunner.server import realworld
+        ramen = next(t for t in realworld.PICKS if t.name == "ramen")
+        answer = "[A](https://ramen.example/osaka) and [B](https://guide.example/osaka)."
+        # A results page under a country's address is no site read; Yahoo's news is one.
+        searched = ["https://www.google.co.uk/search?q=ramen", "https://uk.search.yahoo.com/search?p=ramen",
+                    "https://ramen.example/osaka", "https://guide.example/osaka"]
+        self.assertEqual(realworld.grade(ramen, answer, searched, [], [])[:2], ("failed", "read 2 of 3 sites"))
+        news = ["https://news.yahoo.com/ramen", "https://ramen.example/osaka", "https://guide.example/osaka"]
+        self.assertEqual(realworld.grade(ramen, answer, news, [], [])[0], "passed")
+        # A page read with no text in it was not read: the reader sends no web_read for it.
+        read = [{"type": "web_read", "url": "https://news.yahoo.com/ramen"}]
+        self.assertEqual(realworld.grade(ramen, answer, news[1:], [], [], events=read)[0], "passed")
+        self.assertEqual(realworld.grade(ramen, answer, news[1:], [], [], events=[])[1], "read 2 of 3 sites")
+
     def test_a_short_answer_in_portuguese_is_graded_as_portuguese(self):
         import re
 
