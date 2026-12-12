@@ -2061,6 +2061,8 @@ function followTo(tool, task) {
 // ---- Code: the files the task writes on its computer ------------------------------
 // Each write_file and edit_file arrives with the file as it now is; files a command made are named, and read from
 // the sandbox when opened. Shown as text, read-only: nothing here runs or renders what the assistant wrote.
+// A tab is keyed by the file's name as the owner knows it (e.name: the workspace by one name where its two names are
+// one folder); file.at is the path it is read again from, which the sandbox gave.
 const code = {conversation: "", files: new Map(), open: "", picked: false};
 
 function codeReset(conversation) {
@@ -2073,17 +2075,20 @@ function codeReset(conversation) {
 function codeSaw(e, live, task) {
   if (e.conversation && e.conversation !== code.conversation) codeReset(e.conversation);
   const paths = e.type === "file" ? [e.path] : (e.paths || []);
-  for (const path of paths) {
-    const known = code.files.get(path) || {};
-    code.files.delete(path);                     // the latest goes last, as the newest tab
-    code.files.set(path, e.type === "file"
-      ? {body: e.body || "", lines: e.lines || 0, cut: !!e.cut, line: e.line || 0, until: e.until || 0, op: e.op, made: false, fresh: live}
-      : {...known, body: null, made: !known.op, op: known.op, fresh: live, line: 0, until: 0});
-  }
+  const names = e.type === "file" ? [e.name || e.path] : paths.map((path, i) => (e.names || [])[i] || path);
+  names.forEach((name, i) => {
+    const known = code.files.get(name) || {};
+    code.files.delete(name);                     // the latest goes last, as the newest tab
+    // A live file cut to its preview is read whole when opened; one read back with the thread stays as it was then.
+    code.files.set(name, e.type === "file"
+      ? {at: paths[i], body: e.body || "", lines: e.lines || 0, cut: !!e.cut, more: live && !!e.cut, line: e.line || 0, until: e.until || 0, op: e.op, made: false, fresh: live}
+      : {...known, at: paths[i], body: null, more: false, made: !known.op, op: known.op, fresh: live, line: 0, until: 0});
+  });
   while (code.files.size > 30) code.files.delete(code.files.keys().next().value);
+  if (code.open && !code.files.has(code.open)) Object.assign(code, {open: "", picked: false});   // its tab went
   $("viewCode").hidden = false;
-  if (e.type === "file" && (!code.picked || !live)) code.open = e.path;
-  else if (!code.open && paths.length) code.open = paths[0];
+  if (e.type === "file" && (!code.picked || !live)) code.open = names[0];
+  else if (!code.open) code.open = names.find((name) => code.files.has(name)) || [...code.files.keys()].pop() || "";
   if (view === "code") drawCode();
   else if (e.type === "file" && live) followTo("write_file", task);   // its tool event came first, with nothing to show yet
 }
@@ -2104,19 +2109,25 @@ async function drawCode() {
   const box = $("codeView");
   if (!file) { box.replaceChildren(); return; }
   file.fresh = false;
-  if (file.body === null) {
-    box.replaceChildren(el("div", "code-note", "Reading…"));
-    const wanted = code.open;
+  if (file.body === null || file.more) {
+    const wanted = code.open, preview = file.body !== null;
+    file.more = false;                           // a cut preview is read whole once; it shows meanwhile
+    if (preview) paintCode(box, strip, file);
+    else box.replaceChildren(el("div", "code-note", "Reading…"));
     try {
-      const got = await api(`/api/sandbox/file?path=${encodeURIComponent(wanted)}`);
+      const got = await api(`/api/sandbox/file?path=${encodeURIComponent(file.at || wanted)}`);
       if (code.files.get(wanted) !== file) return;   // a newer write of the file came while it was read
       Object.assign(file, {body: got.body, lines: got.lines, cut: got.cut});
     } catch (err) {
-      if (code.open === wanted && code.files.get(wanted) === file) box.replaceChildren(el("div", "code-note", err.message));
+      if (!preview && code.open === wanted && code.files.get(wanted) === file) box.replaceChildren(el("div", "code-note", err.message));
       return;
     }
     if (code.open !== wanted) return;
   }
+  paintCode(box, strip, file);
+}
+
+function paintCode(box, strip, file) {
   const rows = file.body.split("\n");
   if (rows.length > 1 && rows[rows.length - 1] === "") rows.pop();
   const from = file.line || 0, to = file.until || from;

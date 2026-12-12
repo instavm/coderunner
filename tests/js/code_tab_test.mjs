@@ -99,4 +99,79 @@ for (const ends of ["answers", "fails"]) {
   await settle();
   assert.equal(p.shown(), "made");
 }
+
+// A live file cut to its preview is read whole when opened; the preview shows meanwhile.
+const big = "x".repeat(64000);
+const cutWrite = (path, conversation = "c1") => ({...write(path, big), conversation, cut: true, lines: 1});
+const read = (path) => `/api/sandbox/file?path=${encodeURIComponent(path)}`;
+{
+  const p = load();
+  p.codeSaw(cutWrite("big.js"), true, "t1");
+  p.setView("code", false);
+  assert.deepEqual(p.asked.map((a) => a.path), [read("big.js")]);
+  assert.ok(p.shown().startsWith(big));
+  p.asked[0].resolve({body: big + "end", lines: 1, cut: false});
+  await settle();
+  assert.equal(p.shown(), big + "end");
+}
+// A cut file read back with a finished task's thread stays as it was then.
+{
+  const p = load();
+  p.codeSaw(cutWrite("big.js"), false, "t0");
+  p.setView("code", false);
+  assert.equal(p.asked.length, 0);
+}
+// The whole file arriving after an edit of it, or after the conversation changed, is dropped.
+{
+  const p = load();
+  p.codeSaw(cutWrite("big.js"), true, "t1");
+  p.setView("code", false);
+  p.codeSaw(write("big.js", "edited"), true, "t1");
+  p.asked[0].resolve({body: big + "end", lines: 1, cut: false});
+  await settle();
+  assert.equal(p.shown(), "edited");
+}
+{
+  const p = load();
+  p.codeSaw(cutWrite("big.js"), true, "t1");
+  p.setView("code", false);
+  p.codeSaw(write("other.py", "other"), true, "t2");
+  p.codeSaw({...write("next.py", "next"), conversation: "c2"}, true, "t3");
+  p.asked[0].resolve({body: big + "end", lines: 1, cut: false});
+  await settle();
+  assert.ok(!p.shown().includes("end"));
+  p.setView("code", false);
+  assert.equal(p.shown(), "next");
+  assert.deepEqual([...p.code.files.keys()], ["next.py"]);
+}
+
+// The open tab let go for newer ones (30 are kept): a file still there is shown.
+{
+  const p = load();
+  p.codeSaw(write("a.py", "a"), true, "t1");
+  p.setView("code", false);
+  p.code.picked = true;
+  const many = Array.from({length: 40}, (_, i) => `out/${String(i).padStart(2, "0")}.txt`);
+  p.codeSaw({type: "files_changed", conversation: "c1", paths: many}, true, "t1");
+  assert.equal(p.code.files.size, 30);
+  assert.ok(p.code.files.has(p.code.open), p.code.open);
+  assert.equal(p.code.open, "out/10.txt");
+  assert.equal(p.code.picked, false);
+}
+
+// One folder by two names is one tab, read again from where the sandbox said the file is; two folders are two tabs.
+{
+  const p = load();
+  p.codeSaw({...write("/data/workspace/a.py", "a = 1"), name: "/workspace/a.py"}, true, "t1");
+  p.codeSaw({type: "files_changed", conversation: "c1", paths: ["/data/workspace/a.py"], names: ["/workspace/a.py"]}, true, "t1");
+  assert.deepEqual([...p.code.files.keys()], ["/workspace/a.py"]);
+  assert.equal(p.view(), "code");
+  assert.deepEqual([...new Set(p.asked.map((a) => a.path))], [read("/data/workspace/a.py")]);
+}
+{
+  const p = load();
+  p.codeSaw(write("/data/workspace/a.py", "left"), true, "t1");
+  p.codeSaw(write("/workspace/a.py", "host"), true, "t1");
+  assert.deepEqual([...p.code.files.keys()], ["/data/workspace/a.py", "/workspace/a.py"]);
+}
 console.log("ok");
