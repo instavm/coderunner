@@ -4,6 +4,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import shutil
 import tempfile
 import tracemalloc
 import types
@@ -206,7 +207,7 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         (workspace / "out.csv").write_text("a,b\n")
         self.svc.sandbox.shell_cwd = "/data/workspace"          # where a new shell says it is
         ctx = context()
-        command = "cat > /workspace/app.py <<'EOF'\nprint('hi')\nEOF\npython3 app.py > out.csv"
+        command = f"cat > {workspace}/app.py <<'EOF'\nprint('hi')\nEOF\npython3 app.py > out.csv"
         with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)):
             said = await self.tools["run_shell"].handler({"command": command}, ctx)
         self.assertNotIn("print('hi')", said)
@@ -232,7 +233,7 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         self.svc.sandbox.shell_cwd = "/root"
         ctx = context()
         with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)):
-            await self.tools["run_shell"].handler({"command": "echo '<p>hi</p>' > /workspace/index.html"}, ctx)
+            await self.tools["run_shell"].handler({"command": f"echo '<p>hi</p>' > {workspace}/index.html"}, ctx)
         self.assertEqual([e["type"] for e in ctx.seen], ["files_changed", "file"])
 
     async def test_a_page_written_into_the_outputs_folder_is_shown_whole(self):
@@ -263,26 +264,42 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e for e in ctx.seen if e["type"] == "files_changed"], [])
 
     def test_the_files_a_command_writes_text_of_its_own_into(self):
+        # Paths from the directory the command is in as it writes them; None where that cannot be told.
         cases = {
-            "mkdir -p site && cat > site/a.html << 'EOF'\n<p>\nEOF": {"a.html"},
-            "cat <<'EOF' > /workspace/b.py\nx = 1\nEOF\ncat > c.js <<EOF\nlet y\nEOF": {"b.py", "c.js"},
-            "tee d.py <<EOF\nx\nEOF": {"d.py"},
-            "echo hi > f.txt && printf 'x\\n' >> notes.md": {"f.txt", "notes.md"},
-            "sed -i 's/a/b/' /workspace/g.py": {"g.py"},
-            "python3 - <<'EOF'\np = '/data/workspace/stats.py'\nopen(p, 'w').write(src)\nEOF": {"stats.py"},
-            "python3 app.py > out.csv": set(),
-            "nohup python3 -m http.server 8765 > /tmp/log 2>&1 &": set(),
-            "cat f.txt | grep x; echo $? > /dev/null": set(),
-            "python3 - <<'EOF'\nprint(open('a.txt').read())\nEOF": set(),
-            "curl -s localhost:5000/todos": set(),
+            "mkdir -p site && cat > site/a.html << 'EOF'\n<p>\nEOF": ["/data/workspace/site/a.html"],
+            "cat <<'EOF' > /workspace/b.py\nx = 1\nEOF\ncat > c.js <<EOF\nlet y\nEOF":
+                ["/workspace/b.py", "/data/workspace/c.js"],
+            "tee d.py <<EOF\nx\nEOF": ["/data/workspace/d.py"],
+            "echo hi > f.txt && printf 'x\\n' >> notes.md": ["/data/workspace/f.txt", "/data/workspace/notes.md"],
+            "sed -i 's/a/b/' /workspace/g.py": ["/workspace/g.py"],
+            "python3 - <<'EOF'\np = '/data/workspace/stats.py'\nopen(p, 'w').write(src)\nEOF": ["/data/workspace/stats.py"],
+            "echo ok > 'main.py'": ["/data/workspace/main.py"],
+            'echo ok > "two words.py"': ["/data/workspace/two words.py"],
+            "cd src && echo ok > my\\ app.py": ["/data/workspace/src/my app.py"],
+            "cd /tmp/x && cat > ../y.js <<'EOF'\nx\nEOF\ncd /workspace && echo 1 > z.py": ["/tmp/y.js", "/workspace/z.py"],
+            "printf 'a\nb' > two_lines.txt": ["/data/workspace/two_lines.txt"],
+            # Python that reads one file and writes another: only the one it opens to write.
+            "python3 - <<'EOF'\nsrc = open('in.txt').read()\nopen('out.py', 'w').write(src)\nEOF": ["/data/workspace/out.py"],
+            "python3 - <<'EOF'\nsrc = open('in.txt').read()\nf = 'out.py'\nopen(f, 'w').write(src)\nEOF": [],
+            "python3 app.py > out.csv": [],
+            "nohup python3 -m http.server 8765 > /tmp/log 2>&1 &": [],
+            "cat f.txt | grep x; echo $? > /dev/null": [],
+            "python3 - <<'EOF'\nprint(open('a.txt').read())\nEOF": [],
+            "curl -s localhost:5000/todos": [],
+            "echo x > $OUT/a.py": [],
+            "cd ~ && echo x > a.py": [],
+            "(cd src && echo x > a.py)": None,
+            "echo 'open > x": None,
         }
-        for command, names in cases.items():
-            self.assertEqual(sandbox_files.written_names(command), names, command)
+        for command, paths in cases.items():
+            self.assertEqual(sandbox_files.written_paths(command, "/data/workspace"), paths, command)
+        self.assertEqual(sandbox_files.written_paths("echo ok > a.py"), [sandbox_files.WORKSPACE + "/a.py"])
 
-    def test_the_workspace_has_one_name(self):
-        self.assertEqual(sandbox_files.resolve("app.py", "/data/workspace"), "/workspace/app.py")
-        self.assertEqual(sandbox_files.resolve("/data/workspace/game/x.js"), "/workspace/game/x.js")
-        self.assertEqual(sandbox_files.resolve("/data/workspaces/x"), "/data/workspaces/x")
+    def test_a_path_is_kept_as_written_and_only_made_absolute(self):
+        # /data/workspace is another folder than /workspace when the host's is mounted there: only the sandbox can say
+        # they are one, so a path is not renamed here.
+        self.assertEqual(sandbox_files.resolve("app.py", "/data/workspace"), "/data/workspace/app.py")
+        self.assertEqual(sandbox_files.resolve("/data/workspace/game/../x.js"), "/data/workspace/x.js")
         self.assertTrue(sandbox_files.in_workspace("/data/workspace"))
         self.assertFalse(sandbox_files.in_workspace("/data/workspaces"))
 
@@ -290,6 +307,236 @@ class EditToolTests(unittest.IsolatedAsyncioTestCase):
         registry = build_registry(self.svc)
         self.assertTrue(registry.tools["write_file"].sandbox_output)
         self.assertTrue(registry.tools["edit_file"].sandbox_output)
+
+
+class Events(list):
+    """A task's event sink: slot is which of the tasks running side by side it is (its own shell session)."""
+
+    def __init__(self, slot=0):
+        super().__init__()
+        self.slot = slot
+
+    def __call__(self, event):
+        self.append(event)
+
+
+def slotted(slot):
+    ctx = RunContext(conversation="app:code")
+    ctx.seen = ctx.events = Events(slot)
+    return ctx
+
+
+class FileIdentityTests(unittest.IsolatedAsyncioTestCase):
+    """/workspace and /data/workspace: one folder by two names when /workspace links there, two folders when the
+    host's is mounted at or under /workspace (entrypoint.sh). A file is written, edited and read back where its path
+    says; tabs share a name only for one folder."""
+
+    def setUp(self):
+        base = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, base, True)
+        self.base, self.data = base, base / "data" / "workspace"
+        self.data.mkdir(parents=True)
+        self.svc = Svc()
+        self.svc.sandbox = Kernel()
+        self.svc.policy.check = mock.AsyncMock(return_value=True)
+        self.tools = tools(self.svc)
+
+    async def shell(self, cwd, ctx, command="true"):
+        self.svc.sandbox.shell_cwd = str(cwd)
+        await self.tools["run_shell"].handler({"command": command}, ctx)
+
+    async def reopened(self, path):
+        svc = self.svc
+        svc.registry = build_registry(svc)
+        app = admin_app(svc, types.SimpleNamespace(svc=svc))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8224") as c:
+            got = await c.get("/api/sandbox/file", params={"path": str(path)},
+                              headers={"Authorization": "Bearer " + ADMIN})
+        return got.json()
+
+    async def test_with_a_host_folder_at_the_workspace_a_write_lands_in_the_folder_its_path_names(self):
+        workspace = self.base / "workspace"           # the host's folder, mounted: not a link to the data volume
+        workspace.mkdir()
+        (workspace / "app.py").write_text("host\n")
+        (self.data / "app.py").write_text("existing\n")
+        ctx = context()
+        with _patched(workspace, self.data):
+            await self.shell(self.data, ctx)
+            said = await self.tools["write_file"].handler({"path": "app.py", "content": "new\n"}, ctx)
+            await self.tools["edit_file"].handler({"path": str(self.data / "app.py"), "old": "new", "new": "newer"}, ctx)
+            got = await self.reopened(self.data / "app.py")
+        self.assertEqual(said, f"Wrote {self.data / 'app.py'} (1 lines).")
+        self.assertEqual(((workspace / "app.py").read_text(), (self.data / "app.py").read_text()), ("host\n", "newer\n"))
+        files = [e for e in ctx.seen if e["type"] == "file"]
+        self.assertEqual([(e["path"], "name" in e) for e in files], [(str(self.data / "app.py"), False)] * 2)
+        self.assertEqual(got["body"], "newer\n")
+
+    async def test_with_a_host_folder_under_the_workspace_each_copy_stays_apart(self):
+        workspace = self.base / "workspace"
+        (workspace / "project").mkdir(parents=True)  # the host's folder, mounted at /workspace/project
+        (self.data / "project").mkdir()
+        (workspace / "project" / "app.py").write_text("host = 1\n")
+        (self.data / "project" / "app.py").write_text("left = 1\n")
+        ctx = context()
+        with _patched(workspace, self.data):
+            await self.shell(workspace / "project", ctx)
+            await self.tools["edit_file"].handler({"path": "app.py", "old": "host = 1", "new": "host = 2"}, ctx)
+            await self.tools["write_file"].handler({"path": str(self.data / "project" / "app.py"), "content": "x\n"}, ctx)
+            host, left = (await self.reopened(workspace / "project" / "app.py"),
+                          await self.reopened(self.data / "project" / "app.py"))
+        self.assertEqual(((workspace / "project" / "app.py").read_text(), (self.data / "project" / "app.py").read_text()),
+                         ("host = 2\n", "x\n"))
+        self.assertEqual((host["body"], left["body"]), ("host = 2\n", "x\n"))
+        files = [e for e in ctx.seen if e["type"] == "file"]
+        self.assertEqual([e.get("name", e["path"]) for e in files],
+                         [str(workspace / "project" / "app.py"), str(self.data / "project" / "app.py")])
+
+    async def test_where_the_workspace_links_to_the_data_volume_a_file_has_one_tab(self):
+        workspace = self.base / "workspace"
+        workspace.symlink_to(self.data, target_is_directory=True)
+        ctx = context()
+        with _patched(workspace, self.data):
+            await self.shell(self.data, ctx)          # a new shell says it is in /data/workspace
+            await self.tools["write_file"].handler({"path": "app.py", "content": "a = 1\n"}, ctx)
+            await self.tools["edit_file"].handler({"path": "app.py", "old": "a = 1", "new": "a = 2"}, ctx)
+            await self.shell(self.data, ctx, f"echo 'b = 1' >> {self.data}/app.py")
+            got = await self.reopened(self.data / "app.py")
+        files = [e for e in ctx.seen if e["type"] == "file"]
+        changed = [e for e in ctx.seen if e["type"] == "files_changed"]
+        tab = str(workspace / "app.py")
+        self.assertEqual({e["path"] for e in files}, {str(self.data / "app.py")})     # read and written where it is
+        self.assertEqual({e["name"] for e in files}, {tab})                           # shown by the workspace's name
+        self.assertEqual([dict(zip(e["paths"], e.get("names", e["paths"]), strict=True)) for e in changed],
+                         [{str(self.data / "app.py"): tab}])
+        self.assertEqual(got["body"], "a = 2\n")
+
+    async def test_a_relative_path_follows_the_directory_of_the_task_s_own_shell(self):
+        workspace = self.base / "workspace"
+        workspace.mkdir()
+        one, two = slotted(0), slotted(1)
+        with _patched(workspace, self.data):
+            await self.shell(workspace, one)
+            await self.shell(self.data, two)
+            await self.tools["write_file"].handler({"path": "app.py", "content": "one\n"}, one)
+            await self.tools["write_file"].handler({"path": "app.py", "content": "two\n"}, two)
+        self.assertEqual(((workspace / "app.py").read_text(), (self.data / "app.py").read_text()), ("one\n", "two\n"))
+        self.assertEqual([e["path"] for e in one.seen if e["type"] == "file"], [str(workspace / "app.py")])
+        self.assertEqual([e["path"] for e in two.seen if e["type"] == "file"], [str(self.data / "app.py")])
+
+
+@contextlib.contextmanager
+def _patched(workspace, data):
+    with mock.patch.object(sandbox_files, "WORKSPACE", str(workspace)), \
+            mock.patch.object(sandbox_files, "WORKSPACE_REAL", (str(data),)):
+        yield
+
+
+def bounded(test, run, fifo, seconds=5):
+    """Run a coroutine function on a thread and fail if it is still waiting after a few seconds; a reader stuck on
+    the pipe is let go (a writer opens and closes it) so the test run ends."""
+    import threading
+    out = {}
+
+    def go():
+        import asyncio
+        try:
+            out["value"] = asyncio.run(run())
+        except BaseException as exc:      # handed to the test
+            out["error"] = exc
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        for _ in range(50):
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+            thread.join(0.1)
+            if not thread.is_alive():
+                break
+        test.fail("waited on a named pipe")
+    if "error" in out:
+        raise out["error"]
+    return out.get("value")
+
+
+class ShellPreviewTests(unittest.IsolatedAsyncioTestCase):
+    """Which files a command wrote are sent whole to the Code tab, and which are only named."""
+
+    def setUp(self):
+        self.workspace = pathlib.Path(tempfile.mkdtemp()).resolve() / "workspace"
+        self.workspace.mkdir()
+        self.addCleanup(shutil.rmtree, self.workspace.parent, True)
+        self.svc = Svc()
+        self.svc.sandbox = Kernel(shell_cwd=str(self.workspace))
+        self.svc.policy.check = mock.AsyncMock(return_value=True)
+        self.tools = tools(self.svc)
+
+    async def run_shell(self, command):
+        # The command starts where a new shell does (WORKSPACE, here a stand-in); the shell then says it is in the
+        # workspace, so the files it changed are looked for.
+        ctx = context()
+        self.svc.sandbox.shell_cwd = "/workspace"
+        with mock.patch.object(sandbox_files, "WORKSPACE", str(self.workspace)):
+            await self.tools["run_shell"].handler({"command": command}, ctx)
+        changed = [e for e in ctx.seen if e["type"] == "files_changed"]
+        return (changed[0]["paths"] if changed else []), [e["path"] for e in ctx.seen if e["type"] == "file"]
+
+    def test_a_named_pipe_is_never_listed_or_opened_and_a_file_beside_it_is(self):
+        fifo, plain = self.workspace / "pipe.txt", self.workspace / "plain.txt"
+        os.mkfifo(fifo, 0o600)
+        plain.write_text("ok\n")
+
+        async def everything():
+            ctx = context()
+            command = f"echo hi > {fifo}; echo ok > {plain}"
+            with mock.patch.object(sandbox_files, "WORKSPACE", str(self.workspace)):
+                await self.tools["run_shell"].handler({"command": command}, ctx)
+                read = await sandbox_files.run(Kernel(), "read", path=str(fifo), shown=10)
+                edit = await self.tools["edit_file"].handler({"path": str(fifo), "old": "a", "new": "b"}, ctx)
+                write = await self.tools["write_file"].handler({"path": str(fifo), "content": "x"}, ctx)
+            return ctx.seen, read, edit, write
+
+        seen, read, edit, write = bounded(self, everything, fifo)
+        self.assertEqual(seen[0], {"type": "files_changed", "paths": [str(plain)], "more": 0})
+        self.assertEqual([(e["type"], e.get("path")) for e in seen[1:]], [("file", str(plain))])
+        self.assertEqual(read, {"error": "special"})
+        self.assertIn("not a regular file", edit)
+        self.assertIn("not a regular file", write)
+
+    async def test_a_quoted_destination_is_shown(self):
+        (self.workspace / "main.py").write_text("ok\n")
+        self.assertEqual(await self.run_shell("echo ok > 'main.py'"),
+                         ([str(self.workspace / "main.py")], [str(self.workspace / "main.py")]))
+
+    async def test_the_file_written_is_shown_and_not_copies_with_its_name(self):
+        for folder in ("a", "b", "c", "src"):
+            (self.workspace / folder).mkdir()
+            (self.workspace / folder / "index.js").write_text(f"// {folder}\n")
+        (self.workspace / "my app.py").write_text("x\n")
+        paths, shown = await self.run_shell("cp index.js a/ && cp index.js b/ && cp index.js c/\n"
+                                            "cd src && cat > index.js <<'EOF'\n// src\nEOF\ncd .. && echo x > my\\ app.py")
+        self.assertEqual(shown, [str(self.workspace / "src" / "index.js"), str(self.workspace / "my app.py")])
+        self.assertEqual(len(paths), 5)
+
+    async def test_a_written_file_comes_before_many_other_outputs(self):
+        (self.workspace / "out").mkdir()
+        for n in range(sandbox_files.CHANGED_MOST):
+            (self.workspace / "out" / f"{n:02}.txt").write_text("x")
+        (self.workspace / "z.py").write_text("print('z')\n")
+        paths, shown = await self.run_shell("python3 make.py\ncat > z.py <<'EOF'\nprint('z')\nEOF")
+        self.assertEqual(shown, [str(self.workspace / "z.py")])
+        self.assertEqual(paths[0], str(self.workspace / "z.py"))
+        self.assertEqual(len(paths), sandbox_files.CHANGED_MOST)
+
+    async def test_where_the_file_written_cannot_be_told_the_changed_files_are_only_named(self):
+        (self.workspace / "src").mkdir()
+        (self.workspace / "src" / "a.py").write_text("x\n")
+        (self.workspace / "a.py").write_text("old\n")
+        paths, shown = await self.run_shell("(cd src && cat > a.py <<'EOF'\nx\nEOF\n)")
+        self.assertEqual((sorted(paths), shown), (sorted([str(self.workspace / "a.py"), str(self.workspace / "src" / "a.py")]), []))
 
 
 # The sandbox's image script uses Pillow; the sandbox image has it, the host test environment may not.
