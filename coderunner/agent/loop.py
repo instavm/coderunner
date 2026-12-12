@@ -1256,6 +1256,7 @@ class Agent:
         nudged_extract = False                      # at most one tool-enabled nudge to read results / run_python
         nudged_python = False
         nudged_sources = False                      # and one to read more sites before naming the best of something
+        read_before: set[str] = set()               # pages read for an earlier request in this task (a follow-up's)
         auto_continues = 0                          # partial-update auto-continues when model tries to give up early
         late_repeats = 0                            # repeated searches and pages after WRAP_FROM steps
         slow_turns = 0                              # consecutive local turns below 30% of calibrated speed
@@ -1294,6 +1295,11 @@ class Agent:
             reminded, since, cuts = saved.get("reminded") or [], int(saved.get("since") or 0), int(saved.get("cuts") or 0)
             hurried = bool(saved.get("hurried", hurried))
             hurry_lead, final_lead = saved.get("hurry_lead", hurry_lead), saved.get("final_lead", final_lead)
+            # A nudge given before the restart is not given again: each is once per request.
+            done = saved.get("nudged") or {}
+            nudged_extract, nudged_python = bool(done.get("extract")), bool(done.get("python"))
+            nudged_sources = bool(done.get("sources"))
+            read_before = set(saved.get("read_before") or ())
             words = request_words(text)
             readings = Readings(words)
 
@@ -1305,6 +1311,8 @@ class Agent:
             journal.save({"messages": portable(messages), "text": text, "step": at, "acts": acts, "head": head,
                           "reminded": reminded, "since": since, "cuts": cuts, "hurried": hurried,
                           "hurry_lead": hurry_lead, "final_lead": final_lead, "ctx": ctx_state(ctx),
+                          "nudged": {"extract": nudged_extract, "python": nudged_python, "sources": nudged_sources},
+                          "read_before": sorted(read_before),
                           "taken": sorted(getattr(ctx.events, "taken", None) or ()),
                           "clock": {"deadline": max(0.0, ctx.deadline - now) if ctx.deadline else 0.0,
                                     "stop": max(0.0, ctx.stop_at - now) if ctx.stop_at else 0.0}})
@@ -1475,8 +1483,12 @@ class Agent:
                         self.svc.audit.write("agent.nudge_python", conversation=ctx.conversation, step=step)
                         ctx.emit({"type": "activity", "event": "agent.verify", "reason": "Verifying calculations in Python"})
                         continue
-                    src_nudge = "" if nudged_sources or ctx.wrap_now else verify.needs_sources_nudge(
-                        text, candidate, monitor.verified_pages(ctx.trail))
+                    # Not while the owner's next message waits: this answer is posted first (_follow_up), and
+                    # the sites counted are those read for this request, not for one answered before it.
+                    waiting = bool(ctx.inbox) and ctx.origin_is_owner
+                    src_nudge = "" if nudged_sources or ctx.wrap_now or waiting else verify.needs_sources_nudge(
+                        text, candidate, [p for p in monitor.verified_pages(ctx.trail)
+                                          if normal_url(p.url) not in read_before])
                     if src_nudge:
                         nudged_sources = True
                         messages.append({"role": "assistant", "content": candidate})
@@ -1520,6 +1532,7 @@ class Agent:
                     if followed is not None:        # the owner wrote while it answered: their next turn, here
                         text, answered, nudged = followed, False, False
                         nudged_extract = nudged_python = nudged_sources = False
+                        read_before = {normal_url(p.url) for p in monitor.verified_pages(ctx.trail)}
                         commit(step)
                         continue
                 break
