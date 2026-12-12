@@ -326,9 +326,14 @@ class SwitchedBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.driver.llm.aclose)
         self.driver.point = AsyncMock(return_value=(50, 50))
         self.tools = build_registry(self.svc).tools
-        token = current_run.set(RunContext(conversation="c1"))
-        self.addCleanup(current_run.reset, token)
         self.ctx = RunContext(conversation="c1")
+
+    async def asyncSetUp(self):
+        # Set here, not in setUp: on Python 3.10 the tests do not run in setUp's context.
+        self._run = current_run.set(RunContext(conversation="c1"))
+
+    async def asyncTearDown(self):
+        current_run.reset(self._run)
 
     async def act_on_all(self):
         await self.tools["browser_click"].handler({"target": "Continue button"}, self.ctx)
