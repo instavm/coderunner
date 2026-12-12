@@ -2563,12 +2563,20 @@ class BrowserBroker:
             await self._allow("browser.sensitive" if risky else "browser.interact", host, summary, tainted, **detail)
         async with self._acting(target, sid, tainted):
             # Neither is followed by a suggestion picked for the text (type): an option that only holds the date
-            # or the number (a premium fare on that day) is another choice.
+            # or the number (a premium fare on that day) is another choice. A field focused from a screenshot
+            # (by_number False) gets no Enter in either: the visual drivers ask for Enter by default (Fara's
+            # press_enter) or with a line's end, and a date set there is not a form to send.
+            kept = None
             if element["role"] == "slider":
-                return {**await self._slide(target, sid, backend, text, tainted), "_no_pick": True}
-            if input_type(node) in DATE_FORMS and text:
-                return {**await self._set_date(target, sid, element, ref, input_type(node), text, submit, tainted),
-                        "_no_pick": True}
+                kept, entered = await self._slide(target, sid, backend, text, tainted), "a slider"
+            elif input_type(node) in DATE_FORMS and text:
+                kept = await self._set_date(target, sid, element, ref, input_type(node), text, submit and by_number,
+                                            tainted)
+                entered = f"a {input_type(node).replace('-local', '')} field"
+            if kept is not None:
+                if submit and not by_number:
+                    kept["note"] = " ".join(filter(None, [kept.get("note"), f"Enter was not pressed in {entered}."]))
+                return {**kept, "_no_pick": True}
             try:
                 await self._send(sid, "DOM.focus", {"backendNodeId": backend})
             except CDPError:

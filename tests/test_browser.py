@@ -1446,6 +1446,21 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertIn("holds 2031-03-14, but Enter was not pressed", result["error"])
         self.assertEqual(len(self.enters(browser)), before)
 
+    async def test_a_date_field_focused_from_a_screenshot_gets_no_enter(self):
+        # The visual drivers ask for Enter by default (Fara's press_enter) or with a line's end: a date set
+        # through the focused field is set and read back, and never sent with Enter.
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser)
+        browser.focused = 109
+        result = await self.broker.type_focused("14/03/2031", submit=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(field["set"], ["2031-03-14"])
+        self.assertGreater(field["reads"], 0)                       # read back all the same
+        self.assertEqual(self.enters(browser), [])
+        self.assertIn("The field now holds 2031-03-14.", result["note"])
+        self.assertIn("Enter was not pressed in a date field", result["note"])
+        self.assertNotIn("_no_pick", result)
+
     async def test_a_date_or_time_that_does_not_exist_leaves_the_field_alone(self):
         for kind, typed, said in (("time", "07:30:99", "type it as 07:30"), ("week", "2031-W53", "type it as 2031-W11"),
                                   ("date", "31/02/2031", "type it as 2031-03-14")):
