@@ -329,6 +329,14 @@ a.item:hover { transform: translateY(-1px); } a.item:focus-visible { outline: 2p
 a.att-file:hover { border-color: var(--accent); }
 .btn:disabled:hover { border-color: var(--line); filter: none; }
 .ask.closed { border-color: var(--line); border-left-color: var(--line-strong); background: var(--surface-2); box-shadow: none; }
+/* A file's password: the folder small under its name, one field, Remember, Open. */
+.ask-where { margin-top: 2px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ask-secret { margin-top: 10px; }
+.ask-field-input { width: min(320px, 100%); height: 32px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+.ask-field-input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.ask-field-input:disabled { opacity: .6; }
+.ask-wrong { margin-top: 6px; font-size: 12.5px; color: var(--danger); }
 
 .composer-shell { position: relative; width: min(740px, calc(100% - 36px)); margin: 0 auto 14px; }
 /* The model still loading after a login or a restart, or not started: one quiet line over the task box. */

@@ -301,9 +301,14 @@ def admin_app(svc, daemon) -> Starlette:
 
     async def decide(request: Request):
         body = await request.json()
+        # A file's password typed on the card goes to the waiting call (Policy.decide) and nowhere else: not
+        # into the reply, the approval's row or the audit log.
+        password = body.pop("password", None)
         try:
             approval = svc.policy.decide(request.path_params["id"], bool(body.get("allow")),
-                                         body.get("scope", "once"), principal(request))
+                                         body.get("scope", "once"), principal(request),
+                                         secret=password if isinstance(password, str) else "",
+                                         remember=bool(body.get("remember")))
         except (KeyError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         return JSONResponse(approval.public())
