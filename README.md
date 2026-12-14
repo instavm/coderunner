@@ -62,6 +62,26 @@ The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderu
 
 **File search.** The folders and Mac apps you choose are indexed on your machine: documents, PDFs, notes, code, spreadsheets, screenshots (read on device), photos, video and audio. Search them from the app's search box (⌘K), from the terminal, or let the assistant use them in a task.
 
+### Use Inkling with a local visual browser operator
+
+Select your Inkling model server as the assistant in CodeRunner. To give screenshot clicks, typing, selections,
+and delegated browser tasks to LFM3-VL-2B, serve its Q4_K_M weights and F16 vision projector with llama.cpp
+on the computer running CodeRunner. Download both files from [Liquid AI’s GGUF repository](https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/tree/1add221a5ea6c047fcf1eaaf2d247939d7cf8849).
+
+```sh
+llama-server -m LFM3-VL-2B-Q4_K_M.gguf --mmproj mmproj-LFM3-VL-2B-F16.gguf \
+  --alias lfm3-vl-2b -c 4096 -np 1 --host 127.0.0.1 --port 18976
+```
+
+Set the following `driver` object inside the existing `models` object in
+`~/.coderunner/assistant/config.json`, then restart CodeRunner. The driver sends screenshots to its
+`base_url`, which must support image inputs and JSON-schema responses. Keep the model server running while
+the driver is enabled. To disable it, remove this driver object and restart.
+
+```json
+{"driver": {"format": "lfm-vl", "model": "lfm3-vl-2b", "base_url": "http://127.0.0.1:18976/v1", "with_server": true}}
+```
+
 ## File search for other agents
 
 Agents connected with `coderunner mcp --tools search` get `files_search`, `file_read`, `file_view`, `file_listen`, `memory_search` and `memory_save`.

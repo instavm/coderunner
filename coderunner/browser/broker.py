@@ -567,6 +567,24 @@ class BrowserBroker:
             except (BrowserError, CDPError):
                 return None
 
+    async def ref_at(self, x: int, y: int, tab: str, url: str, tainted: bool = False) -> dict:
+        """Resolve a screenshot point for the ordinary numbered click, type or select tool."""
+        async def resolve():
+            target = await self._target(None)
+            current, _ = await self._web_page(target)
+            if self._tab_id(target) != tab or current != url:
+                raise BrowserError("The page changed since the screenshot; describe the target again")
+            sid = await self._session(target)
+            async with self._acting(target, sid, tainted):
+                hit = await self._node_at(sid, target, x, y)
+                if hit.get("frameId") not in (None, target):
+                    raise BrowserError("Point is inside an embedded frame")
+                ref = await self._numbered(sid, target, current, hit.get("backendNodeId"))
+                if ref is None:
+                    raise BrowserError("Point missed an interactive control")
+                return {"ok": True, "ref": ref}
+        return await self._run("ref_at", {"x": x, "y": y, "tab": tab, "tainted": tainted}, resolve)
+
     async def click_at(self, x: float, y: float, tab: str | None = None, tainted: bool = False,
                        clicks: int = 1) -> dict:
         """Click what is at viewport point (x, y) of a screenshot, at that point, once or (clicks) two or three

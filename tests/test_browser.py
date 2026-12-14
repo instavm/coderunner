@@ -1105,6 +1105,17 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertEqual(self.kinds(), ["browser.sensitive"])
         self.assertEqual(len(browser.sent("Input.insertText")), 1)
 
+    async def test_visual_ref_matches_the_page_in_the_screenshot(self):
+        browser, _ = await self.load_shop()
+        shot = await self.broker.screenshot(format="png")
+        browser.hit = 109
+        hit = await self.broker.ref_at(60, 30, shot["tab"], shot["url"], tainted=True)
+        self.assertEqual(hit.get("ref"), 2, hit)
+        for tab, url in (("another-tab", shot["url"]), (shot["tab"], shot["url"] + "?changed")):
+            stale = await self.broker.ref_at(60, 30, tab, url, tainted=True)
+            self.assertFalse(stale["ok"])
+            self.assertIn("page changed", stale["error"])
+
     async def test_a_point_on_a_screenshot_is_clicked_as_the_element_there(self):
         browser, _ = await self.load_shop()
         browser.hit = 111                                   # "Buy now": the judge's say still applies
