@@ -202,6 +202,14 @@ console.log(JSON.stringify([
         code = "\n".join(line for line in page.splitlines() if not line.strip().startswith("//"))
         self.assertNotRegex(code, r"favicon|googleusercontent|icons\.duckduckgo")     # no icon service is asked
 
+    def test_the_code_tab_turns_to_the_first_write_and_never_shows_an_older_read_over_a_newer_write(self):
+        root = appshell.app_dir().parent
+        page = root / "coderunner" / "server" / "web" / "app" / "app.js"
+        done = subprocess.run(["node", str(root / "tests" / "js" / "code_tab_test.mjs"), str(page)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr[-800:])
+        self.assertIn("codeSaw(e, state.running.has(this.id), this.id)", page.read_text())
+
     def test_the_search_box_finds_files_once_typing_stops_and_keeps_only_the_latest_answer(self):
         root = appshell.app_dir().parent
         web = root / "coderunner" / "server" / "web" / "app"

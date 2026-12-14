@@ -357,7 +357,22 @@ DATA_JS = SLEEP + r"""
     const bytes = new Uint8Array(await r.arrayBuffer());
     const head = String.fromCharCode(...bytes.slice(0, 5));
     const body = new TextDecoder('latin1').decode(bytes);
-    const pages = (body.match(/\/Type\s*\/Page[^s]/g) || []).length;
+    const count = text => (text.match(/\/Type\s*\/Page[^s]/g) || []).length;
+    let pages = count(body);
+    if (!pages && body.includes('/ObjStm')) {
+      // A PDF 1.5 writer (WeasyPrint, among others) keeps its objects in deflated streams, the pages with them.
+      const inflate = async data => new Response(new Blob([data]).stream()
+        .pipeThrough(new DecompressionStream('deflate'))).text();
+      for (let at = body.indexOf('stream'); at >= 0 && !pages; at = body.indexOf('stream', at)) {
+        const start = at + 6 + (body[at + 6] === '\r' ? 2 : 1), end = body.indexOf('endstream', start);
+        if (end < 0) break;
+        // The line end before "endstream" is not part of the data, and a deflate stream takes nothing after it.
+        for (const cut of [end - (body.slice(end - 2, end) === '\r\n' ? 2 : 1), end]) {
+          try { pages += count(await inflate(bytes.slice(start, cut))); break; } catch (e) {}
+        }
+        at = end + 9;
+      }
+    }
     pdf = r.ok && head === '%PDF-' && pages >= 1 ? {ok: true, pages, size: bytes.length}
           : {ok: false, why: r.ok ? '/report.pdf is not a PDF with a page' : '/report.pdf answered ' + r.status};
   } catch (e) {}

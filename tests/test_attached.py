@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import errno
 import json
 import os
 import pathlib
@@ -234,6 +235,25 @@ class EndingTests(Home):
                                     "Anything said above still stands. You can ask again."))
         self.assertNotIn("KeyError", json.dumps(bus.since(0)))
         self.assertIn("KeyError", (svc.tmp / "audit.jsonl").read_text())
+
+    async def test_a_task_on_a_full_disk_says_so_even_when_the_audit_trail_cannot_be_written(self):
+        svc = Svc()
+        daemon = FakeDaemon(svc)
+
+        async def handle(channel, chat_id, text, origin="", events=None, task=""):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        daemon.handle_message = handle
+
+        def full(*args, **kwargs):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        svc.audit.write = full
+        bus = tasks_module.EventBus(svc.store)
+        tasks = tasks_module.Tasks(daemon, bus)
+        task = tasks.start("app:one", "Plan the trip", "owner")
+        await tasks.running[task["id"]]
+        ended = tasks.get(task["id"])
+        self.assertEqual((ended["status"], ended["reply"]),
+                         ("failed", "I couldn't finish this: the disk is full. Free some space and ask again."))
 
 
 class ApprovalThreadTests(Home):

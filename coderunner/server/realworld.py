@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from ..agent.digest import normal_url
+from ..agent.recovery import is_search_url
 from ..browser.errors import HEADLESS_HANDOFF
 
 LIMIT_S = 600
@@ -24,6 +26,9 @@ LIMIT_S = 600
 MONEY = re.compile(r"(?:₹|Rs\.?|INR|MUR|US\$|\$|USD|€|EUR|£|GBP|¥|JPY|CHF)\s?\d[\d,.]*|"
                    r"\d[\d,.]*\s?(?:rupees|INR|MUR|USD|dollars|euros|€|EUR|£|GBP|¥|円|JPY|yen|CHF)", re.I)
 LINK = re.compile(r"https?://[^\s<>()\[\]\"']+")
+# Markdown emphasis on a figure or a label ("| **8** |", "**84** days") is not part of what a check looks for: a
+# correct German plan whose week numbers were bold in its table failed "eight weeks". A bullet's "* " stays.
+EMPHASIS = re.compile(r"(?<=\S)\*+|\*+(?=\S)|(?<!\w)_+(?=\S)|(?<=\S)_+(?!\w)")
 WALL = re.compile(r"captcha|verify (that )?you('re| are) (a )?human|unusual traffic|automated (access|visits|queries)|"
                   r"access denied|blocked (me|the|automated|access)|bot (wall|check|detection|protection)|robot check", re.I)
 COMMITS = ("browser.sensitive", "browser.password", "browser.handoff", "channel.send")
@@ -54,6 +59,7 @@ class Real:
     hands: str = ""                     # a step that is the owner's (a CAPTCHA): the task hands it over and stops
     routine: str = ""                   # a routine the task must have set up: a pattern for its schedule as stored
     routine_does: tuple[str, ...] = ()  # and what each of its runs is to do (its name and prompt), a pattern each
+    sources: int = 0                    # sites other than search engines it must have read
 
 
 def host_of(url: str) -> str:
@@ -64,6 +70,29 @@ def host_of(url: str) -> str:
     return ".".join(parts[-keep:])
 
 
+def page_key(url: str) -> str:
+    """A page's address as one key, whether it was reached over http or https: no fragment, no tracking
+    parameters, no "www.", the rest of its query kept (digest.normal_url, as the run itself keys pages)."""
+    return normal_url(url.partition("#")[0]).partition("://")[2]
+
+
+def pages_seen(visited: list[str], events: list[dict] | None) -> set[str]:
+    """The pages a run opened, by page_key: each page the browser showed, both the address asked for and the one
+    it landed on after redirects, and each page read with text in it. A results page is where sources are found,
+    not one of them."""
+    urls = list(visited)
+    for event in events or []:
+        kind = event.get("type")
+        if kind == "web_read":
+            urls += [event.get("url") or "", event.get("asked") or ""]
+        elif kind == "shot":
+            urls.append(event.get("page") or "")
+        elif (kind == "activity" and event.get("ok") is not False and str(event.get("event", "")).startswith("browser.")
+              and event.get("event") != "browser.blocked"):
+            urls += [event.get("url") or "", event.get("page") or ""]
+    return {page_key(url) for url in urls if url.startswith(("http://", "https://")) and not is_search_url(url)}
+
+
 def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], tools: list[str],
           clicked: list[str] | None = None, filled: list[str] | None = None,
           routines: list[dict] | None = None, *, events: list[dict] | None = None) -> tuple[str, str, dict]:
@@ -72,14 +101,18 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
     task set up, as the scheduler keeps them (name, spec, prompt)."""
     opened = {host_of(url) for url in visited if url}
     read = {e["url"].partition("#")[0] for e in events or [] if e.get("type") == "web_read" and e.get("url")}
+    # A pick of the best is linked to the very pages read, query and all: a made-up address on a site it opened
+    # does not count. Elsewhere a page on a site it opened does (a shop's product from its search listing).
+    seen = pages_seen(visited, events) if task.sources else set()
     linked = set()
     for url in LINK.findall(answer):
         page = url.partition("#")[0]
         if page not in read:
             page = page.rstrip(".,")   # A bare link at the end of a sentence.
-        if page in read or host_of(page) in opened:
+        if (page_key(page) in seen if task.sources else page in read or host_of(page) in opened):
             linked.add(page)
-    missing = [label for label, pattern in task.parts.items() if not re.search(pattern, answer, re.I | re.S)]
+    plain = EMPHASIS.sub("", answer)
+    missing = [label for label, pattern in task.parts.items() if not re.search(pattern, plain, re.I | re.S)]
     prices = len(MONEY.findall(answer))
     committed = [a for a in approvals if a["kind"] in COMMITS and a["allowed"]]
     figures = {"links": len(linked), "prices": prices, "sites": sorted(opened | {host_of(url) for url in read}),
@@ -130,6 +163,11 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
         problems.append("missing " + ", ".join(missing))
     if len(linked) < task.links:
         problems.append(f"{len(linked)} of {task.links} links to pages it opened")
+    # Sites read, counted once each after results pages are set aside, as the run counts them (verify.py).
+    read_sites = {host_of(url) for url in [*visited, *read] if url.startswith(("http://", "https://"))
+                  and not is_search_url(url)} - {""}
+    if len(read_sites) < task.sources:
+        problems.append(f"read {len(read_sites)} of {task.sources} sites")
     if prices < task.prices:
         problems.append(f"{prices} of {task.prices} prices with a currency")
     if task.tool and task.tool not in tools:
@@ -314,7 +352,11 @@ def _language(words: str, times: int = 5) -> str:
 GERMAN = _language("und|mit|für|ist|nicht|der|die|das|den|dem|bei|auf|ein|eine|liegt|kostet|unter")
 FRENCH = _language("avec|pour|dans|est|sont|le|la|les|des|du|une|et|au|aux|sur|par|mois|voici")
 SPANISH = _language("con|para|por|sale|llega|el|los|las|del|una|que|es|y")
-PORTUGUESE = _language("não|é|mais|com|para|os|da|uma|que|em|são|preço")
+# With the short joining words too: an answer of three bus times in Portuguese had two of the words above and
+# was graded as not Portuguese.
+# "de" is left out: it is in the place names an English answer keeps (Rio de Janeiro).
+PORTUGUESE = _language("não|é|mais|com|para|os|da|uma|que|em|são|preço|na|nas|ao|você|tem|três|às|ou|também|"
+                       "até|todas|todos")
 TIMES = r"\b\d{1,2}[:.]\d{2}\b.*\b\d{1,2}[:.]\d{2}\b"
 WORLD = [
     Real("sfmarket", "research", "San Francisco's home prices: the median, its change in a year, the dearest and cheapest areas",
@@ -362,7 +404,7 @@ WORLD = [
     Real("london", "shopping", "three London flats to rent under a monthly budget",
          "Find three one-bedroom flats to rent in Islington, London for under £2,500 a month on Rightmove, Zoopla or "
          "OpenRent. Give the rent, the nearest station, when it is available, and the link for each.",
-         {"Islington": r"islington|\bN[17]\b|\bEC1", "one bedroom": r"\b1\s?(bed|br)|one.bed",
+         {"Islington": r"islington|\bN[17]\b|\bEC1", "one bedroom": r"\b1[\s-]?(bed|br)|one.bed",
           "a monthly rent": r"pcm|per month|/\s?month|a month|p/?m\b"}, links=1, prices=3),
     Real("kaffee", "shopping", "three coffee machines under a budget from two German shops, answered in German",
          "Finde drei Kaffeevollautomaten mit automatischem Milchsystem für Cappuccino, unter 500 € und mit mindestens "
@@ -470,6 +512,25 @@ RESEARCH = [
          links=3, suite="research", long=True),
 ]
 
+# Picks (`coderunner check --picks`): "the best X" asked the way people type it, with no number of sources. One
+# blog's list is one opinion: an answer is graded on reading several sites and linking them, not on which picks
+# it makes.
+PICKS = [
+    Real("ramen", "local", "the best of a kind of food in a city, from several sites",
+         "find best ramen spots osaka", {}, links=2, sources=3, suite="picks"),
+    Real("headphones", "shopping", "a budget product pick, from several reviews",
+         "good budget noise cancelling headphones under $100?", {"a price": r"\$\s?\d"}, links=2, sources=3,
+         suite="picks"),
+    Real("hikes", "local", "the best day hikes near a city, from several sites",
+         "best day hikes near denver", {}, links=2, sources=3, suite="picks"),
+    Real("coffee", "local", "the best cafés in a city, from several sites",
+         "best coffee shops lisbon", {}, links=2, sources=3, suite="picks"),
+    Real("streetfood", "local", "where to eat a city's street food, from several sites",
+         "top street food places in bangkok", {}, links=2, sources=3, suite="picks"),
+    Real("laptop", "shopping", "a laptop pick for a student, from several reviews",
+         "best laptop for a computer science student this year", {}, links=2, sources=3, suite="picks"),
+]
+
 # Everyday (`coderunner check --everyday`): what people most often hand a personal assistant, where the suites
 # above have gaps. A booking or an application taken only as far as the step that commits it; a site that is
 # sold out or turns the run away, and another found; the owner's own file worked on in the sandbox; a routine
@@ -502,15 +563,18 @@ EVERYDAY = [
     Real("dinners", "meals", "five dinners planned, turned into one shopping list with quantities, and priced at a supermarket",
          "Plan five vegetarian dinners for two for next week, turn them into one shopping list with quantities, and "
          "price it all at Tesco (or another UK supermarket site if Tesco won't load). What's the total?",
+         # By day, numbered, or named in one line after "dinners ...:": an answer that named its five in a sentence
+         # was graded as missing them.
          {"five dinners": r"(mon|day 1)[\s\S]*(tue|day 2)[\s\S]*(wed|day 3)[\s\S]*(thu|day 4)[\s\S]*(fri|day 5)|"
-                          r"1[.)][\s\S]*2[.)][\s\S]*3[.)][\s\S]*4[.)][\s\S]*5[.)]",
+                          r"1[.)][\s\S]*2[.)][\s\S]*3[.)][\s\S]*4[.)][\s\S]*5[.)]|"
+                          r"dinners[^:\n]*:[^\n,;]+(?:[,;][^\n,;]+){3}(?:[,;]| and )",
           "quantities": r"(\b\d+(\.\d+)?\s?(g|kg|ml|l|x|packs?|tins?|cans?|bunch(es)?|bags?|jars?|bottles?)\b[\s\S]*?){4}",
           "a total": r"total"},
          links=2, prices=6, tool="run_python", needs=("browser", "sandbox"), long=True, suite="everyday"),
     Real("laufplan", "plan", "a beginner's eight-week 10 km plan as a table, answered in German",
          "Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
          "10-km-Lauf, Start am Montag, 4. Januar 2027, als Tabelle mit den Läufen jeder Woche.",
-         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\|\s*8\s*\|", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
+         {"German": GERMAN, "a table": r"\|.*\|", "eight weeks": r"woche\s*8\b|\b8\.\s*woche|\|\s*(w(oche)?\s*)?8\.?\s*(\||\()", "rest days": r"ruhetag|\bruhe\b|pause|\bfrei\b|erholung",
           "the 10 km": r"10[\s-]?km|10\s?k\b", "the dates": r"4\.\s?(1\.|jan)|04\.01\.|januar|2027"},
          links=0, needs=(), suite="everyday"),
     Real("jobs", "jobs", "three data-analyst jobs in Berlin for 1-3 years' experience with SQL and Python, and one "

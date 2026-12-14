@@ -297,6 +297,20 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(asked, [("approval.requested", first.id, "pending"), ("approval.decided", first.id, "expired"),
                                  ("approval.requested", again.id, "pending"), ("approval.decided", again.id, "approved")])
 
+    async def test_a_nudge_given_before_a_restart_is_not_given_again(self):
+        # The best of something answered from no site is sent back once to read more; the restart that follows
+        # does not send it back a second time.
+        self.llm.script = [answer("Cafe One."), call(("look", {})), NEVER, answer("Cafe One and Cafe Two.")]
+        task = self.tasks.start("app:n", "best coffee shops lisbon", "admin-token")
+        await asyncio.wait_for(self.llm.waiting.wait(), 5)
+        await self.restart()
+        self.tasks.resume()
+        row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual((row["status"], row["reply"]), ("done", "Cafe One and Cafe Two."))
+        nudges = [m for m in self.llm.requests[-1] if m["role"] == "user"
+                  and str(m["content"]).startswith("[Not a new request] Before answering: you have read")]
+        self.assertEqual(len(nudges), 1)
+
     async def test_queued_tasks_start_in_order_and_resuming_twice_makes_no_second_task(self):
         self.svc.config.set("agent.parallel_tasks", 1)
         self.llm.script = [NEVER, answer("First done."), answer("Second done.")]

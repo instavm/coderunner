@@ -115,6 +115,10 @@
         <button id="viewTerminal" class="ctab" type="button" role="tab" aria-selected="false" title="Sandbox terminal">
           <span class="ctab-ico" data-ico="term"></span><span class="ctab-label">Terminal</span>
         </button>
+        <button id="viewCode" class="ctab" type="button" role="tab" aria-selected="false" hidden
+                title="Files the assistant writes on its computer">
+          <span class="ctab-ico" data-ico="code"></span><span class="ctab-label">Code</span>
+        </button>
         <span id="viewsGap" class="views-gap" aria-hidden="true" hidden></span>
         <button id="viewBrowser" class="ctab" type="button" role="tab" aria-selected="false" hidden
                 title="Browser on this Mac — its own profile, apart from your browser">
@@ -171,6 +175,11 @@
         <div id="deckPlan" class="deck-plan" hidden></div>
         <div id="deckBody" class="deck-body"></div>
       </section>
+      <div id="codePane" class="code-pane" hidden>
+        <div id="codeFiles" class="code-files" role="tablist" aria-label="Files"></div>
+        <div id="codePath" class="code-path"></div>
+        <div id="codeView" class="code-view"></div>
+      </div>
       <div id="term" hidden><div id="termNote" class="term-note">Connecting…</div></div>
       <div id="browser" class="single-tab" hidden>
         <div id="bTabs" class="b-tabs" role="tablist" aria-label="Pages"></div>

@@ -301,9 +301,14 @@ def admin_app(svc, daemon) -> Starlette:
 
     async def decide(request: Request):
         body = await request.json()
+        # A file's password typed on the card goes to the waiting call (Policy.decide) and nowhere else: not
+        # into the reply, the approval's row or the audit log.
+        password = body.pop("password", None)
         try:
             approval = svc.policy.decide(request.path_params["id"], bool(body.get("allow")),
-                                         body.get("scope", "once"), principal(request))
+                                         body.get("scope", "once"), principal(request),
+                                         secret=password if isinstance(password, str) else "",
+                                         remember=bool(body.get("remember")))
         except (KeyError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         return JSONResponse(approval.public())
@@ -575,6 +580,27 @@ def admin_app(svc, daemon) -> Starlette:
         result, images = await invoke_for_client(body.get("client", "local"), principal(request),
                                                  request.path_params["name"], body.get("arguments", {}))
         return JSONResponse({"result": result, "images": images})
+
+    async def sandbox_file(request: Request):
+        """A file on the assistant's own computer, as text, for the Code tab: one a command made or changed, which no
+        edit event carried. Read-only and read in the sandbox; the app shows it as text, never runs or renders it."""
+        from ..sandbox import files as sandbox_files
+        path = str(request.query_params.get("path") or "")
+        if not path.startswith("/") or "\0" in path:
+            return JSONResponse({"error": "Which file?"}, status_code=400)
+        if svc.sandbox is None:
+            return JSONResponse({"error": "The assistant's computer is not running."}, status_code=503)
+        path = sandbox_files.resolve(path)       # the file itself: the tab keeps the path it was read by
+        try:
+            found = await sandbox_files.run(svc.sandbox, "read", path=path, shown=sandbox_files.READ_MOST)
+        except (httpx.TransportError, OSError):
+            return JSONResponse({"error": "The assistant's computer is not running."}, status_code=503)
+        if found.get("error"):
+            words = {"missing": "That file is gone.", "directory": "That is a folder.",
+                     "binary": "That file is not text.", "special": "That is not a file."}.get(found["error"], "That file could not be read.")
+            return JSONResponse({"error": words, "kind": found["error"]}, status_code=404)
+        return JSONResponse({"path": path, "body": found.get("body", ""), "lines": found.get("lines", 0),
+                             "cut": bool(found.get("cut"))})
 
     async def open_file(request: Request):
         """A file an answer links to, or the search box found, opened on this computer when the owner clicks it:
@@ -1302,6 +1328,7 @@ def admin_app(svc, daemon) -> Starlette:
         Route("/api/schedules", schedules, methods=["GET", "POST"]),
         Route("/api/files", files, methods=["GET", "POST"]),
         Route("/api/files/open", open_file, methods=["POST"]),
+        Route("/api/sandbox/file", sandbox_file, methods=["GET"]),
         Route("/api/schedules/{id:int}", delete_schedule, methods=["DELETE", "PATCH"]),
         Route("/api/pair", pair_start, methods=["POST"]),
         Route("/api/devices", devices, methods=["GET"]),

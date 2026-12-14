@@ -29,6 +29,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -48,8 +49,8 @@ from .cdp import CDPError, CDPPipe
 from .errors import HEADLESS_HANDOFF, BrowserError
 from .links import plain_link
 from .page import PAGE_CHARS, ax_value, cut, fit, page_changes, render_ax, short_url, squash
-from .scripts import (ANCESTORS_JS, CONTAINS_JS, DESCRIBE_JS, FIELD_TEXT_JS, FOCUSED_JS, LIST_JS, OPTIONS_JS,
-                      SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
+from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, FIELD_TEXT_JS, FOCUSED_JS,
+                      LIST_JS, OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
 from .urls import is_local_ip, local_problem, page_host, parse_url, same_site
 from .walls import WALL_JS, classify
 
@@ -84,6 +85,9 @@ NAV_START_WINDOW = 0.5      # how long a click or key press gets to start a navi
 # shows so. After HANDOFF_WAIT the thread says what the task waits for and what it has so far, and it waits on
 # up to HANDOFF_MOST in all before carrying on without the step. It used to give up silently at ten minutes.
 HANDOFF_WAIT = 600
+# The sandbox's own services on its loopback (its API, code kernels, Playwright, screen), never opened as a page.
+SANDBOX_PORTS = {8222, 8888, 3000, 5900}
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 HANDOFF_RECHECK = 20.0
 HANDOFF_MOST = 1800
 LOOKS_DONE = "The page changed; it looks done."
@@ -96,6 +100,14 @@ HANDED_BACK = ("The owner had control of the browser and handed it back. Your st
                "as they left it: carry on from here, and do not redo what they did.")
 HANDED_BACK_READ = ("The owner had control of the browser and handed it back. This is the page as they left it: "
                     "carry on from here, and do not redo what they did.")
+# The owner taking the screen while a step was already under way (its check, an approval, suggestions loading):
+# the step stops where it is and goes back to the task, rather than waiting and then clicking what it had planned
+# on a page they may have changed.
+OWNER_TOOK = ("The owner took control of the browser while this step was under way, and it was not taken. Your "
+              "next browser step waits until they hand it back, then gets the page as they left it.")
+OWNER_TOOK_PICK = ("The text was typed, but the owner took control of the browser before a suggestion was picked, "
+                   "and none was. Your next browser step waits until they hand it back, then gets the page as they "
+                   "left it.")
 OWNER_TURN_MOST = 1800      # a turn nobody hands back (the app was closed) lapses after this long
 PAUSE_TICK = 15.0           # a wait for the owner moves the task's time limit on as it goes, not only at its end
 NOT_PAUSED = frozenset({"start", "handoff"})        # a hand-off is the owner's turn already
@@ -251,6 +263,106 @@ def takes_text(node: dict) -> bool:
     return tag == "TEXTAREA" or attrs.get("contenteditable", "false").lower() in ("", "true", "plaintext-only")
 
 
+def read_only(node: dict) -> bool:
+    """Whether a field, from a DOM.describeNode result, is marked read-only: on travel sites a date field that
+    opens a calendar when clicked (all 13 date fields typed into in vain in a day's runs were such)."""
+    raw = node.get("attributes") or []
+    attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+    return "readonly" in attrs or attrs.get("aria-readonly", "").lower() == "true"
+
+
+# A calendar's day: a control whose name holds a day of the month on its own ("15", "Friday, 15 May 2031",
+# "15 25 EUR"), not as part of a longer number ("2031"). A calendar shows at least a week of them.
+DAY_NAME = re.compile(r"(?<![\d.,:])(?:0?[1-9]|[12]\d|3[01])(?![\d:])")
+DAY_ROLES = frozenset({"button", "gridcell", "link"})     # a list's options are hours and months as often
+CALENDAR_DAYS = 7
+YEAR_TEXT = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+PICKER_CONTROLS = 6         # other controls of an opened picker named in the note (month buttons, a month list)
+
+
+# A browser's own date and time fields (input types), and the form each takes its value in.
+DATE_FORMS = {"date": "2031-03-14 (year-month-day)", "datetime-local": "2031-03-14 07:30", "time": "07:30",
+              "month": "2031-03", "week": "2031-W11"}
+
+
+def input_type(node: dict) -> str:
+    """An input's type from a DOM.describeNode result ('' for anything else)."""
+    if node.get("nodeName", "").upper() != "INPUT":
+        return ""
+    raw = node.get("attributes") or []
+    return {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}.get("type", "text").lower()
+
+
+def _day(text: str) -> str | None:
+    """A date as year-month-day from 2031-03-14, 2031/3/14, 14/03/2031, 14.3.2031 or 03/14/2031; None where
+    the day and month could be either way round (03/04/2031) or it is no date."""
+    found = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
+    if found:
+        year, month, day = (int(part) for part in found.groups())
+    else:
+        found = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", text)
+        if not found:
+            return None
+        first, second, year = (int(part) for part in found.groups())
+        if first > 12 or first == second:
+            day, month = first, second
+        elif second > 12:
+            month, day = first, second
+        else:
+            return None
+    try:
+        return datetime.date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _clock(text: str) -> str | None:
+    """A time of day as HH:MM from 07:30, 7:30, 19:30 or 7:30 pm, and as HH:MM:SS where it gives seconds other
+    than :00 (07:30:15); None for one that is no time (25:00, 07:30:99)."""
+    found = re.fullmatch(r"(\d{1,2})[:.h](\d{2})(?::(\d{2}))?\s*([ap]\.?m\.?)?", text.lower())
+    if not found:
+        return None
+    hour, minute, half = int(found.group(1)), int(found.group(2)), found.group(4)
+    second = int(found.group(3) or 0)
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half.startswith("p") else 0)
+    if hour >= 24 or minute >= 60 or second >= 60:
+        return None
+    return f"{hour:02d}:{minute:02d}" + (f":{second:02d}" if second else "")
+
+
+def date_value(kind: str, text: str) -> str | None:
+    """Typed text in the one form a browser's own date or time field takes (DATE_FORMS), or None."""
+    text = " ".join(str(text).split())
+    if kind == "date":
+        return _day(text)
+    if kind == "time":
+        return _clock(text)
+    if kind == "datetime-local":
+        day, _, clock = text.replace("T", " ").partition(" ")
+        day, clock = _day(day), _clock(clock.strip())
+        return f"{day}T{clock}" if day and clock else None
+    if kind == "month":
+        found = re.fullmatch(r"(\d{4})[-/.](\d{1,2})|(\d{1,2})[-/.](\d{4})", text)
+        if not found:
+            return None
+        year, month = (int(found.group(1)), int(found.group(2))) if found.group(1) else \
+            (int(found.group(4)), int(found.group(3)))
+        return f"{year:04d}-{month:02d}" if 1 <= month <= 12 else None
+    if kind == "week":
+        found = re.fullmatch(r"(\d{4})-?w(\d{1,2})", text.lower())
+        if not found:
+            return None
+        try:                            # a year has 52 weeks or 53: 2031-W53 is no week
+            datetime.date.fromisocalendar(int(found.group(1)), int(found.group(2)), 1)
+        except ValueError:
+            return None
+        return f"{found.group(1)}-W{int(found.group(2)):02d}"
+    return None
+
+
 def field_kind(node: dict) -> str | None:
     """'password' for secret fields, 'payment' for card fields, 'captcha' for the box a CAPTCHA is typed into,
     from a DOM.describeNode result."""
@@ -307,6 +419,11 @@ def site(host: str) -> str:
         return host.lower()
     keep = 3 if len(labels[-1]) == 2 and len(labels[-2]) <= 3 else 2
     return ".".join(labels[-keep:])
+
+
+class OwnerTook(Exception):
+    """The owner has (or had) the assistant's computer's screen since a task's step began: the step stops, nothing
+    more is done or brought to the front, and the task is told (OWNER_TOOK)."""
 
 
 class Requests:
@@ -388,6 +505,8 @@ class BrowserBroker:
         self._viewport: tuple[int, int] | None = None   # a fixed page size while a screenshot model works
         self._owner_back = asyncio.Event()      # set while the owner does not have control of the screen
         self._owner_back.set()
+        self._turns = 0                         # how many times the owner has taken the screen
+        self._turns_seen: dict[str, int] = {}   # task (conversation) -> _turns when its current step began
         self._reset()
 
     def _reset(self) -> None:
@@ -406,6 +525,10 @@ class BrowserBroker:
         # again gets a new number, and a step that still names the old one is taken to the new one when the
         # same page has exactly one element of that role and name (_rebound).
         self._retired: dict[str, dict[int, tuple[str, str, str]]] = {}
+        # Numbers of the pages a tab has left, with what they were (role, name, address, a link's address): never
+        # acted on, but named when a step uses one. 15 of a day's 20 unknown numbers came from a page the tab had
+        # left (a link clicked, another address opened), and "take a new snapshot" did not say so.
+        self._earlier: dict[str, dict[int, tuple[str, str, str, str]]] = {}
         self._ref_urls: dict[str, str] = {}
         self._numbers: dict[str, dict] = {}       # tab -> element numbers kept across renderings (render_ax)
         self._lines: dict[str, list[str]] = {}    # tab -> the page as the model last saw it, line by line
@@ -430,6 +553,7 @@ class BrowserBroker:
         self._new_tabs: dict[str, list[str]] = {}         # tab -> popups it opened during the action
         self._screens_only = 0          # while a model that reads screenshots acts: no page text after actions
         self._dns: dict[str, tuple[float, str | None]] = {}
+        self._built: dict[str, str] = {}   # tab -> loopback origin it was allowed to open: a server the assistant runs
         self._fronted: str | None = None            # the tab last brought to the front of the screen
 
     @property
@@ -523,12 +647,21 @@ class BrowserBroker:
                                           "submit": submit, "tab": tab,
                                           "tainted": tainted},
                                  lambda: self._type(ref, text, submit, tab, tainted, clear))
-        if target is None or result.get("ok") is False or result.get("handed_back"):
+        if result.pop("_no_pick", False) or target is None or result.get("ok") is False or result.get("handed_back"):
             return result
-        option = await self._suggestion(target, str(text), tainted)
+        # The suggestion is an extra: once the owner has the screen it is not waited for, nor clicked later.
+        try:
+            option = await self._suggestion(target, str(text), tainted)
+        except OwnerTook:
+            option = None
+        if self._owner_turned():
+            self.audit.write("browser.owner_took", action="pick", tab=tab)
+            return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
         if option is None:
             return result
         picked = await self.click(option[0], tab=tab, tainted=tainted)
+        if picked.get("owner_control"):
+            return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
         if picked.get("ok") is False:
             result["note"] = f"Could not pick the suggestion {option[1]!r}: {picked.get('error')}"
             return result
@@ -578,9 +711,11 @@ class BrowserBroker:
         """Type into the field that has the focus (after a click on it), with the same checks as type(ref);
         clear replaces what the field holds, keystrokes types key by key; a focused dropdown list chooses the
         option with that text instead, checked as select() is."""
-        return await self._run("type_focused", {"chars": len(str(text)), "submit": submit, "tab": tab,
-                                                "tainted": tainted},
-                               lambda: self._type_focused(str(text), submit, tab, tainted, clear, keystrokes))
+        result = await self._run("type_focused", {"chars": len(str(text)), "submit": submit, "tab": tab,
+                                                  "tainted": tainted},
+                                 lambda: self._type_focused(str(text), submit, tab, tainted, clear, keystrokes))
+        result.pop("_no_pick", None)
+        return result
 
     async def items(self, start: int = 0, count: int = LIST_ITEMS, tab: str | None = None,
                     tainted: bool = False, numbered: bool = True) -> dict:
@@ -759,9 +894,18 @@ class BrowserBroker:
             return
         if on:
             self._owner_back.clear()
+            self._turns += 1
         else:
             self._owner_back.set()
         self.audit.write("browser.owner_control", on=bool(on), origin=origin)
+
+    def _owner_turned(self) -> bool:
+        """For a task's step on the assistant's computer: whether the owner has the screen now, or took it since
+        the step began. Then the step must not bring its tab to the front or act on what it planned before. The
+        owner's own steps from the app (no task) and the other browsers are not the owner's screen to take."""
+        if self.mode != "computer" or current_run.get() is None:
+            return False
+        return self.owner_control or self._turns_seen.get(self._scope(), self._turns) != self._turns
 
     async def _owner_turn(self) -> float:
         """Wait while the owner has control, for a step of a running task. Returns the seconds waited (0: none).
@@ -785,8 +929,8 @@ class BrowserBroker:
     def _let_go(self, target: str) -> None:
         """Forget what the model knew of a page someone else changed (the owner): its element numbers and the
         text it last read. Numbers continue, so an old one cannot hit a new element."""
-        for table in (self._refs, self._retired, self._ref_urls, self._lines, self._read_urls, self._snapshots,
-                      self._shots, self._near, self._more):
+        for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._lines, self._read_urls,
+                      self._snapshots, self._shots, self._near, self._more):
             table.pop(target, None)
         if target in self._numbers:
             self._numbers[target]["ids"] = {}
@@ -813,18 +957,35 @@ class BrowserBroker:
 
     async def _run(self, name: str, fields: dict, body: Callable[[], Awaitable[dict]]) -> dict:
         waited = 0.0 if name in NOT_PAUSED else await self._owner_turn()
-        if waited and name not in LOOKS:
-            result = await self._handed_back(fields.get("tab"), bool(fields.get("tainted")))
+        turned = bool(waited)
+        if name not in NOT_PAUSED and current_run.get() is not None:
+            # A turn the task did not wait through (taken and handed back between its steps, or during a step that
+            # stopped for it) is caught up on the same way: the page is read afresh, nothing planned before is done.
+            scope = self._scope()
+            turned = turned or (self.mode == "computer" and self._turns_seen.get(scope, self._turns) != self._turns)
+            self._turns_seen[scope] = self._turns
+        if turned and name not in LOOKS:
+            try:
+                result = await self._handed_back(fields.get("tab"), bool(fields.get("tainted")))
+            except OwnerTook:
+                return self._took(name, fields)
             self.audit.write("browser.handed_back", action=name, waited=round(waited), ok=bool(result.get("ok")),
                              page=result.get("url"))
             return result
-        if waited:
+        if turned:
             with contextlib.suppress(BrowserError, CDPError):
                 self._let_go(await self._target(fields.get("tab")))
-        result = await self._attempt(name, fields, body)
-        if waited and result.get("ok") is not False:
+        try:
+            result = await self._attempt(name, fields, body)
+        except OwnerTook:
+            return self._took(name, fields)
+        if turned and result.get("ok") is not False:
             result["note"] = f"{HANDED_BACK_READ} {result.get('note') or ''}".strip()
         return result
+
+    def _took(self, name: str, fields: dict) -> dict:
+        self.audit.write("browser.owner_took", action=name, tab=fields.get("tab"))
+        return {"ok": False, "owner_control": True, "error": OWNER_TOOK}
 
     async def _attempt(self, name: str, fields: dict, body: Callable[[], Awaitable[dict]]) -> dict:
         try:
@@ -1029,6 +1190,8 @@ class BrowserBroker:
             self._last[scope] = self._actives.pop(scope)
         for old in list(self._last)[:-50]:
             del self._last[old]
+        for old in list(self._turns_seen)[:-50]:
+            del self._turns_seen[old]
 
     async def focus(self, scope: str) -> bool:
         """Bring a task's tab to the front of the assistant's own computer, for the owner looking at that task."""
@@ -1046,6 +1209,7 @@ class BrowserBroker:
         if target:
             with contextlib.suppress(Exception):
                 await self._cdp.send("Target.activateTarget", {"targetId": target}, timeout=5)
+                self._fronted = target
                 url = str((self._read_urls.get(target) or ""))
                 return {"shown": True, "active_conversation": scope, "current_url": url}
         current = self._actives.get(active_conv) if active_conv else None
@@ -1065,13 +1229,16 @@ class BrowserBroker:
         if not target:
             return
         self._forget_session(self._sessions.get(target))
-        for table in (self._refs, self._retired, self._ref_urls, self._numbers, self._lines, self._read_urls,
-                      self._snapshots, self._shots, self._marks, self._near, self._more,
+        for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._numbers, self._lines,
+                      self._read_urls, self._snapshots, self._shots, self._marks, self._near, self._more,
                       self._dialogs, self._dismissed, self._blocked,
-                      self._committed, self._page_targets, self._spawned, self._new_tabs, self._expected):
+                      self._committed, self._page_targets, self._spawned, self._new_tabs, self._expected,
+                      self._built):
             table.pop(target, None)
         self._opened.discard(target)
         self._tab_owner.pop(target, None)
+        if self._fronted == target:
+            self._fronted = None
         for table in (self._actives, self._last):
             for scope in [scope for scope, active in table.items() if active == target]:
                 del table[scope]
@@ -1212,7 +1379,7 @@ class BrowserBroker:
             raise BrowserError(f"Tab {self._tab_id(target)} shows a browser page ({scheme}:), not a web page; "
                                "open a web page first")
         if host != "about:blank":
-            await self._vet(url)
+            await self._vet(url, target=target)
         return url, host
 
     async def _result(self, target: str, **extra: Any) -> dict:
@@ -1232,9 +1399,15 @@ class BrowserBroker:
 
     @contextlib.asynccontextmanager
     async def _acting(self, target: str, sid: str, tainted: bool = False):
-        if self.mode in ("computer", "mac") and self._fronted != target:
+        if self._owner_turned():
+            # Checked again before every part of a step: the owner may have taken the screen while it was being
+            # judged or approved. Their screen stays as they have it, and nothing planned before is done.
+            raise OwnerTook
+        if self.mode == "computer" or (self.mode == "mac" and self._fronted != target):
             # The owner watches the computer's screen (or the app's Browser tab): the tab being worked in is the
-            # one shown.
+            # one shown. On the computer it is brought to the front before every action, as the owner (or the
+            # app showing another conversation) may have raised another window or tab since, which the broker
+            # cannot see; on the Mac only when the tab changes, so the owner's own windows keep their focus.
             with contextlib.suppress(CDPError):
                 await self._send(sid, "Page.bringToFront", timeout=5)
                 self._fronted = target
@@ -1281,14 +1454,40 @@ class BrowserBroker:
     def _allowed_local(self, host: str) -> bool:
         return any(_matches(pattern, host) for pattern in self.config.get("browser.allow", []) or [])
 
-    async def _vet(self, url: str) -> tuple[str, str]:
-        """parse_url plus the local-network checks; returns (url, host) or raises."""
+    def _own_origin(self, url: str, host: str) -> str | None:
+        """scheme://host:port of a server the assistant may run on its own computer, else None. With browser.mode
+        "computer" Chrome runs on the sandbox's desktop, so its loopback is the sandbox, not the owner's Mac or
+        network; the sandbox's own services stay closed."""
+        if self.mode != "computer" or host not in LOOPBACK:
+            return None
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        return None if port in SANDBOX_PORTS else f"{parts.scheme}://{host}:{port}"
+
+    def _own_server(self, url: str, host: str, chosen: bool, target: str | None) -> bool:
+        """The assistant may ask to open such an address itself (chosen). Once that is allowed, its tab may go
+        on to other pages of that same origin, until the tab closes or leaves it (see _grant)."""
+        origin = self._own_origin(url, host)
+        return origin is not None and (chosen or (target is not None and self._built.get(target) == origin))
+
+    def _grant(self, target: str, url: str, host: str) -> None:
+        """After an allowed navigation: the tab's own server, if it opens one, is the one it may stay on."""
+        origin = self._own_origin(url, host)
+        if origin:
+            self._built[target] = origin
+        else:
+            self._built.pop(target, None)
+
+    async def _vet(self, url: str, chosen: bool = False, target: str | None = None) -> tuple[str, str]:
+        """parse_url plus the local-network checks; returns (url, host) or raises. chosen: the assistant wrote
+        this address itself (browser_open, browser_navigate), rather than a page leading there. target: the tab
+        it opens in, if known."""
         url, host = parse_url(url)
         if host == "about:blank":
             return url, host
         if local_problem(host) and self._admin_port(url):
             raise BrowserError("Blocked: the CodeRunner admin interface is never opened in the assistant's browser")
-        if self._allowed_local(host):
+        if self._allowed_local(host) or self._own_server(url, host, chosen, target):
             return url, host
         problem = local_problem(host) or await self._dns_problem(host)
         if problem:
@@ -1383,7 +1582,12 @@ class BrowserBroker:
         frame = params.get("frame") or {}
         target = self._targets.get(sid or "")
         if target and frame.get("id") == target and not frame.get("parentId"):
-            self._committed[target] = frame.get("url", "")
+            url = self._committed[target] = frame.get("url", "")
+            host = page_host(url)
+            if target in self._built and host not in (None, "about:blank") and \
+                    self._own_origin(url, host) != self._built[target]:
+                del self._built[target]             # it left its own server: going back there is asked again
+            self._leave(target)
             self._refs.pop(target, None)            # element refs belong to the old document
             self._retired.pop(target, None)         # and so do the numbers it had retired
             self._ref_urls.pop(target, None)
@@ -1404,7 +1608,7 @@ class BrowserBroker:
                 self._on_target((await self._cdp.send("Target.getTargetInfo", {"targetId": frame}))["targetInfo"])
         try:
             if urllib.parse.urlsplit(url).scheme in ("http", "https"):
-                _, host = await self._vet(url)
+                _, host = await self._vet(url, target=frame)
                 if self.policy.evaluate(Action("browser.read", host, url)) is Decision.DENY:
                     reason = f"{host} is blocked by policy"
                 elif frame in self._page_targets:     # a tab's main frame (its frame id is the target id)
@@ -1567,11 +1771,12 @@ class BrowserBroker:
                                          else {})}
 
     async def _open(self, url: str, tainted: bool) -> dict:
-        url, host = await self._vet(self._absolute(url, self._active))
+        url, host = await self._vet(self._absolute(url, self._active), chosen=True)
         await self._allow("browser.navigate", host, f"Open {url} in a new tab", tainted, url=url, chosen=True)
         cdp = await self._ensure()
         await self._trim_tabs(MAX_TABS - 1)
         target = (await cdp.send("Target.createTarget", self._new_tab()))["targetId"]
+        self._grant(target, url, host)
         self._opened.add(target)
         self._active = target
         return await self._goto(target, url, host, tainted)
@@ -1579,10 +1784,12 @@ class BrowserBroker:
     async def _navigate(self, url: str, tab: str | None, tainted: bool) -> dict:
         if str(url or "").strip().startswith("/"):
             url = self._absolute(url, await self._target(tab))
-        url, host = await self._vet(url)
+        url, host = await self._vet(url, chosen=True)
         # chosen: the model wrote this URL, so it could carry data out (see Policy._leak_destination).
         await self._allow("browser.navigate", host, f"Open {url}", tainted, url=url, chosen=True)
-        return await self._goto(await self._target(tab), url, host, tainted)
+        target = await self._target(tab)
+        self._grant(target, url, host)
+        return await self._goto(target, url, host, tainted)
 
     async def _back(self, tab: str | None, tainted: bool) -> dict:
         target = await self._target(tab)
@@ -1592,7 +1799,7 @@ class BrowserBroker:
         if index <= 0:
             raise BrowserError("There is no previous page in this tab")
         entry = history["entries"][index - 1]
-        url, host = await self._vet(entry.get("url", ""))
+        url, host = await self._vet(entry.get("url", ""), target=target)
         await self._allow("browser.navigate", host, f"Go back to {url}", tainted, url=url)
         async with self._acting(target, sid, tainted):
             self._expected[target] = host
@@ -1906,10 +2113,13 @@ class BrowserBroker:
                    and self._tab_owner.get(info["targetId"]) == owner
                    and ref_int in self._refs.get(info["targetId"], {})]
         if len(matches) == 1:
+            if self._owner_turned():        # switching would bring the other tab over the owner's
+                raise OwnerTook
             other = matches[0]
             self._active = other
             with contextlib.suppress(Exception):
                 await self._cdp.send("Target.activateTarget", {"targetId": other})
+                self._fronted = other
             self.audit.write("browser.tab_switched", ref=ref_int, tab=self._tab_id(other))
             return other
         return target
@@ -1970,11 +2180,71 @@ class BrowserBroker:
             # A small model drops a digit ([39] for the page's only [639]): it is named, not taken for it.
             like = [n for n in self._refs.get(target, {}) if str(ref).isdigit() and str(n).endswith(str(ref))
                     and str(n) != str(ref)]
-            if len(like) == 1:
-                raise BrowserError(f"Unknown element [{ref}] in this tab; did you mean [{like[0]}]?") from None
+            guess = f"did you mean [{like[0]}]?" if len(like) == 1 else ""
+            said = self._unknown(target, ref)
+            if said:
+                raise BrowserError(f"{said}{'; or ' + guess if guess else '.'}") from None
+            if guess:
+                raise BrowserError(f"Unknown element [{ref}] in this tab; {guess}") from None
             here = self._ref_urls.get(target) or self._read_urls.get(target) or ""
             where = f" ({here[:72]})" if here else ""
             raise BrowserError(f"Unknown element [{ref}] in this tab{where}; take a new snapshot") from None
+
+    def _unknown(self, target: str, ref: Any) -> str:
+        """What a number the tab has no element for was, where that is known: an element gone from this page, one
+        of a page the tab has left (or of this page before it loaded again), or a number no page here has shown.
+        Never acted on: a page the tab has left, or loaded again, is in another state."""
+        try:
+            number = int(ref)
+        except (TypeError, ValueError):
+            return ""
+        now = self._refs.get(target) or {}
+        here = self._ref_urls.get(target) or same_page(self._read_urls.get(target) or "")
+
+        def twins(role: str, name: str) -> list[int]:
+            return [n for n, info in now.items() if info.get("role") == role and info.get("name") == name]
+        current = "Use the numbers of the page as it is now"
+        gone = (self._retired.get(target) or {}).get(number)
+        earlier = (self._earlier.get(target) or {}).get(number)
+        if gone and gone[2] != here:            # the page moved to another address since (a site's own route)
+            earlier, gone = (*gone, ""), None
+        if gone:
+            role, name, _ = gone
+            label = f"{role} {json.dumps(name, ensure_ascii=False)}"
+            same = twins(role, name)
+            if same:
+                return (f"Unknown element [{number}]: {label} was drawn again, and more than one element has that "
+                        f"name now: {', '.join(f'[{n}]' for n in same[:6])}; pick by what is around it")
+            return (f"Unknown element [{number}]: {label} is no longer on the page; the page changed since it was "
+                    f"shown (a dialog or menu that opened hides what is behind it). {current}")
+        if earlier:
+            role, name, address, link = earlier
+            link = link if link.startswith(("http://", "https://")) else ""
+            label = f"{role} {json.dumps(name, ensure_ascii=False)}"
+            if address and address == here:
+                same = twins(role, name)
+                return (f"Unknown element [{number}]: it was {label} before this page loaded again, which gave it "
+                        + (f"a new number: it is [{same[0]}] now" if len(same) == 1 else f"new numbers. {current}"))
+            return (f"Unknown element [{number}]: it was {label} on a page this tab has left ({address[:72]}); "
+                    f"the tab is on {here[:72]} now, and a page's numbers stop working once the tab leaves it. "
+                    + current + (f", or open that link: {link[:120]}" if link else ""))
+        if number <= 0 or number >= (self._numbers.get(target) or {}).get("next", 1):
+            return (f"Unknown element [{number}]: no page in this tab has shown that number; numbers come from the "
+                    "page text, take a new snapshot")
+        return ""
+
+    def _leave(self, target: str) -> None:
+        """The numbers of a page the tab leaves, kept to name them if a step still uses one (_unknown)."""
+        address = self._ref_urls.get(target, "")
+        earlier = self._earlier.setdefault(target, {})
+        for number, (role, name, url) in (self._retired.get(target) or {}).items():
+            earlier[number] = (role, name, url, "")
+        for number, info in (self._refs.get(target) or {}).items():
+            if info.get("name"):
+                earlier[number] = (info.get("role", ""), info["name"], address,
+                                   str(info.get("url") or "") if info.get("role") == "link" else "")
+        for number in list(earlier)[:-RETIRED_KEPT]:
+            del earlier[number]
 
     def _rebound(self, target: str, ref: Any) -> dict | None:
         """The element a retired number meant, where that is beyond doubt: still the same page, and exactly one
@@ -2057,6 +2327,8 @@ class BrowserBroker:
                     await self._send(sid, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                     moved = _fingerprint(await self._probe(sid, target, element, x, y)) != _fingerprint(plan)
                 if not moved:
+                    if self._owner_turned():        # taken while the pointer was checked: not under their hands
+                        raise OwnerTook
                     watch = self._watch_navigation(sid, target)
                     for count in range(1, clicks + 1):           # a double click is two, the second counted 2
                         for event in ("mousePressed", "mouseReleased"):
@@ -2136,7 +2408,8 @@ class BrowserBroker:
             raise BrowserError("No text field has the focus; click the field first")
         if dropdown:
             return await self._select(ref, text, tab, tainted)
-        return await self._type(ref, text, submit, tab, tainted, clear=clear, keystrokes=keystrokes)
+        # A field focused from a screenshot was clicked already: what it opened is on the screen.
+        return await self._type(ref, text, submit, tab, tainted, clear=clear, keystrokes=keystrokes, by_number=False)
 
     async def _numbered(self, sid: str, target: str, url: str, backend: int | None) -> int | None:
         """The number of the nearest element at or above a node that the page text numbers (a button around an
@@ -2302,7 +2575,7 @@ class BrowserBroker:
         return await self._describe(sid, target, other, closest=True) or {"tag": "unknown", "text": ""}
 
     async def _type(self, ref: int, text: str, submit: bool, tab: str | None, tainted: bool, clear: bool,
-                    keystrokes: bool = False) -> dict:
+                    keystrokes: bool = False, by_number: bool = True) -> dict:
         text = str(text)
         target = await self._target_for_ref(tab, ref)
         url, host = await self._web_page(target)
@@ -2317,6 +2590,20 @@ class BrowserBroker:
         if field == "captcha" or CAPTCHA_FIELD.search(element.get("name") or ""):
             self.audit.write("browser.captcha_left", page=url)
             raise BrowserError(CAPTCHA_HINT)
+        if node.get("nodeName", "").upper() == "SELECT" and text:
+            # A dropdown list takes a typed option as a person's keys choose one (a day list given "15"). Enter on
+            # one opens its list rather than sending the form, so submit is refused before anything is chosen.
+            if submit:
+                raise BrowserError(f"[{ref}] {label} is a dropdown list: choose {json.dumps(text, ensure_ascii=False)} "
+                                   "without submit, then click the form's button")
+            return {**await self._select(ref, text, tab, tainted), "_no_pick": True}
+        if by_number and read_only(node) and text and field != "password" and element["role"] != "slider" and \
+                (element["role"] in TEXT_ROLES or takes_text(node)):
+            return await self._click_for_typing(target, ref, label, node, tab, tainted)
+        kind = input_type(node)
+        if kind in DATE_FORMS and text and date_value(kind, text) is None:
+            # Refused before the owner is asked and before the field changes: what it holds is kept.
+            raise BrowserError(f"[{ref}] is a {kind.replace('-local', '')} field: type it as {DATE_FORMS[kind]}")
         if element["role"] not in TEXT_ROLES and not takes_text(node):
             # A chat's send button beside its message box took the text in a run, and nothing went anywhere.
             raise BrowserError(self._not_a_field(target, ref, label))
@@ -2341,8 +2628,21 @@ class BrowserBroker:
                 typed=text, nearby=f"field text: {own.get('text', '')}; submit button: {own.get('submit', '')}")
             await self._allow("browser.sensitive" if risky else "browser.interact", host, summary, tainted, **detail)
         async with self._acting(target, sid, tainted):
+            # Neither is followed by a suggestion picked for the text (type): an option that only holds the date
+            # or the number (a premium fare on that day) is another choice. A field focused from a screenshot
+            # (by_number False) gets no Enter in either: the visual drivers ask for Enter by default (Fara's
+            # press_enter) or with a line's end, and a date set there is not a form to send.
+            kept = None
             if element["role"] == "slider":
-                return await self._slide(target, sid, backend, text, tainted)
+                kept, entered = await self._slide(target, sid, backend, text, tainted), "a slider"
+            elif input_type(node) in DATE_FORMS and text:
+                kept = await self._set_date(target, sid, element, ref, input_type(node), text, submit and by_number,
+                                            tainted)
+                entered = f"a {input_type(node).replace('-local', '')} field"
+            if kept is not None:
+                if submit and not by_number:
+                    kept["note"] = " ".join(filter(None, [kept.get("note"), f"Enter was not pressed in {entered}."]))
+                return {**kept, "_no_pick": True}
             try:
                 await self._send(sid, "DOM.focus", {"backendNodeId": backend})
             except CDPError:
@@ -2394,6 +2694,152 @@ class BrowserBroker:
         if named:
             return head + f"Type into a text field instead: {named}."
         return head + "If clicking it opens a field, click it first and then type into the field the page shows."
+
+    async def _click_for_typing(self, target: str, ref: int, label: str, node: dict, tab: str | None,
+                                tainted: bool) -> dict:
+        """A read-only field is used by clicking it, which opens its picker (a calendar): it is clicked, checked as
+        any click is, and the note names what opened. Typed into, such fields failed 13 times in a day's runs,
+        and the note then pointed at other text fields."""
+        raw = node.get("attributes") or []
+        attrs = {raw[i].lower(): raw[i + 1] for i in range(0, len(raw) - 1, 2)}
+        head = f"[{ref}] {label} takes no typing (it is read-only)"
+        if attrs.get("aria-expanded", "").lower() == "true":
+            raise BrowserError(f"{head}, and what it opens is open: choose there (a calendar's day, say) by number")
+        before = dict(self._refs.get(target) or {})
+        result = await self._click(ref, tab, tainted)
+        new = self._new_refs(target, before)
+        if not new and self._days(before) and not self._days(self._refs.get(target) or {}):
+            # The click closed a calendar that was already open (the model had clicked the field before typing).
+            before = dict(self._refs.get(target) or {})
+            result = await self._click(ref, tab, tainted)
+            new = self._new_refs(target, before)
+        result["note"] = " ".join(filter(None, [self._picker_note(target, head, new), result.get("note")]))
+        result["_no_pick"] = True
+        result["untyped"] = True        # the text is not in the field: a batch's later steps wait (agent.tools)
+        return result
+
+    def _new_refs(self, target: str, before: dict[int, dict]) -> dict[int, dict]:
+        return {number: info for number, info in (self._refs.get(target) or {}).items() if number not in before}
+
+    @staticmethod
+    def _days(refs: dict[int, dict]) -> list[int]:
+        days = [number for number, info in refs.items()
+                if info.get("role") in DAY_ROLES and DAY_NAME.search(info.get("name") or "")]
+        return days if len(days) >= CALENDAR_DAYS else []
+
+    def _picker_note(self, target: str, head: str, new: dict[int, dict]) -> str:
+        """What clicking a read-only field opened, by number: a calendar's month, its days and its other controls."""
+        if not new:
+            return (f"{head}, so it was clicked, and nothing new appeared. A button beside it may open its "
+                    "calendar.")
+        days = self._days(new)
+        others = [number for number, info in new.items() if number not in days and info.get("role") != "option"]
+        if days:        # those nearest the days: a calendar's month buttons sit next to them, a close button apart
+            others = sorted(sorted(others, key=lambda number: abs(number - days[0]))[:PICKER_CONTROLS])
+        controls = "; ".join(f'[{number}] {new[number].get("role", "")} '
+                             f'{json.dumps(new[number].get("name") or "", ensure_ascii=False)}'
+                             for number in others[:PICKER_CONTROLS])
+        if not days:
+            return f"{head}, so it was clicked; it opened what is shown below{': ' + controls if controls else ''}."
+        lines = self._lines.get(target) or []
+        at = [i for i, line in enumerate(lines) if any(line.startswith(f"[{number}] ") for number in new)]
+        month = next((line for line in (lines[max(0, at[0] - 3):at[-1] + 1] if at else [])
+                      if not line.startswith("[") and YEAR_TEXT.search(line)), "")
+        lists = [number for number, info in new.items() if info.get("role") in ("combobox", "listbox")]
+        return (f"{head}, so it was clicked: it opened a calendar" + (f" showing {month[:40]}" if month else "")
+                + f". Click the day you want: days are [{days[0]}] to [{days[-1]}], each named by its day"
+                + (f"; its other controls (another month's button among them): {controls}" if controls else "")
+                + (f" (a month list is set with browser_select [{lists[0]}])" if lists else "") + ".")
+
+    async def _set_date(self, target: str, sid: str, element: dict, ref: int, kind: str, text: str, submit: bool,
+                        tainted: bool) -> dict:
+        """A browser's own date or time field is set, not typed into: typed text did not reach its day, month and
+        year parts, and nothing changed. The typed date is put in the field's one form first. Once the page has
+        settled the field is read again in the same document: a reactive form that reset it (at once or a moment
+        later) is reported, and the date is not set again. With submit, Enter goes to that field once it is
+        confirmed, never to whatever else has the focus."""
+        value = date_value(kind, text)
+        if value is None:
+            raise BrowserError(f"[{ref}] is a {kind.replace('-local', '')} field: type it as {DATE_FORMS[kind]}")
+        obj = await self._object(sid, element["backend"], await self._world(sid, target))
+        watch = self._watch_navigation(sid, target)
+        state = await self._call(sid, obj, DATE_FIELD_JS, {"value": value}) or {}
+        if not state.get("ok"):
+            for future in watch:
+                future.cancel()
+            if state.get("taken"):          # its own change handler put another value in at once
+                raise BrowserError(self._date_reset(ref, value, state.get("value")))
+            raise BrowserError(f"[{ref}] did not take {value}"
+                               + (f" (it takes {state.get('min') or 'any'} to {state.get('max') or 'any'})"
+                                  if state.get("min") or state.get("max") else ""))
+        navigated = await self._settle(sid, watch)
+        result = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
+                                     "load" if navigated else "type")
+        allowed = "" if state.get("valid", True) else (
+            f" The page counts it as not allowed (from {state.get('min') or 'any'} to {state.get('max') or 'any'}).")
+        if navigated:                       # the page went on from the field (its own change handler): no reset
+            result["note"] = f"The field was set to {value}, and the page moved on." + (
+                " Enter was not pressed: the page had moved on already." if submit else "")
+            return result
+        live = await self._field_now(sid, target, element, obj)
+        if live is None:
+            if submit:
+                raise BrowserError(f"[{ref}] was set to {value}, but the page drew the field again and it could not be "
+                                   "read back, so Enter was not pressed; take a new snapshot")
+            result["note"] = (f"The field was set to {value}, but the page drew it again; take a snapshot to see "
+                              "whether it still holds it.")
+            return result
+        backend, live_obj, now = live
+        if now.get("value") != value:
+            raise BrowserError(self._date_reset(ref, value, now.get("value")))
+        result["note"] = f"The field now holds {value}." + allowed
+        if not submit:
+            return result
+        with contextlib.suppress(CDPError):
+            await self._send(sid, "DOM.focus", {"backendNodeId": backend})
+        now = await self._call(sid, live_obj, FIELD_NOW_JS) or {}
+        if not (now.get("focused") and now.get("value") == value):
+            raise BrowserError(f"[{ref}] holds {value}, but Enter was not pressed: the field did not keep the focus. "
+                               "Click the form's own button to send it.")
+        watch = self._watch_navigation(sid, target)
+        await self._key(sid, "Enter")
+        navigated = await self._settle(sid, watch)
+        pressed = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
+                                      "load" if navigated else "type")
+        if "changes" in pressed and result.get("changes") not in (None, NO_CHANGE):
+            pressed["changes"] = result["changes"] + ("" if pressed["changes"] == NO_CHANGE
+                                                      else "\n" + pressed["changes"])
+        pressed["note"] = f"The field was set to {value}, and Enter was pressed in it." + allowed
+        return pressed
+
+    @staticmethod
+    def _date_reset(ref: int, value: str, now: Any) -> str:
+        held = f"changed it to {now}" if now else "emptied it"
+        return (f"[{ref}] took {value}, but the page {held} again; it was not set again. A form can need another "
+                "field first (the other date of a pair) or a day chosen in its own calendar: look at the page "
+                "before going on.")
+
+    async def _field_now(self, sid: str, target: str, element: dict, obj: str) -> tuple[int, str, dict] | None:
+        """The field as it is now: its node, object and FIELD_NOW_JS state, from the element itself or from the
+        one the page drew in its place (exactly one of the same role and name, read as the page text numbers it
+        now), or None where that cannot be told."""
+        try:
+            now = await self._call(sid, obj, FIELD_NOW_JS) or {}
+        except (BrowserError, CDPError):
+            return None
+        if now.get("connected"):
+            return element["backend"], obj, now
+        same = [info["backend"] for info in (self._refs.get(target) or {}).values()
+                if info.get("role") == element.get("role") and info.get("name") == element.get("name")
+                and info.get("backend") != element["backend"]]
+        if len(same) != 1:
+            return None
+        try:
+            other = await self._object(sid, same[0], await self._world(sid, target))
+            now = await self._call(sid, other, FIELD_NOW_JS) or {}
+        except (BrowserError, CDPError):
+            return None
+        return (same[0], other, now) if now.get("connected") else None
 
     async def _slide(self, target: str, sid: str, backend: int, text: str, tainted: bool) -> dict:
         """Typing a number into a slider sets it (a price filter's "Max."): typed text, clicks and arrow keys
@@ -2625,6 +3071,7 @@ class BrowserBroker:
                 await self._send(sid, "Page.setInterceptFileChooserDialog", {"enabled": False})
             with contextlib.suppress(CDPError):
                 await self._send(sid, "Page.bringToFront")
+                self._fronted = target
             # Always a fresh request: a standing grant must not mark the hand-off as done.
             approval = await self.policy.request(action, self.origin)
             completed, note = await self._await_owner(approval.id, target, reason)

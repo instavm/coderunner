@@ -324,8 +324,11 @@ async def read_many(
     per_page = max(1800, min(max_chars_each, int(10_000 // max(1, len(picked)))))
     headers = chrome_headers()
     async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, headers=headers, trust_env=False, transport=transport) as client:
-        return list(await asyncio.gather(*(
+        results = list(await asyncio.gather(*(
             _fetch_one(client, u, allow=allow or [], block=block or [], focus=focus,
                        max_chars=per_page, distiller=distiller, pdf_pages=pdf_pages)
             for u in picked
         )))
+    for asked, item in zip(picked, results, strict=True):
+        item.setdefault("asked", asked)        # the address asked for; "url" is where it landed after redirects
+    return results

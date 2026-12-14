@@ -145,5 +145,25 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.get("/health")
         self.assertEqual((response.status_code, response.json()["profile"]), (200, "lite"))
 
+
+class TerminalEchoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_daemons_file_session_is_not_shown_in_the_terminal(self):
+        # The Code tab reads each file a command wrote through the "files" session: echoed, it printed the file as JSON.
+        labels, echo = [], mock.Mock()
+
+        async def run():
+            return "ok"
+
+        fake = mock.Mock()
+        fake.python_label = lambda code: "python " + code
+        with mock.patch.object(server, "terminal", fake), \
+                mock.patch.object(server, "_echo", side_effect=lambda label: (labels.append(label), echo)[1]):
+            self.assertEqual(await server.python_shown("print(1)", run, "files"), "ok")
+            self.assertEqual(labels, [])
+            self.assertEqual(await server.python_shown("print(2)", run, "main"), "ok")
+        self.assertEqual(labels, ["python print(2)"])
+        echo.end.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

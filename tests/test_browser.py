@@ -17,10 +17,10 @@ from coderunner.core.audit import AuditLog
 from coderunner.browser import BrowserBroker, BrowserError
 from coderunner.browser import broker as broker_module
 from coderunner.browser import launcher
-from coderunner.browser.broker import CHALLENGE_JS
-from coderunner.browser.page import fit, page_changes, render_ax
-from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DESCRIBE_JS, OPTIONS_JS, SCROLL_JS, SELECT_OPTION_JS,
-                                        SETTLE_JS)
+from coderunner.browser.broker import CHALLENGE_JS, date_value
+from coderunner.browser.page import cut_address, fit, link_target, page_changes, render_ax, short_url
+from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, OPTIONS_JS,
+                                        SCROLL_JS, SELECT_OPTION_JS, SETTLE_JS)
 from coderunner.browser.urls import parse_url
 from coderunner.browser.cdp import CDPError, CDPPipe
 from coderunner.core.config import Config
@@ -281,6 +281,109 @@ class UrlTests(unittest.TestCase):
                 self.assertEqual(parse_url(url)[1], host)
 
 
+class ResultAddressTests(unittest.TestCase):
+    """A search result's link shows the address its engine's redirect leads to (page.link_target)."""
+
+    def wrapped(self, address: str) -> str:
+        return _bing(address).replace("&amp;", "&")
+
+    def test_each_engines_redirect_gives_its_address(self):
+        for link, address in (
+                (self.wrapped(TIDES), TIDES),
+                (self.wrapped(RADAR).replace("www.bing.com", "cn.bing.com"), RADAR),
+                ("https://duckduckgo.com/l/?uddg=https%3A%2F%2Frain-maps.example%2Fradar%3Fcity%3Dlisbon%26u%3D2"
+                 "&rut=4f1c", "https://rain-maps.example/radar?city=lisbon&u=2"),
+                ("https://html.duckduckgo.com/l?uddg=https%3A%2F%2Fforecast.example%2F", "https://forecast.example/"),
+                ("https://www.google.com/url?q=https://tide-notes.example/a%3Fb%3D1&sa=U&ved=2ah&usg=AOv",
+                 "https://tide-notes.example/a?b=1"),
+                ("https://www.google.co.in/url?sa=t&url=https%3A%2F%2Fforecast.example%2Fradar&ved=0",
+                 "https://forecast.example/radar")):
+            with self.subTest(link=link):
+                self.assertEqual(link_target(link), address)
+
+    def test_anything_else_is_left_as_it_is(self):
+        def bing(raw: bytes) -> str:
+            return "https://www.bing.com/ck/a?!&&p=d93&ptn=3&u=a1" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        for link in (
+                "https://tide-notes.example/data/all/coast/",                    # not a redirect
+                "https://www.bing.com/ck/a?!&&p=d93&ptn=3&ntb=1",                  # no address in it
+                "https://www.bing.com/ck/a?!&&p=d93&u=aHR0cHM6Ly90YXgtbm90ZXMuZXhhbXBsZS8",   # without "a1"
+                "https://www.bing.com/ck/a?u=a1!!not*base64",
+                "https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90YX",                    # cut short: not a whole address
+                bing(b"/news/search?q=weather+radar&FORM=HDRSC6"),                 # back into the engine itself
+                bing(b"javascript:alert(1)"), bing(b"\xff\xfe\x00"), bing(b"https://a b.example/"),
+                "https://duckduckgo.com/l/?uddg=rain-maps.example%2Fradar",
+                "https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)",
+                "https://www.google.com/url?q=ftp://files.example/a",
+                "https://www.google.com/search?q=https://tide-notes.example/",     # a search, not a redirect
+                self.wrapped(TIDES).replace("www.bing.com", "bing.com.evil.example"),
+                self.wrapped(TIDES).replace("www.bing.com", "notbing.com"),
+                "https://news.example/url?q=https://tide-notes.example/",          # another site's own redirect
+                "not a link", ""):
+            with self.subTest(link=link):
+                self.assertEqual(link_target(link), link)
+
+    def test_a_long_result_address_still_opens_once_shortened(self):
+        long_path = "https://tide-notes.example/data/all/coast/harbours/2026/high-and-low-water-for-every-day/"
+        self.assertGreater(len(long_path), 60)
+        self.assertEqual(short_url(self.wrapped(long_path), "https://www.bing.com/search?q=tides"), long_path)
+        # Past the limit the parameters go and the whole path stays, so the address still opens.
+        with_query = long_path + "?utm_source=bing&utm_medium=organic&utm_campaign=" + "x" * 60
+        self.assertEqual(short_url(self.wrapped(with_query), "https://www.bing.com/search?q=tides"), long_path + "?…")
+        # A link that is not a result's is cut as before, and the redirect itself would be its path alone.
+        self.assertEqual(short_url(long_path, "https://www.bing.com/search?q=tides"), long_path[:59] + "…")
+        self.assertEqual(short_url(self.wrapped("/news/search?q=x"), "https://www.bing.com/search?q=tides"), "/ck/a?…")
+        self.assertEqual(cut_address("https://a.example/" + "p" * 200, 100), ("https://a.example/" + "p" * 200)[:99] + "…")
+
+    def test_the_page_text_shows_where_a_result_leads_and_clicks_keep_the_pages_link(self):
+        nodes = [ax(1, "RootWebArea", "Results", children=[2], backend=1),
+                 ax(2, "link", "2026 Tide Tables for the Coast", parent=1, backend=50, url=self.wrapped(TIDES))]
+        content, refs = render_ax(nodes, "https://www.bing.com/search?q=tides")
+        self.assertEqual(content, f'[1] link "2026 Tide Tables for the Coast" -> {TIDES}')
+        self.assertEqual(refs[1]["url"], self.wrapped(TIDES))          # what a click follows and is checked against
+
+
+def run_page_script(function: str, setup: str, calls: str) -> list:
+    """What a page script returns, run in Node on stand-in elements (setup) for each call: calls is a JS list of
+    [element, argument] pairs."""
+    code = f"const f = {function};\n{setup}\nconsole.log(JSON.stringify(({calls}).map(([e, a]) => [f.call(e, a), e.value])));"
+    done = subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30)
+    if done.returncode:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+@unittest.skipIf(shutil.which("node") is None, "node not installed")
+class PageScriptTests(unittest.TestCase):
+    def test_a_dropdown_option_is_the_exact_one_then_a_whole_number(self):
+        # "1" chose "10 Fri", the first option holding it, on a day list that had "1 Mon".
+        setup = """const sel = labels => ({tagName: 'SELECT', value: '', dispatchEvent() {},
+          options: labels.map((l, i) => ({label: l, text: l, value: 'v' + i}))});"""
+        calls = """[[sel(['10 Fri', '1 Mon', '15 Sat']), '1'], [sel(['10 Fri', '11 Sat']), '1'],
+                    [sel(['14 Fri', '15 Sat', '16 Sun']), '15'], [sel(['Economy class', 'Business']), 'econ'],
+                    [sel(['Any', '2 adults']), 'v1'], [sel(['1 \u00a0 (\u20b91,242)', '10 (\u20b99,999)']), '1']]"""
+        got = [(r.get("selected") or r.get("error"), value) for r, value in run_page_script(SELECT_OPTION_JS, setup,
+                                                                                            calls)]
+        self.assertEqual(got, [("1 Mon", "v1"), ("no such option", ""), ("15 Sat", "v1"), ("Economy class", "v0"),
+                               ("2 adults", "v1"), ("1 (\u20b91,242)", "v0")])
+
+    def test_a_date_field_keeps_its_value_when_it_refuses_one_and_says_when_the_page_resets_it(self):
+        # A week a field refused emptied it; a change handler that reset the field was reported as set.
+        setup = """class HTMLInputElement {
+          constructor(value, reset) { this.tagName = 'INPUT'; this._v = value; this.reset = reset;
+            this.min = ''; this.max = ''; this.validity = {valid: true}; }
+          get value() { return this._v; }
+          set value(v) { this._v = /^\\d{4}-W(0[1-9]|[1-4]\\d|5[0-2])$/.test(v) ? v : ''; }
+          dispatchEvent(e) { if (e.type === 'change' && this.reset) this._v = ''; }
+        }
+        const field = (value, reset) => new HTMLInputElement(value, reset);"""
+        calls = "[[field('2031-W10'), '2031-W53'], [field('2031-W10'), '2031-W11'], [field('', true), '2031-W11']]"
+        (refused, old), (taken, new), (reset, now) = run_page_script(DATE_FIELD_JS, setup, calls)
+        self.assertEqual((refused["ok"], old), (False, "2031-W10"))
+        self.assertEqual((taken["ok"], new), (True, "2031-W11"))
+        self.assertEqual((reset["ok"], reset["taken"], now), (False, True, ""))
+
+
 class RenderTests(unittest.TestCase):
     def test_compact_rendering_refs_and_dedupe(self):
         content, refs = render_ax(SHOP_AX, "https://shop.example/", secret={110})
@@ -336,6 +439,74 @@ class RenderTests(unittest.TestCase):
         content, _ = render_ax(nodes)
         self.assertEqual(content.splitlines(), ["SpiceJet", "INR9,995"])
 
+    def test_a_browsers_own_date_field_is_one_numbered_field(self):
+        # Only its day, month and year parts were numbered, and typed text reached none of them.
+        nodes = [ax(1, "RootWebArea", "Fares", children=[2, 7], backend=1),
+                 ax(2, "Date", "Return date", parent=1, children=[3, 4, 5], backend=20),
+                 ax(3, "spinbutton", "Day", parent=2, backend=30, value="0"),
+                 ax(4, "spinbutton", "Month", parent=2, backend=40, value="0"),
+                 ax(5, "spinbutton", "Year", parent=2, backend=50, value="0"),
+                 ax(7, "InputTime", "Leave at", parent=1, backend=70)]
+        content, refs = render_ax(nodes)
+        self.assertEqual(content.splitlines(), ['[1] date "Return date"', '[2] time "Leave at"'])
+        self.assertEqual((refs[1]["backend"], refs[1]["role"]), (20, "date"))
+
+    def test_typed_dates_and_times_in_the_form_the_browsers_own_fields_take(self):
+        for kind, typed, value in (("date", "2031-03-14", "2031-03-14"), ("date", "14/03/2031", "2031-03-14"),
+                                   ("date", "03/14/2031", "2031-03-14"), ("date", "14.3.2031", "2031-03-14"),
+                                   ("date", "4/4/2031", "2031-04-04"), ("date", "03/04/2031", None),   # either way
+                                   ("date", "31/02/2031", None), ("date", "14 March", None),
+                                   ("time", "7:30 pm", "19:30"), ("time", "07:05", "07:05"), ("time", "25:00", None),
+                                   ("datetime-local", "14/03/2031 07:30", "2031-03-14T07:30"),
+                                   ("month", "03/2031", "2031-03"), ("week", "2031-W11", "2031-W11"),
+                                   ("time", "07:30:15", "07:30:15"), ("time", "07:30:00", "07:30"),
+                                   ("time", "07:30:99", None), ("time", "7:30:15 pm", "19:30:15"),
+                                   ("week", "2031-W53", None), ("week", "2032-W53", "2032-W53"),
+                                   ("week", "2031-W00", None)):
+            with self.subTest(kind=kind, typed=typed):
+                self.assertEqual(date_value(kind, typed), value)
+
+    def test_calendar_days_drawn_as_grid_cells_are_numbered(self):
+        # Day buttons given the grid cell role were read as text with no number, and the model guessed one.
+        nodes = [ax(1, "RootWebArea", "Trains", children=[2, 3], backend=1),
+                 ax(2, "button", "Next month", parent=1, backend=20),
+                 ax(3, "grid", parent=1, children=[11, 4, 7, 8, 10], backend=3),
+                 ax(11, "StaticText", "March 2031", parent=3),
+                 ax(4, "gridcell", "Choose Friday, March 14, 2031, from 25 EUR", parent=3, children=[5], backend=40,
+                    focusable=True),
+                 ax(5, "generic", parent=4, children=[6], backend=41),
+                 ax(6, "StaticText", "14", parent=5),
+                 ax(7, "gridcell", "Choose Saturday, March 1, 2031", parent=3, backend=70, focusable=True,
+                    disabled=True),
+                 # A cell that holds its own button: the button is the number to click.
+                 ax(8, "gridcell", "15", parent=3, children=[9], backend=80, focusable=True),
+                 ax(9, "button", "15", parent=8, backend=90),
+                 # A table's cell that is not focusable is text, as before.
+                 ax(10, "gridcell", "Fares from 25 EUR", parent=3, backend=100)]
+        content, refs = render_ax(nodes)
+        self.assertEqual(content.splitlines(), [
+            '[1] button "Next month"', "March 2031",
+            '[2] gridcell "Choose Friday, March 14, 2031, from 25 EUR"',
+            '[3] gridcell "Choose Saturday, March 1, 2031" disabled',
+            "15", '[4] button "15"', "Fares from 25 EUR"])
+        self.assertEqual(refs[2]["backend"], 40)
+
+    def test_a_calendars_week_row_keeps_a_number_for_each_day(self):
+        # A table row of plain cells is one line; a week of day cells that are the controls is not such a row.
+        nodes = [ax(1, "RootWebArea", "Trains", children=[2, 6], backend=1),
+                 ax(2, "grid", parent=1, children=[3], backend=2),
+                 ax(3, "row", parent=2, children=[4, 5], backend=3),
+                 ax(4, "gridcell", "Choose Friday, March 14, 2031", parent=3, backend=40, focusable=True),
+                 ax(5, "gridcell", "Choose Saturday, March 15, 2031", parent=3, backend=50, focusable=True),
+                 ax(6, "table", parent=1, children=[7], backend=6),
+                 ax(7, "row", parent=6, children=[8, 10], backend=7),
+                 ax(8, "cell", parent=7, children=[9], backend=8), ax(9, "StaticText", "Adult", parent=8),
+                 ax(10, "cell", parent=7, children=[11], backend=10), ax(11, "StaticText", "25 EUR", parent=10)]
+        lines = render_ax(nodes)[0].splitlines()
+        self.assertIn('[1] gridcell "Choose Friday, March 14, 2031"', lines)
+        self.assertIn('[2] gridcell "Choose Saturday, March 15, 2031"', lines)
+        self.assertTrue(any("Adult" in line and "25 EUR" in line for line in lines), lines)
+
     def test_numbers_stay_with_their_elements(self):
         numbers = {"next": 1, "ids": {}}
         render_ax(SHOP_AX, "https://shop.example/", numbers=numbers)
@@ -358,6 +529,83 @@ class RenderTests(unittest.TestCase):
         results = ["# Results"] + [f"[{n}] link \"Flight {n} from Bengaluru to Delhi\" -> /flight/{n}" for n in range(60)]
         self.assertIsNone(page_changes(before, results))          # a new page is sent whole
         self.assertIn("+ [7] option", page_changes(before + results, after + results))   # small news, big page
+
+    def fee_table(self):
+        """A data table as Chrome's accessibility tree has it (shaped after a recorded one: the header row in a
+        rowgroup, the body rows under an ignored node, each cell named by its text), then a list item after it."""
+        nodes = [ax(1, "RootWebArea", "Fees", children=[2], backend=1),
+                 ax(2, "main", parent=1, children=[3, 10, 60], backend=2),
+                 ax(3, "paragraph", parent=2, children=[4], backend=3),
+                 ax(4, "StaticText", "Club fees for the coming season are below.", parent=3),
+                 ax(10, "table", parent=2, children=[11, 20], backend=10),
+                 ax(11, "rowgroup", parent=10, children=[12], backend=11),
+                 ax(12, "row", parent=11, children=[13, 14, 15, 16], backend=12),
+                 ax(20, "none", parent=10, children=[21, 31], ignored=True, backend=20)]
+        heads = ["Membership", "Solo", "Family; Household", "Seniors"]
+        rows = [["Season 2025 rate", "$1,210", "$2,420", "$1,815"], ["Season 2026 rate", "$1,240", "$2,480", "$1,860"]]
+        for k, text in enumerate(heads):
+            nodes += [ax(13 + k, "columnheader", text, parent=12, children=[130 + k], backend=13 + k),
+                      ax(130 + k, "StaticText", text, parent=13 + k)]
+        for r, (row, cells) in enumerate(zip((21, 31), rows, strict=False)):
+            nodes.append(ax(row, "row", parent=20, children=[row + 1 + k for k in range(4)], backend=row))
+            for k, text in enumerate(cells):
+                nodes += [ax(row + 1 + k, "cell", text, parent=row, children=[500 + 10 * r + k], backend=row + 1 + k),
+                          ax(500 + 10 * r + k, "StaticText", text, parent=row + 1 + k)]
+        nodes += [ax(60, "list", parent=2, children=[61], backend=60),
+                  ax(61, "listitem", parent=60, children=[62, 63], backend=61, level=1),
+                  ax(62, "StaticText", "Late fees: ", parent=61),
+                  ax(63, "StaticText", "$45 for payments over 30 days late; $90 over 60 days.", parent=61)]
+        return nodes
+
+    def test_a_data_tables_row_is_one_line_its_cells_in_order(self):
+        content, refs = render_ax(self.fee_table())
+        self.assertEqual(content.splitlines(), [
+            "Club fees for the coming season are below.",
+            "Membership | Solo | Family; Household | Seniors",
+            "Season 2025 rate | $1,210 | $2,420 | $1,815",
+            "Season 2026 rate | $1,240 | $2,480 | $1,860",
+            "Late fees: $45 for payments over 30 days late; $90 over 60 days."])
+        self.assertEqual(refs, {})
+
+    def test_two_equal_rows_are_two_lines(self):
+        # Two charges of the same amount on the same day are two transactions, not one line said twice.
+        same = json.loads(json.dumps(self.fee_table()).replace("Season 2026 rate", "Season 2025 rate")
+                          .replace("$1,240", "$1,210").replace("$2,480", "$2,420").replace("$1,860", "$1,815"))
+        content, _ = render_ax(same)
+        self.assertEqual(content.splitlines().count("Season 2025 rate | $1,210 | $2,420 | $1,815"), 2)
+
+    def test_a_layout_table_and_rows_with_controls_keep_their_lines(self):
+        nodes = [ax(1, "RootWebArea", "Page", children=[2, 10, 20], backend=1),
+                 # A table only placing things: Chrome names its parts LayoutTable*, not table, row and cell.
+                 ax(2, "LayoutTable", parent=1, children=[3], backend=2),
+                 ax(3, "LayoutTableRow", parent=2, children=[4, 5], backend=3),
+                 ax(4, "LayoutTableCell", "Left side", parent=3, children=[6], backend=4),
+                 ax(5, "LayoutTableCell", "Right side", parent=3, children=[7], backend=5),
+                 ax(6, "StaticText", "Left side", parent=4), ax(7, "StaticText", "Right side", parent=5),
+                 # A row with a link in it: the link keeps its number and line.
+                 ax(10, "table", parent=1, children=[11], backend=10),
+                 ax(11, "row", parent=10, children=[12, 13], backend=11),
+                 ax(12, "cell", "Alpha", parent=11, children=[14], backend=12),
+                 ax(13, "cell", "alpha site", parent=11, children=[15], backend=13),
+                 ax(14, "StaticText", "Alpha", parent=12),
+                 ax(15, "link", "alpha site", parent=13, children=[16], backend=15, url="https://a.example/"),
+                 ax(16, "StaticText", "alpha site", parent=15),
+                 # An empty cell keeps its place.
+                 ax(20, "table", parent=1, children=[21], backend=20),
+                 ax(21, "row", parent=20, children=[22, 23, 24], backend=21),
+                 ax(22, "rowheader", "Entry", parent=21, children=[25], backend=22),
+                 ax(23, "cell", parent=21, backend=23),
+                 ax(24, "cell", "$3", parent=21, children=[26], backend=24),
+                 ax(25, "StaticText", "Entry", parent=22), ax(26, "StaticText", "$3", parent=24)]
+        content, refs = render_ax(nodes, "https://page.example/")
+        lines = content.splitlines()
+        self.assertEqual(lines[:2], ["Left side", "Right side"])
+        self.assertIn('[1] link "alpha site" -> https://a.example/', lines)
+        self.assertEqual(refs[1]["backend"], 15)
+        self.assertEqual(lines[-1], "Entry | – | $3")
+        # A row the page made clickable is numbered as a control instead.
+        clicked, _ = render_ax(nodes, "https://page.example/", clickable={21})
+        self.assertIn('[2] button "Entry $3"', clicked)
 
     def long_page(self):
         """A page with a long menu, then its main content (a heading and 80 paragraphs), then a button."""
@@ -614,6 +862,63 @@ class RenumberedTests(BrokerTestCase):
         with self.assertRaisesRegex(BrowserError, "take a new snapshot"):    # two would do: no guess
             self.broker._ref("T", 39)
 
+    def navigate(self, url):
+        self.broker._targets["S"] = "T"
+        self.broker._on_navigated({"frame": {"id": "T", "url": url}}, "S")
+
+    def unknown(self, number):
+        with self.assertRaises(BrowserError) as raised:
+            self.broker._ref("T", number)
+        self.assertTrue(str(raised.exception).startswith(f"Unknown element [{number}]"), raised.exception)
+        return str(raised.exception)
+
+    def test_a_number_of_a_page_the_tab_has_left_says_what_it_was_and_where(self):
+        # 15 of a day's 20 unknown numbers came from a page the tab had left: a listing's link clicked, then the
+        # next listing's number from the list; or a number read before another address was opened.
+        listing = "https://flats.example/flat/2"
+        self.broker._renumbered("T", {11: {"backend": 111, "role": "link", "name": "Flat on Elm Road",
+                                           "url": "https://flats.example/flat/1"},
+                                      12: {"backend": 112, "role": "link", "name": "Flat on Ash Lane",
+                                           "url": "javascript:;"},
+                                      13: {"backend": 113, "role": "button", "name": ""}}, self.PAGE)
+        self.navigate(listing)
+        self.page((31, "button", "Contact landlord"), url=listing)
+        said = self.unknown(11)
+        self.assertIn(f'it was link "Flat on Elm Road" on a page this tab has left ({self.PAGE})', said)
+        self.assertIn(f"the tab is on {listing} now", said)
+        self.assertIn("open that link: https://flats.example/flat/1", said)
+        self.assertNotIn("javascript", self.unknown(12))                 # a script is no link to open
+        self.assertIn("take a new snapshot", self.unknown(13))           # nothing to name it by
+        # A digit dropped from a number of this page is offered too.
+        self.page((31, "button", "Contact landlord"), (911, "button", "Save"), url=listing)
+        self.assertTrue(self.unknown(11).endswith("; or did you mean [911]?"))
+
+    def test_a_number_of_this_page_before_it_loaded_again_is_named_not_taken(self):
+        # The page loaded again (the same address opened twice): its year field is there under a new number. A
+        # new document is in another state, so the old number is not acted on; the model is told the new one.
+        self.page((11, "textbox", "Choose a year"), (12, "button", "Select"))
+        self.navigate(self.PAGE)
+        self.page((41, "textbox", "Choose a year"), (42, "button", "Select"), (43, "button", "Select"))
+        self.assertIn('it was textbox "Choose a year" before this page loaded again, which gave it a new number: '
+                      "it is [41] now", self.unknown(11))
+        self.assertIn("new numbers. Use the numbers of the page as it is now", self.unknown(12))
+
+    def test_a_number_gone_from_this_page_says_so(self):
+        # A dialog opened over the page and hid the button behind it; the model clicked the button's number.
+        self.page((11, "button", "Change search"), (12, "button", "Earlier"), (14, "button", "Book"))
+        self.page((12, "button", "Earlier"), (21, "button", "Close dialog"), (22, "button", "Book"),
+                  (23, "button", "Book"))
+        self.assertIn('button "Change search" is no longer on the page; the page changed since it was shown',
+                      self.unknown(11))
+        self.assertIn("more than one element has that name now: [22], [23]", self.unknown(14))
+
+    def test_a_number_no_page_here_has_shown_says_so(self):
+        # A step written ahead with [0] for an element it expected to appear, and a calendar day's number guessed.
+        self.broker._numbers["T"] = {"next": 50, "ids": {}}
+        self.page((41, "button", "Search"))
+        for number in (0, 50, 2150):
+            self.assertIn("no page in this tab has shown that number", self.unknown(number))
+
 
 class OwnTabsTests(BrokerTestCase):
     """Two tasks at once each have their own tabs: neither sees, acts on or closes the other's."""
@@ -663,6 +968,40 @@ class OwnTabsTests(BrokerTestCase):
         current_run.reset(b)
         # A page picture is of the task's own tab, whoever asks.
         self.assertEqual((await self.broker.peek(scope="app:a"))[1], "https://fares.example/")
+
+    async def test_the_screen_shows_the_tab_being_worked_in(self):
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        mode.start()
+        self.addCleanup(mode.stop)
+        a = self.as_task("app:a")
+        await self.broker.open("https://fares.example/")
+        browser, tab_a = self.launcher.browser, self.broker._active
+        fronts = lambda: [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+        await self.broker.snapshot()
+        await self.broker.snapshot()
+        current_run.reset(a)
+        # On the computer the tab comes to the front before every action: the owner (or the app showing another
+        # conversation) may have raised another window since, unseen by the broker.
+        self.assertEqual(fronts(), [tab_a] * 3)
+        b = self.as_task("app:b")
+        await self.broker.open("https://shop.example/")
+        tab_b = self.broker._active
+        current_run.reset(b)
+        self.assertEqual(fronts()[-1], tab_b)
+        # On the Mac only when the tab changes, so the owner's own windows keep their focus; showing another
+        # conversation's tab counts as a change.
+        mode.stop()
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="mac")
+        mode.start()
+        b = self.as_task("app:b")
+        await self.broker.snapshot()
+        self.assertEqual(len(fronts()), 4)
+        self.assertTrue((await self.broker.focus_info("app:a"))["shown"])
+        await self.broker.snapshot()
+        current_run.reset(b)
+        mode.stop()
+        self.assertEqual(fronts()[-1], tab_b)
+        self.assertEqual(len(fronts()), 5)
 
     async def test_two_tasks_on_one_site_do_not_step_at_the_same_moment(self):
         from coderunner.browser import broker as broker_module
@@ -952,6 +1291,258 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertNotIn("picked", result)
         self.assertEqual([e for e in self.audit.tail() if e["event"] == "browser.click"], [])
 
+    def calendar(self, browser, opened):
+        """The shop page with a calendar under the search field (opened) or without it."""
+        days = [ax(300 + day, "button", f"Friday, {day} March 2031" if day == 14 else f"{day} March 2031",
+                   parent=60, backend=3000 + day) for day in range(1, 32)]
+        # A close button and other settings come first in some pickers, the month buttons next to the days.
+        extras = [ax(70 + k, "button", label, parent=60, backend=700 + k)
+                  for k, label in enumerate(["Close picker", "Close", "Show holidays", "Country", "Add region"])]
+        picker = [ax(60, "dialog", "Departure", parent=2,
+                     children=[70, 71, 72, 73, 74, 61, 62, 63] + [300 + d for d in range(1, 32)], backend=600)] + extras + [
+                  ax(61, "button", "Previous month", parent=60, backend=610, disabled=True),
+                  ax(62, "StaticText", "March 2031", parent=60),
+                  ax(63, "button", "Next month", parent=60, backend=630)] + days
+        root = dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + (["60"] if opened else []))
+        browser.ax = SHOP_AX[:1] + [root] + SHOP_AX[2:] + (picker if opened else [])
+
+    async def test_typing_into_a_read_only_date_field_clicks_it_and_names_the_calendar(self):
+        # Travel sites' date fields are read-only inputs that open a calendar when clicked: typed into, all 13
+        # in a day's runs failed, and the note sent the model to other text fields.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "readonly", "", "name", "out"]}
+        handle = browser.handle
+
+        def clicked(method, params, sid):
+            if method == "Input.dispatchMouseEvent" and params["type"] == "mousePressed":
+                self.calendar(browser, opened=True)
+            return handle(method, params, sid)
+        browser.handle = clicked
+        result = await self.broker.type(self.ref("Search"), "14/03/2031", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(browser.sent("Input.insertText"), [])            # nothing typed into it
+        self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 1)
+        first, last, later = self.ref("1 March 2031"), self.ref("31 March 2031"), self.ref("Next month")
+        note = result["note"]
+        self.assertIn('[2] textbox "Search" takes no typing (it is read-only), so it was clicked', note)
+        self.assertIn("calendar showing March 2031", note)
+        self.assertIn(f"days are [{first}] to [{last}]", note)
+        self.assertIn(f'[{later}] button "Next month"', note)
+        self.assertNotIn("Close picker", note)                         # the farthest of seven is left out
+        self.assertIn(f'[{later}] button "Next month"', result.get("changes", "") + result.get("content", ""))
+        self.assertNotIn("picked", result)                              # a day is the model's to choose
+        self.assertTrue(result["untyped"])                              # a batch's later steps wait for it
+        typed = [e for e in self.audit.tail() if e["event"] == "browser.type"][-1]
+        self.assertTrue(typed["ok"])
+        self.assertIn("Search", typed["clicked"])
+
+    async def test_a_read_only_field_whose_calendar_was_open_is_clicked_open_again(self):
+        # The model clicked the field (the calendar opened), then typed into it: the click that typing makes
+        # closes the calendar, so it is clicked once more.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "readonly", ""]}
+        self.calendar(browser, opened=True)
+        await self.broker.snapshot()
+        handle, state = browser.handle, {"open": True}
+
+        def clicked(method, params, sid):
+            if method == "Input.dispatchMouseEvent" and params["type"] == "mousePressed":
+                state["open"] = not state["open"]
+                self.calendar(browser, opened=state["open"])
+            return handle(method, params, sid)
+        browser.handle = clicked
+        result = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(state["open"])
+        self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 2)
+        self.assertIn("calendar showing March 2031", result["note"])
+        # Marked open by the page itself: not clicked shut, the model is told to choose in it.
+        browser.nodes[109]["attributes"] += ["aria-expanded", "true"]
+        refused = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertIn("what it opens is open", refused["error"])
+        self.assertEqual(len([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]), 2)
+
+    async def test_a_calendars_days_are_its_day_buttons_not_a_list_of_hours(self):
+        # A departure-time list ("04", "05", ...) opened with a travel site's calendar was counted among its days.
+        hours = {n: {"role": "option", "name": f"{n:02d}"} for n in range(1, 25)}
+        days = {100 + n: {"role": "gridcell", "name": f"Choose Friday, May {n}, 2031"} for n in range(1, 8)}
+        self.assertEqual(BrowserBroker._days(hours), [])
+        self.assertEqual(BrowserBroker._days({**days, **hours}), list(range(101, 108)))
+        self.assertEqual(BrowserBroker._days({n: {"role": "button", "name": f"Gate {n}"} for n in range(1, 4)}), [])
+
+    async def test_a_read_only_field_that_opens_nothing_says_so(self):
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "text", "aria-readonly", "true"]}
+        result = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertTrue(result["ok"], result)
+        self.assertIn("nothing new appeared", result["note"])
+        self.assertEqual(browser.sent("Input.insertText"), [])
+
+    async def test_a_browsers_own_date_field_is_set_to_the_typed_date(self):
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", "date", "min", "2031-01-01"]}
+        handle, set_to = browser.handle, []
+
+        def page(method, params, sid):
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == DATE_FIELD_JS:
+                set_to.append(params["arguments"][0]["value"])
+                return {"result": {"value": {"ok": True, "value": set_to[-1], "valid": True}}}
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == FIELD_NOW_JS:
+                return {"result": {"value": {"connected": True, "value": set_to[-1], "focused": False}}}
+            return handle(method, params, sid)
+        browser.handle = page
+        result = await self.broker.type(self.ref("Search"), "14/03/2031")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(set_to, ["2031-03-14"])
+        self.assertEqual(browser.sent("Input.insertText"), [])
+        self.assertIn("now holds 2031-03-14", result["note"])
+        self.assertEqual(self.asked, [])                                  # checked as typing is: allowed here
+        either = await self.broker.type(self.ref("Search"), "03/04/2031")       # March 4 or April 3: asked
+        self.assertIn("is a date field: type it as 2031-03-14 (year-month-day)", either["error"])
+        self.assertEqual(set_to, ["2031-03-14"])
+
+    def native_date(self, browser, kind="date", reset=None, navigate=False, connected=True, focusable=True):
+        """The shop's search field as a browser's own date field. reset "now" empties it in its change handler,
+        "later" a moment after (a reactive form drawing itself again); navigate opens another page from it."""
+        browser.nodes[109] = {"nodeName": "INPUT", "attributes": ["type", kind]}
+        handle, field = browser.handle, {"value": "", "set": [], "reads": 0}
+
+        def page(method, params, sid):
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == DATE_FIELD_JS:
+                field["set"].append(params["arguments"][0]["value"])
+                field["value"] = field["set"][-1]
+                if reset == "now":
+                    field["value"] = ""
+                    return {"result": {"value": {"ok": False, "taken": True, "value": ""}}}
+                if reset == "later":
+                    field["value"] = ""
+                if navigate:
+                    browser.pages[sid[2:]] = {"url": "https://shop.example/results", "title": "Results"}
+                    browser.emit("Page.frameNavigated", {"frame": {"id": sid[2:], "url": "https://shop.example/results",
+                                                                   "loaderId": "LD"}}, sid)
+                    browser.emit("Page.lifecycleEvent", {"frameId": sid[2:], "loaderId": "LD", "name": "load"}, sid)
+                return {"result": {"value": {"ok": True, "taken": True, "value": field["set"][-1], "valid": True}}}
+            if method == "Runtime.callFunctionOn" and params["functionDeclaration"] == FIELD_NOW_JS:
+                field["reads"] += 1
+                return {"result": {"value": {"connected": connected, "value": field["value"],
+                                             "focused": focusable and browser.focused == 109}}}
+            return handle(method, params, sid)
+        browser.handle = page
+        return field
+
+    def enters(self, browser):
+        return [p for p in browser.sent("Input.dispatchKeyEvent") if p["key"] == "Enter" and p["type"] != "keyUp"]
+
+    async def test_a_date_field_the_page_resets_is_reported_and_not_set_again(self):
+        # A reactive form cleared the date after it was set, and the step still said the field held it.
+        for reset in ("now", "later"):
+            with self.subTest(reset=reset):
+                browser, _ = await self.load_shop()
+                field = self.native_date(browser, reset=reset)
+                result = await self.broker.type(self.ref("Search"), "14/03/2031", submit=True)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("took 2031-03-14, but the page emptied it again; it was not set again", result["error"])
+                self.assertEqual(field["set"], ["2031-03-14"])                  # not repeated
+                self.assertEqual(self.enters(browser), [])                      # nor sent with Enter
+
+    async def test_a_date_field_whose_page_moves_on_is_no_reset(self):
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser, navigate=True)
+        result = await self.broker.type(self.ref("Search"), "2031-03-14")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["navigated"])
+        self.assertIn("set to 2031-03-14, and the page moved on", result["note"])
+        self.assertEqual(field["reads"], 0)                 # the old document is gone: nothing there to read back
+
+    async def test_a_date_field_drawn_again_is_not_claimed_as_set(self):
+        browser, _ = await self.load_shop()
+        self.native_date(browser, connected=False)
+        result = await self.broker.type(self.ref("Search"), "2031-03-14")
+        self.assertTrue(result["ok"], result)
+        self.assertIn("the page drew it again; take a snapshot to see whether it still holds it", result["note"])
+        self.assertNotIn("now holds", result["note"])
+
+    async def test_a_date_field_with_submit_presses_enter_in_that_field(self):
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser)
+        browser.focused = 108                                   # something else had the focus
+        result = await self.broker.type(self.ref("Search"), "14/03/2031", submit=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(field["set"], ["2031-03-14"])
+        self.assertEqual(browser.sent("DOM.focus")[-1]["backendNodeId"], 109)
+        self.assertEqual(len(self.enters(browser)), 1)
+        self.assertIn("Enter was pressed in it", result["note"])
+        # A field that does not keep the focus gets no Enter: it would go to whatever has it.
+        browser, _ = await self.load_shop()
+        self.native_date(browser, focusable=False)
+        before = len(self.enters(browser))
+        result = await self.broker.type(self.ref("Search"), "14/03/2031", submit=True)
+        self.assertIn("holds 2031-03-14, but Enter was not pressed", result["error"])
+        self.assertEqual(len(self.enters(browser)), before)
+
+    async def test_a_date_field_focused_from_a_screenshot_gets_no_enter(self):
+        # The visual drivers ask for Enter by default (Fara's press_enter) or with a line's end: a date set
+        # through the focused field is set and read back, and never sent with Enter.
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser)
+        browser.focused = 109
+        result = await self.broker.type_focused("14/03/2031", submit=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(field["set"], ["2031-03-14"])
+        self.assertGreater(field["reads"], 0)                       # read back all the same
+        self.assertEqual(self.enters(browser), [])
+        self.assertIn("The field now holds 2031-03-14.", result["note"])
+        self.assertIn("Enter was not pressed in a date field", result["note"])
+        self.assertNotIn("_no_pick", result)
+
+    async def test_a_date_or_time_that_does_not_exist_leaves_the_field_alone(self):
+        for kind, typed, said in (("time", "07:30:99", "type it as 07:30"), ("week", "2031-W53", "type it as 2031-W11"),
+                                  ("date", "31/02/2031", "type it as 2031-03-14")):
+            with self.subTest(typed=typed):
+                browser, _ = await self.load_shop()
+                field = self.native_date(browser, kind=kind)
+                result = await self.broker.type(self.ref("Search"), typed)
+                self.assertIn(said, result["error"])
+                self.assertEqual(field["set"], [])                              # never set, so never emptied
+        browser, _ = await self.load_shop()
+        field = self.native_date(browser, kind="time")
+        self.assertTrue((await self.broker.type(self.ref("Search"), "07:30:15"))["ok"])
+        self.assertEqual(field["set"], ["07:30:15"])                            # its seconds kept
+
+    async def test_a_date_typed_beside_a_matching_suggestion_does_not_pick_it(self):
+        # A fare offered for that day matched the typed date and was clicked as if it were a suggestion.
+        browser, _ = await self.load_shop()
+        offer = [ax(40, "listbox", "Fares", parent=2, children=[41], backend=140),
+                 ax(41, "option", "2031-03-14 Premium flexible fare", parent=40, backend=141)]
+        browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] + SHOP_AX[2:] + offer
+        await self.broker.snapshot()
+        self.native_date(browser)
+        result = await self.broker.type(self.ref("Search"), "2031-03-14", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("picked", result)
+        self.assertNotIn("_no_pick", result)
+        self.assertEqual([e for e in self.audit.tail() if e["event"] == "browser.click"], [])
+
+    async def test_a_dropdown_list_is_not_submitted(self):
+        # Enter on a dropdown opens its list: refused before an option is chosen.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "SELECT", "attributes": ["name", "day"]}
+        browser.options[109] = ["14 (Fri)", "15 (Sat)"]
+        result = await self.broker.type(self.ref("Search"), "15", submit=True)
+        self.assertIn("is a dropdown list: choose \"15\" without submit", result["error"])
+        self.assertEqual(browser.selected, {})
+
+    async def test_typing_into_a_dropdown_list_chooses_the_option(self):
+        # A day list typed "15" into failed as "did not go into"; a person's keys choose the option.
+        browser, _ = await self.load_shop()
+        browser.nodes[109] = {"nodeName": "SELECT", "attributes": ["name", "day"]}
+        browser.options[109] = ["14 (Fri)", "15 (Sat)", "16 (Sun)"]
+        result = await self.broker.type(self.ref("Search"), "15", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["selected"], browser.selected[109]), ("15 (Sat)", "15 (Sat)"))
+        self.assertEqual(browser.sent("Input.insertText"), [])
+        self.assertIn("choose an option in", self.judge.states[-1])        # checked as choosing is
+
     async def test_type_and_submit(self):
         browser, _ = await self.load_shop()
         result = await self.broker.type(2, "sourdough", submit=True)
@@ -1124,6 +1715,87 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Later lines", await tools["browser_snapshot"].handler({"more": True}, ctx))
         await tools["browser_snapshot"].handler({"start": "Price", "more": True}, ctx)
         self.assertEqual(asked, [{"more": True}, {"start": "Price"}])        # start= says where, more is left out
+
+    async def test_a_batch_waits_after_a_date_field_that_opened_a_calendar(self):
+        # A batch typed a date and clicked Search: with the date field clicked open instead of typed into, the
+        # search would run without the date, so the steps after it are left for the model.
+        from coderunner.agent.tools import browser_tools
+        clicked = []
+
+        class Broker:
+            async def type(self, ref, text, submit=False, pick=True, tainted=False):
+                return {"ok": True, "untyped": True, "url": "https://coach.example/", "navigated": False,
+                        "note": '[4] textbox "Departure" takes no typing (it is read-only), so it was clicked',
+                        "changes": '+ [9] button "14 March 2031"'}
+
+            async def click(self, ref, tainted=False):
+                clicked.append(ref)
+                return {"ok": True, "url": "https://coach.example/results", "navigated": True, "content": "Results"}
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
+        said = await tools["browser_batch"].handler({"steps": [{"action": "type", "ref": 4, "text": "14/03/2031"},
+                                                               {"action": "click", "ref": 7}]}, ctx)
+        self.assertEqual(clicked, [])
+        self.assertIn('+ [9] button "14 March 2031"', said)
+        self.assertIn("Step 2 (click [7]): not done: the text did not go in", said)
+        self.assertIn("Step 1 opened a picker instead of taking the text", said)
+        self.assertNotIn("untyped", said)
+        # A call sent after the batch in the same reply waits too (the agent loop stops at an error), and the
+        # step is kept as the click it was: no typed text, no Enter.
+        self.assertTrue(said.startswith("Error: the text did not go in"), said)
+        self.assertEqual([(e["action"], "text" in e, "submit" in e) for e in ctx.trail], [("click", False, False)])
+        # As the batch's last step it still holds back what comes after the batch.
+        said = await tools["browser_batch"].handler({"steps": [{"action": "type", "ref": 4, "text": "14/03/2031"}]},
+                                                    SimpleNamespace(tainted=False))
+        self.assertTrue(said.startswith("Error: the text did not go in"), said)
+        self.assertIn('+ [9] button "14 March 2031"', said)
+
+    async def test_a_date_field_typed_into_on_its_own_that_opened_a_calendar_stops_the_reply(self):
+        # Sent as its own call beside a Search click, the result hid that the date did not go in: the Search ran.
+        from coderunner.agent.tools import browser_tools
+
+        class Broker:
+            untyped = True
+
+            async def type(self, ref, text, submit=False, pick=True, tainted=False):
+                if not self.untyped:
+                    return {"ok": True, "url": "https://coach.example/", "navigated": False, "changes": "+ typed"}
+                return {"ok": True, "untyped": True, "url": "https://coach.example/", "navigated": False,
+                        "note": '[4] textbox "Departure" takes no typing (it is read-only), so it was clicked',
+                        "changes": '+ [9] button "14 March 2031"'}
+        broker = Broker()
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
+        said = await tools["browser_type"].handler({"ref": 4, "text": "14/03/2031", "submit": True}, ctx)
+        self.assertTrue(said.startswith("Error: the text did not go in"), said)      # the loop skips what follows
+        self.assertIn('+ [9] button "14 March 2031"', said)                         # the calendar, for next time
+        self.assertIn("takes no typing (it is read-only), so it was clicked", said)
+        self.assertNotIn("untyped", said)
+        self.assertEqual([(e["action"], "text" in e, "submit" in e) for e in ctx.trail], [("click", False, False)])
+        broker.untyped = False                                                      # typed: as before
+        said = await tools["browser_type"].handler({"ref": 4, "text": "Riverton"}, ctx)
+        self.assertFalse(said.startswith("Error"), said)
+        self.assertEqual((ctx.trail[-1]["action"], ctx.trail[-1]["text"]), ("type", "Riverton"))
+
+    async def test_opening_a_page_says_it_replaces_the_one_in_the_tab(self):
+        # It navigates the tab the task is on; told "a new tab", the model opened two pages in one turn and used
+        # the first one's numbers on the second.
+        from coderunner.agent.tools import browser_tools
+        opened = []
+
+        class Broker:
+            async def navigate(self, url, tainted=False):
+                opened.append(url)
+                return {"ok": True, "url": url, "title": "Page", "content": '[1] button "Go"'}
+
+            async def items(self, **options):
+                return {"ok": True, "total": 0}
+        tools = {tool.name: tool for tool in browser_tools(SimpleNamespace(browser=Broker(), vision=False, driver=None))}
+        self.assertIn("current tab", tools["browser_open"].description)
+        self.assertIn("its element numbers with it", tools["browser_open"].description)
+        self.assertNotIn("new tab", tools["browser_open"].description)
+        await tools["browser_open"].handler({"url": "https://a.example/"}, SimpleNamespace(tainted=False))
+        self.assertEqual(opened, ["https://a.example/"])            # navigate: the same tab, not a new one
 
 
     async def test_a_site_address_that_is_not_there_opens_the_home_page_and_names_its_search_box(self):
@@ -1351,6 +2023,132 @@ class OwnerTurnTests(BrokerTestCase):
         result = await asyncio.wait_for(self.broker.handoff("Type the CAPTCHA, then click Go."), 2)
         self.assertTrue(result["completed"])
         self.assertNotIn("paused", self.kinds_said())
+
+    def on_the_computer(self):
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def fronts(self):
+        return [sid for name, _, sid in self.launcher.browser.calls if name == "Page.bringToFront"]
+
+    def owner_opens_another_tab(self, browser):
+        """The owner, in control, opens another tab and leaves it in front; the task's own page changed too."""
+        browser.pages["P9"] = {"url": "https://mail.example/", "title": "Mail"}
+        browser.pages["P1"] = {"url": "https://shop.example/account", "title": "Your account"}
+        browser.ax = [ax(1, "RootWebArea", "Account", children=[2], backend=1),
+                      ax(2, "button", "Buy now", parent=1, backend=211)]
+
+    async def test_the_owner_taking_control_during_a_check_stops_the_step_and_its_raise(self):
+        self.on_the_computer()
+        browser, _ = await self.load_shop()
+        buy = self.ref("Buy now")
+        at_takeover = []
+
+        class TakingJudge:
+            async def commits(judge, state):
+                self.broker.set_owner_control(True)     # "Take control" while the judge is asked
+                at_takeover.append(len(self.fronts()))
+                return False
+        self.broker.decider = TakingJudge()
+        result = await asyncio.wait_for(self.broker.click(buy), 2)
+        # Back to the task at once: not waited for inside the step, and the prepared click is not taken.
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["owner_control"])
+        self.assertEqual(result["error"], broker_module.OWNER_TOOK)
+        self.assertFalse([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"])
+        # The task's tab is not brought back over what the owner has in front.
+        self.assertEqual(len(self.fronts()), at_takeover[0])
+        self.assertEqual(self.audited("browser.owner_took")[0]["action"], "click")
+        # The owner works in another tab and hands back before the task's next step: that step reads the page
+        # as they left it, and the element number read before their turn reaches nothing.
+        self.owner_opens_another_tab(browser)
+        self.broker.set_owner_control(False)
+        again = await asyncio.wait_for(self.broker.click(buy), 2)
+        self.assertTrue(again["handed_back"])
+        self.assertEqual(again["note"], broker_module.HANDED_BACK)
+        self.assertEqual(again["url"], "https://shop.example/account")
+        self.assertFalse([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"])
+        self.assertNotIn(buy, self.broker._refs[self.broker._active])
+        # Handed back, the task's tab comes to the front again for its steps; a turn is caught up on only once.
+        self.assertEqual(self.fronts()[-1], "S-P1")
+        self.assertNotIn(broker_module.HANDED_BACK_READ, (await self.broker.snapshot()).get("note", ""))
+
+    async def test_the_owner_taking_control_during_autocomplete_skips_the_suggestion(self):
+        self.on_the_computer()
+        browser, _ = await self.load_shop()
+        handle, at_takeover = browser.handle, []
+        suggestions = [ax(40, "listbox", "Going to suggestions", parent=2, children=[41], backend=140),
+                       ax(41, "option", "Delhi (DEL) · Indira Gandhi International", parent=40, backend=141)]
+
+        def takeover():
+            # Suggestions fetched as you type arrive just as the owner takes the screen.
+            self.broker.set_owner_control(True)
+            at_takeover.append(len(self.fronts()))
+            browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] \
+                + SHOP_AX[2:] + suggestions
+
+        def typed(method, params, sid):
+            if method == "Input.insertText":
+                asyncio.get_running_loop().call_later(0.25, takeover)
+            return handle(method, params, sid)
+        browser.handle = typed
+        result = await asyncio.wait_for(self.broker.type(2, "delhi", pick=True), 3)
+        self.assertEqual(browser.sent("Input.insertText"), [{"text": "delhi"}])
+        self.assertNotIn("picked", result)
+        self.assertTrue(result["owner_control"])
+        self.assertEqual(result["note"], broker_module.OWNER_TOOK_PICK)
+        self.assertEqual([e for e in self.audit.tail() if e["event"] == "browser.click"], [])
+        self.assertEqual(len(self.fronts()), at_takeover[0])     # no refresh raised the tab over the owner's
+        self.owner_opens_another_tab(browser)
+        self.broker.set_owner_control(False)
+        again = await asyncio.wait_for(self.broker.type(2, "delhi", pick=True), 3)
+        self.assertTrue(again["handed_back"])
+        self.assertEqual(again["url"], "https://shop.example/account")
+        self.assertEqual(browser.sent("Input.insertText"), [{"text": "delhi"}])
+
+    async def test_the_owner_taking_control_before_a_suggestion_is_clicked_skips_it(self):
+        self.on_the_computer()
+        browser, _ = await self.load_shop()
+        handle = browser.handle
+        suggestions = [ax(40, "listbox", "Going to suggestions", parent=2, children=[41], backend=140),
+                       ax(41, "option", "Delhi (DEL) · Indira Gandhi International", parent=40, backend=141)]
+
+        def typed(method, params, sid):
+            if method == "Input.insertText":
+                browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] \
+                    + SHOP_AX[2:] + suggestions
+            return handle(method, params, sid)
+        browser.handle = typed
+        at_takeover = []
+
+        class TakingJudge:
+            async def commits(judge, state):
+                if "Indira Gandhi" in state and not at_takeover:     # the check of the suggestion's click
+                    self.broker.set_owner_control(True)
+                    at_takeover.append(len(self.fronts()))
+                return False
+        self.broker.decider = TakingJudge()
+        result = await asyncio.wait_for(self.broker.type(2, "delhi", pick=True), 2)
+        self.assertNotIn("picked", result)
+        self.assertTrue(result["owner_control"])
+        self.assertEqual(result["note"], broker_module.OWNER_TOOK_PICK)
+        self.assertFalse([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"])
+        self.assertEqual(len(self.fronts()), at_takeover[0])
+
+    async def test_the_owners_own_steps_and_hand_offs_still_bring_the_tab_forward(self):
+        self.on_the_computer()
+        await self.load_shop()
+        self.broker.set_owner_control(True)
+        self.answers["browser.handoff"] = True
+        before = len(self.fronts())
+        result = await asyncio.wait_for(self.broker.handoff("Type the CAPTCHA, then click Go."), 2)
+        self.assertTrue(result["completed"])
+        self.assertEqual(len(self.fronts()), before + 1)
+        current_run.reset(self.run_token)
+        self.run_token = current_run.set(None)
+        self.assertTrue((await asyncio.wait_for(self.broker.snapshot(), 2))["ok"])   # the owner's own step
+        self.assertEqual(len(self.fronts()), before + 2)
 
     async def test_a_handoff_counts_as_done_when_the_captcha_is_gone(self):
         browser, _ = await self.load_shop()
@@ -1725,6 +2523,58 @@ class NavigationGuardTests(BrokerTestCase):
         self.assertTrue((await self.broker.navigate("http://127.0.0.1:9000/"))["ok"])
 
 
+class OwnServerTests(BrokerTestCase):
+    """On the sandbox's own desktop (computer mode) the assistant may open a server it runs there: in that one tab,
+    on that one origin, once the owner's rules allowed it, and only while the tab stays there."""
+    rules = [{"kind": "browser.navigate", "target": "*", "decision": "ask"}]
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        computer = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        computer.start()
+        self.addCleanup(computer.stop)
+
+    async def requests(self, *asked):
+        browser = self.launcher.browser
+        before = len(browser.sent("Fetch.failRequest"))
+        for request_id, url, frame in asked:
+            browser.emit("Fetch.requestPaused", {"requestId": request_id, "request": {"url": url},
+                                                 "frameId": frame, "resourceType": "Document"})
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        return sorted(p["requestId"] for p in browser.sent("Fetch.failRequest")[before:])
+
+    async def test_a_denied_navigation_leaves_no_way_in(self):
+        result = await self.broker.open("http://127.0.0.1:8765/")
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.broker._built, {})
+        self.answers["browser.navigate"] = True
+        await self.broker.open("https://shop.example/")
+        tab = self.broker._active
+        self.assertEqual(await self.requests(("1", "http://127.0.0.1:8765/", tab)), ["1"])
+
+    async def test_only_the_tab_it_opened_in_reaches_that_origin_while_it_stays_there(self):
+        self.answers["browser.navigate"] = True
+        self.assertTrue((await self.broker.open("http://127.0.0.1:8765/doom.html"))["ok"])
+        game = self.broker._active
+        await self.broker.open("https://shop.example/")
+        shop = self.broker._active
+        self.assertEqual(await self.requests(("same", "http://127.0.0.1:8765/level2.html", game),
+                                             ("other-tab", "http://127.0.0.1:8765/level2.html", shop),
+                                             ("https", "https://127.0.0.1:8765/", game),
+                                             ("port", "http://127.0.0.1:9000/", game),
+                                             ("frame", "http://127.0.0.1:8765/level2.html", "SUBFRAME")),
+                         ["frame", "https", "other-tab", "port"])
+        # A page that leads elsewhere takes the tab off its server: coming back is asked for again.
+        self.launcher.browser.emit("Page.frameNavigated", {"frame": {"id": game, "url": "https://elsewhere.example/"}},
+                                   "S-" + game)
+        self.assertEqual(await self.requests(("back", "http://127.0.0.1:8765/", game)), ["back"])
+        self.assertTrue((await self.broker.navigate("http://127.0.0.1:8765/", tab=self.broker._tab_id(game)))["ok"])
+        self.assertEqual(self.broker._built, {game: "http://127.0.0.1:8765"})
+        await self.broker.close_tab(self.broker._tab_id(game))
+        self.assertEqual(self.broker._built, {})
+
+
 class MessagingClientTests(BrokerTestCase):
     browser_config = {"allow": ["web.whatsapp.com", "app.slack.com"]}
     rules = [{"kind": "browser.interact", "target": "*", "decision": "allow"}]
@@ -1810,6 +2660,49 @@ overflow-y: scroll; } #list div { height: 40px; } #name { position: absolute; le
 <div id="price" style="position: absolute; left: 400px; top: 270px"></div>
 <div id="out"></div><div id="tall"></div></body></html>""")
 
+# A coach company's search form (made up) with the date controls travel sites use: a read-only date field that
+# opens a calendar of day buttons when clicked, a day list, the browser's own date field, and calendar days that
+# are buttons given the grid cell role.
+DATES = b"""<!doctype html><html><head><title>Coach fares</title><style>
+.cal{display:none;border:1px solid}.cal.open{display:block}</style></head><body>
+<h1>Coach fares</h1>
+<label>From <input id="from" aria-label="From" value="Riverton"></label>
+<input id="dep" aria-label="Departure date" readonly placeholder="Departure date">
+<div class="cal" id="cal"><button id="prev" disabled>Previous month</button> <span id="month"></span>
+<button id="next">Next month</button><div id="days"></div></div>
+<select id="day" aria-label="Day"><option>14 Fri</option><option>15 Sat</option><option>16 Sun</option></select>
+<input type="date" id="ret" aria-label="Return date">
+<div role="grid" aria-label="April 2031"><div role="row" id="week"></div></div>
+<p id="out"></p>
+<script>
+const dep = document.getElementById('dep'), cal = document.getElementById('cal'), out = document.getElementById('out');
+const names = ['January', 'February', 'March', 'April'];
+let month = 2;
+function draw() {
+  document.getElementById('month').textContent = names[month] + ' 2031';
+  const days = document.getElementById('days');
+  days.innerHTML = '';
+  for (let d = 1; d <= 31; d++) {
+    const b = document.createElement('button');
+    b.textContent = d;
+    b.setAttribute('aria-label', d + ' ' + names[month] + ' 2031');
+    b.onclick = () => { dep.value = d + '/' + (month + 1) + '/2031'; cal.classList.remove('open'); };
+    days.appendChild(b);
+  }
+}
+dep.addEventListener('click', () => { cal.classList.toggle('open'); draw(); });
+document.getElementById('next').onclick = () => { month++; draw(); };
+for (let d = 1; d <= 7; d++) {
+  const b = document.createElement('button');
+  b.setAttribute('role', 'gridcell'); b.tabIndex = -1; b.textContent = d;
+  b.setAttribute('aria-label', 'Choose Tuesday, April ' + d + ', 2031');
+  b.onclick = () => { out.textContent = 'picked April ' + d; };
+  document.getElementById('week').appendChild(b);
+}
+document.getElementById('ret').addEventListener('change', (e) => { out.textContent = 'return ' + e.target.value; });
+document.getElementById('day').addEventListener('change', (e) => { out.textContent = 'day ' + e.target.value; });
+</script></body></html>"""
+
 # A shop page: a short menu, five product cards and a footer. The cards are the page's main list.
 LISTING = (b"""<!doctype html><html><head><title>Chargers</title></head><body>
 <nav><a href="/">Home</a><a href="/deals">Deals</a><a href="/help">Help</a><a href="/cart">Cart</a></nav>
@@ -1818,6 +2711,34 @@ LISTING = (b"""<!doctype html><html><head><title>Chargers</title></head><body>
                                      for n in range(1, 6)) + b"""</div>
 <footer><ul><li>About our company and team</li><li>Careers at the shop today</li><li>Press and media enquiries</li></ul></footer>
 </body></html>""")
+
+
+# A search engine's results, cut down from a captured Bing page (names and addresses made up, each address
+# re-encoded in Bing's redirect): a site link and a title link per result, both through /ck/a, and a result
+# whose thumbnail (a link into the engine's image search) comes before its title.
+def _bing(address: str) -> str:
+    code = base64.urlsafe_b64encode(address.encode()).decode().rstrip("=")
+    return ("https://www.bing.com/ck/a?!&amp;&amp;p=5f2a9c0e7b14d3a6c8e1f09b2d47a5c3e6f8b1d04a9c2e7f5b3d8a1c6e0f4b29&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=1a2b3c4d-0000-4e5f-8a9b-0c1d2e3f4a5b"
+            f"&amp;u=a1{code}&amp;ntb=1")
+
+
+RADAR = "https://www.radar-one.example/en/maps/weather-radar/31337"
+TIDES = "https://tide-notes.example/data/all/coast/2026-tide-tables/"
+RESULTS = ("""<!doctype html><html><head><title>weather radar - Search</title></head><body>
+<header><a href="https://www.bing.com/?FORM=Z9FD1">Back to search</a><input type="search" value="weather radar"></header>
+<main><ol id="b_results">""" + "".join(f"""<li class="b_algo">{thumb}
+<div class="b_tpcn"><a class="tilk" aria-label="{site}" tabindex="-1" href="{_bing(address)}"><div class="tptt">{site}</div>
+<cite>https://{site} › maps</cite></a></div>
+<h2><a href="{_bing(address)}">{title}</a></h2>
+<div class="b_caption"><p>{caption}</p></div></li>""" for site, address, title, caption, thumb in (
+    ("radar-one.example", RADAR, "Weather Radar | Radar One", "Track storms with a live radar map.", ""),
+    ("rain-maps.example", "https://rain-maps.example/", "Rain Maps", "Free 4-day radar: rain and thunderstorms.", ""),
+    ("tide-notes.example", TIDES, "2026 Tide Tables for the Coast", "High and low water for every day.",
+     '<a class="rms_iac" href="/images/search?view=detailV2&amp;ccid=HIeF5tvU&amp;mediaurl=https%3A%2F%2F'
+     'tide-notes.example%2Fwp-content%2Fchart.png&amp;q=tides&amp;form=rc2idp"><img alt="Tide chart" width="80" '
+     'height="60" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="></a>'),
+    ("forecast.example", "https://forecast.example/radar", "Forecast Radar", "Rain radar and satellite.", ""))) + """
+</ol></main></body></html>""").encode()
 
 
 # Boxes without words, as a screenshot driver clicks them by point: one with nothing around it, one in a search
@@ -1885,8 +2806,9 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
         port = str(self.server.server_port).encode()
         body = FIXTURE.replace(b"PORT", port) if self.path == "/" else DRAWN if self.path == "/drawn" else \
             CONTROLS if self.path == "/controls" else LISTING if self.path == "/list" else \
+            RESULTS if self.path == "/results" else \
             WORDLESS if self.path == "/boxes" else FETCHING if self.path == "/fetching" else \
-            SUPPORT if self.path == "/support" else \
+            SUPPORT if self.path == "/support" else DATES if self.path == "/dates" else \
             b"<title>Next</title><h2>Second page</h2>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1957,6 +2879,28 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["ref"], link)                    # the item's link, by the number the page text gives it
         later = await self.broker.items(start=3)
         self.assertEqual([i["href"].rsplit("/", 1)[1] for i in later["items"]], ["4", "5"])
+
+    async def test_a_search_results_link_is_its_titles_and_shows_where_it_leads(self):
+        opened = await self.broker.navigate(self.base + "/results")
+        self.assertTrue(opened["ok"], opened)
+        listed = await self.broker.items()
+        self.assertEqual(listed["total"], 4)
+        refs = self.broker._refs[self.broker._active]
+        for item, title, address in zip(listed["items"], ("Weather Radar | Radar One", "Rain Maps",
+                                                          "2026 Tide Tables for the Coast", "Forecast Radar"),
+                                        (RADAR, "https://rain-maps.example/", TIDES, "https://forecast.example/radar"),
+                                        strict=False):
+            with self.subTest(title=title):
+                # The title's link, not the site link before it or the thumbnail's image search; clicked, the page's
+                # own link (the engine's redirect) is followed, as it was.
+                self.assertEqual(refs[item["ref"]]["name"], title)
+                self.assertTrue(refs[item["ref"]]["url"].startswith("https://www.bing.com/ck/a?"))
+                self.assertEqual(link_target(item["href"]), address)
+        # The page text shows each result's address, whole, on its links.
+        snapshot = await self.broker.snapshot()
+        self.assertIn(f'link "2026 Tide Tables for the Coast" -> {TIDES}', snapshot["content"])
+        self.assertIn("/images/search?…", snapshot["content"])                # the thumbnail is still there to click
+        self.assertNotIn("/ck/a", snapshot["content"])
 
     async def test_what_a_screenshot_model_does_besides_clicking(self):
         opened = await self.broker.navigate(self.base + "/controls")
@@ -2060,6 +3004,40 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         # A field that drops what is typed is reported as such, not as typed.
         dropped = await self.broker.type(self.refs()["Locked"], "hello")
         self.assertIn("did not go into", dropped["error"])
+
+    async def test_dates_go_in_through_the_control_each_page_draws(self):
+        # Of a day's 81 typing steps, 14 failed on date controls: read-only fields that open a calendar, a day
+        # list, and calendar days drawn as grid cells were never numbered.
+        opened = await self.broker.navigate(self.base + "/dates")
+        self.assertTrue(opened["ok"], opened)
+        refs = self.refs()
+        self.assertIn(f'[{refs["Choose Tuesday, April 3, 2031"]}] gridcell "Choose Tuesday, April 3, 2031"',
+                      opened["content"])
+        self.assertIn(f'[{refs["Return date"]}] date "Return date"', opened["content"])
+        self.assertNotIn('spinbutton', opened["content"])              # its parts take no typing: not numbered
+        self.assertTrue((await self.broker.click(refs["Choose Tuesday, April 3, 2031"]))["ok"])
+        self.assertEqual(await self.page("document.getElementById('out').textContent"), "picked April 3")
+        # The read-only field is clicked, and the calendar it opens is named by number.
+        typed = await self.broker.type(refs["Departure date"], "14/03/2031", pick=True)
+        self.assertTrue(typed["ok"], typed)
+        days = self.refs()
+        self.assertIn("calendar showing March 2031", typed["note"])
+        self.assertIn(f'days are [{days["1 March 2031"]}] to [{days["31 March 2031"]}]', typed["note"])
+        self.assertIn(f'[{days["Next month"]}] button "Next month"', typed["note"])
+        self.assertTrue((await self.broker.click(days["14 March 2031"]))["ok"])
+        self.assertEqual(await self.page("document.getElementById('dep').value"), "14/3/2031")
+        # A day list takes the typed day as an option; the browser's own date field is set to the typed date.
+        chosen = await self.broker.type(refs["Day"], "15")
+        self.assertEqual(chosen.get("selected"), "15 Sat", chosen)
+        self.assertEqual(await self.page("document.getElementById('out').textContent"), "day 15 Sat")
+        dated = await self.broker.type(refs["Return date"], "20/04/2031")
+        self.assertTrue(dated["ok"], dated)
+        self.assertEqual(await self.page("document.getElementById('out').textContent"), "return 2031-04-20")
+        self.assertIn('date "Return date" value="2031-04-20"', (await self.broker.snapshot())["content"])
+        # A number of this page used after the tab has left it says where it was.
+        await self.broker.navigate(self.base + "/next")
+        stale = await self.broker.click(refs["From"])
+        self.assertIn(f'it was textbox "From" on a page this tab has left ({self.base}/dates)', stale["error"])
 
     async def test_points_on_drawn_controls_reach_them(self):
         # A point on ::before content hits the pseudo-element, not an element: booking.com's one-way radio

@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 
 class Node_ {
-  constructor(tag) { this.tagName = tag.toUpperCase(); this.childNodes = []; this.className = ""; this.attrs = {}; this._text = null; }
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.childNodes = []; this.className = ""; this.attrs = {}; this._text = null; this.dataset = {}; }
+  addEventListener(type, fn) { this.listeners = {...this.listeners, [type]: fn}; }
   appendChild(child) { this.childNodes.push(child); return child; }
   append(...kids) { for (const kid of kids) this.appendChild(kid); }
   get classList() { const self = this; return {add(name) { self.className = (self.className + " " + name).trim(); }}; }
@@ -11,7 +12,8 @@ class Node_ {
   set innerHTML(value) { throw new Error("the renderer never sets HTML"); }
   all(test, found = []) { for (const c of this.childNodes) if (c.tagName) { if (test(c)) found.push(c); c.all(test, found); } return found; }
 }
-globalThis.document = {createElement: (tag) => new Node_(tag), createTextNode: (text) => ({text: String(text), get textContent() { return this.text; }, set textContent(v) { this.text = String(v); }})};
+const opened = [];
+globalThis.document = {dispatchEvent: (event) => opened.push([event.type, event.detail]), createElement: (tag) => new Node_(tag), createTextNode: (text) => ({text: String(text), get textContent() { return this.text; }, set textContent(v) { this.text = String(v); }})};
 const {messages, markdown, itemCards, inline, el, answer, setHost, onMac, thisMachine, yourMachine, hostBrowser} =
   await import(process.argv[2]);
 const tag = (name) => (n) => n.tagName === name.toUpperCase();
@@ -37,6 +39,50 @@ assert.equal(a.href, "https://www.amazon.in/dp/B0X");
 assert.equal(a.textContent, "ASony WH-CH520");                        // the mark's letter, then the name
 assert.equal(a.all((n) => n.className === "site-mark")[0].textContent, "A");
 assert.equal(inline(el("p"), "[x](javascript:alert(1))").all(tag("a")).length, 0);
+// A picture of an output file, ![Chart](/path), is the file's link with no stray "!" (the picture itself is the
+// produced file's card); a link or address in angle brackets loses its brackets.
+const pictured = inline(el("p"), "![Chart](/app/uploads/outputs/monthly-revenue.png)");
+assert.equal(pictured.textContent, "Chart");
+assert.equal(pictured.all(tag("a"))[0].dataset.path, "/app/uploads/outputs/monthly-revenue.png");
+const bracketed = inline(el("p"), "<[monthly-revenue.png](/app/uploads/outputs/monthly-revenue.png)>");
+assert.equal(bracketed.textContent, "monthly-revenue.png");
+assert.equal(bracketed.all(tag("a")).length, 1);
+const auto = inline(el("p"), "See <https://www.nps.gov/zion/index.htm> for hours.");
+assert.equal(auto.all(tag("a"))[0].href, "https://www.nps.gov/zion/index.htm");
+assert.ok(!auto.textContent.includes("<") && !auto.textContent.includes(">"));
+const webPicture = inline(el("p"), "![Zion](https://www.nps.gov/zion.jpg)");
+assert.equal(webPicture.all(tag("a"))[0].href, "https://www.nps.gov/zion.jpg");
+assert.ok(!webPicture.textContent.startsWith("!"));
+assert.equal(inline(el("p"), "![x](javascript:alert(1))").all(tag("a")).length, 0);
+assert.equal(inline(el("p"), "<[x](javascript:alert(1))>").all(tag("a")).length, 0);
+assert.equal(inline(el("p"), "3 < 4 and 5 > 2").textContent, "3 < 4 and 5 > 2");
+// What only looks like a picture or a bracketed link is shown exactly as written, "!" and brackets included.
+for (const text of ["![ready] is false", "![draft](plot.png)", "<[bad](rel.png)>"]) {
+  const plain = inline(el("p"), text);
+  assert.equal(plain.textContent, text);
+  assert.equal(plain.all(tag("a")).length, 0);
+}
+const mixedPlain = inline(el("p"), "![ready] is `false`, **![draft](plot.png)** and ![Chart](/app/uploads/outputs/c.png)");
+assert.equal(mixedPlain.textContent, "![ready] is false, ![draft](plot.png) and Chart");
+assert.equal(mixedPlain.all(tag("code"))[0].textContent, "false");
+assert.equal(mixedPlain.all(tag("strong"))[0].textContent, "![draft](plot.png)");
+const chartLink = mixedPlain.all(tag("a"))[0];
+assert.equal(chartLink.className, "link named file-link");
+assert.equal(chartLink.href, "#");
+chartLink.listeners.click({preventDefault() {}});
+assert.deepEqual(opened, [["open-file", {path: "/app/uploads/outputs/c.png"}]]);
+// An address in angle brackets is the whole of what they hold; a link's address may hold balanced brackets.
+const links = (text) => inline(el("p"), text).all(tag("a")).map((n) => n.href);
+assert.deepEqual(links("<https://en.wikipedia.org/wiki/Foo_(bar)>"), ["https://en.wikipedia.org/wiki/Foo_(bar)"]);
+assert.equal(inline(el("p"), "<https://en.wikipedia.org/wiki/Foo_(bar)>").textContent, "Een.wikipedia.org/wiki/Foo_(bar)");
+assert.deepEqual(links("<https://example.com/wow!>"), ["https://example.com/wow!"]);
+assert.deepEqual(links("[Foo](https://en.wikipedia.org/wiki/Foo_(bar))"), ["https://en.wikipedia.org/wiki/Foo_(bar)"]);
+assert.equal(inline(el("p"), "<[Foo](https://en.wikipedia.org/wiki/Foo_(bar))>").textContent, "EFoo");
+assert.equal(inline(el("p"), "(see [a](https://x.example/y))").textContent, "(see Xa)");
+// A full stop after an address is prose, not part of it.
+const bare = inline(el("p"), "See https://example.com/a.");
+assert.deepEqual([bare.all(tag("a"))[0].href, bare.textContent], ["https://example.com/a", "See Eexample.com/a."]);
+assert.deepEqual(links("<https://example.com/a>."), ["https://example.com/a"]);
 // A link in bold is a link, in bold.
 const bold = inline(el("p"), "Headline: **[ICC vows to protect court](https://www3.nhk.or.jp/nhkworld/news/1/)** today");
 assert.equal(bold.all(tag("strong")).length, 1);
