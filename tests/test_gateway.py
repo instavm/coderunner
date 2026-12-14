@@ -248,7 +248,7 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ran, [["open", str(shared / "Lease.pdf")], ["open", "-R", str(shared / "run.command")],
                                ["open", "-R", str(shared / "tool.py")]])
 
-    async def test_a_file_a_task_made_opens_by_its_path_here_or_in_the_sandbox(self):
+    async def test_a_file_a_task_made_is_saved_to_downloads_and_opened_there_by_its_path_here_or_in_the_sandbox(self):
         import os
         import subprocess
         import tempfile
@@ -261,6 +261,10 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         (elsewhere / "private.pdf").write_bytes(b"%PDF")
         (outputs / "link.pdf").symlink_to(elsewhere / "private.pdf")
         home = pathlib.Path(tempfile.mkdtemp()).resolve()
+        user = pathlib.Path(tempfile.mkdtemp()).resolve()
+        downloads = user / "Downloads"
+        downloads.mkdir()
+        (downloads / "setup.sh").write_text("someone else's")
         self.svc.files = None
         ran = []
 
@@ -271,27 +275,56 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("coderunner.server.gateway.subprocess.run", run), \
                 mock.patch("coderunner.server.gateway.sys.platform", "darwin"), \
                 mock.patch("coderunner.files.attached.outputs_dir", return_value=outputs), \
-                mock.patch("coderunner.core.paths.home", return_value=home):
+                mock.patch("coderunner.core.paths.home", return_value=home), \
+                mock.patch("pathlib.Path.home", return_value=user):
             async with self.client() as client:
                 post = lambda path: client.post("/api/files/open", json={"path": str(path)}, headers=admin)  # noqa: E731
+                pdf = str(downloads / "regional-restaurants-india.pdf")
                 self.assertEqual((await post("/app/uploads/outputs/regional-restaurants-india.pdf")).json(),
-                                 {"opened": True, "shown": False})
+                                 {"opened": True, "shown": False, "saved": pdf})
+                # Clicked again, by its path here: the copy saved before, not a second one.
                 self.assertEqual((await post(outputs / "regional-restaurants-india.pdf")).json(),
-                                 {"opened": True, "shown": False})
-                self.assertEqual((await post("/app/uploads/outputs/setup.sh")).json(), {"opened": False, "shown": True})
+                                 {"opened": True, "shown": False, "saved": pdf})
+                # A different file of that name is left alone; what could run is shown in Finder, not run.
+                self.assertEqual((await post("/app/uploads/outputs/setup.sh")).json(),
+                                 {"opened": False, "shown": True, "saved": str(downloads / "setup (2).sh")})
                 # A link the sandbox left there leads nowhere outside it.
                 self.assertEqual((await post("/app/uploads/outputs/link.pdf")).status_code, 404)
                 self.assertEqual((await post("/app/uploads/outputs/../../../etc/hosts")).status_code, 404)
                 gone = await post("/workspace/report.pdf")
                 self.assertEqual(gone.status_code, 404)
                 self.assertIn("inside the assistant's computer", gone.json()["error"])
-        # What was opened is a copy outside the folder the sandbox writes, never the file there.
-        self.assertEqual([argv[:-1] for argv in ran], [["open"], ["open"], ["open", "-R"]])
-        copies = [pathlib.Path(argv[-1]) for argv in ran]
-        self.assertTrue(all(home in copy.parents and outputs not in copy.parents for copy in copies))
-        self.assertEqual([copy.name for copy in copies], ["regional-restaurants-india.pdf"] * 2 + ["setup.sh"])
-        self.assertEqual(copies[0].read_bytes(), b"%PDF")
-        self.assertFalse(os.access(copies[2], os.X_OK))
+        # What was opened is the copy in Downloads, never the file in the folder the sandbox writes.
+        self.assertEqual(ran, [["open", pdf], ["open", pdf], ["open", "-R", str(downloads / "setup (2).sh")]])
+        self.assertEqual(sorted(p.name for p in downloads.iterdir()),
+                         ["regional-restaurants-india.pdf", "setup (2).sh", "setup.sh"])
+        # The sandbox made the script executable; the copy in Downloads is not.
+        self.assertFalse(os.stat(downloads / "setup (2).sh").st_mode & 0o111)
+        self.assertEqual((downloads / "regional-restaurants-india.pdf").read_bytes(), b"%PDF")
+        self.assertEqual((downloads / "setup.sh").read_text(), "someone else's")
+        self.assertFalse(os.access(downloads / "setup (2).sh", os.X_OK))
+
+    async def test_a_saved_file_is_still_named_when_nothing_here_can_open_it(self):
+        import subprocess
+        import tempfile
+        from unittest import mock
+        outputs = pathlib.Path(tempfile.mkdtemp()).resolve()
+        (outputs / "report.pdf").write_bytes(b"%PDF")
+        user = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.svc.files = None
+        admin = {"Authorization": "Bearer " + ADMIN}
+        for problem in (FileNotFoundError(2, "No such file or directory: 'xdg-open'"),
+                        subprocess.TimeoutExpired(["xdg-open"], 20)):
+            with mock.patch("coderunner.server.gateway.subprocess.run", side_effect=problem), \
+                    mock.patch("coderunner.server.gateway.sys.platform", "linux"), \
+                    mock.patch("coderunner.files.attached.outputs_dir", return_value=outputs), \
+                    mock.patch("coderunner.core.paths.home", return_value=pathlib.Path(tempfile.mkdtemp())), \
+                    mock.patch("pathlib.Path.home", return_value=user):
+                async with self.client() as client:
+                    got = await client.post("/api/files/open", json={"path": "/app/uploads/outputs/report.pdf"},
+                                            headers=admin)
+            self.assertEqual((got.status_code, got.json()),
+                             (200, {"opened": False, "shown": False, "saved": str(user / "Downloads" / "report.pdf")}))
 
     def test_a_copy_is_taken_without_following_a_link_at_any_step(self):
         import os
