@@ -60,6 +60,11 @@ BATCH_STEPS = 12
 SEARCH_ELSE = "https://html.duckduckgo.com/html/?q={}"     # when the first search site shows a challenge
 LIST_HINT_ITEMS = 8             # a page with a list this long says browser_list reads it
 BATCH_STEP_CHARS = 1500         # what each earlier step changed; the last step's result comes in full
+# A read-only date field clicked open instead of typed into (the broker's "untyped"): told as an error, so the
+# agent loop skips the calls sent after it in the same reply (a Search clicked next would run without the date),
+# with what the click opened (the calendar's days) kept below it for the next step.
+UNTYPED = ("Error: the text did not go in: the field was clicked open instead, so the steps sent after this one "
+           "in this reply are not taken. Choose in what opened (see the note), then go on.")
 INT = {"type": "integer"}
 BOOL = {"type": "boolean"}
 
@@ -425,7 +430,7 @@ def browser_tools(svc) -> list[Tool]:
         """A browser result as plain text: page text inside JSON would escape every quote and line break."""
         if not isinstance(value, dict):
             return value
-        hidden = {"ok", "content", "changes"}
+        hidden = {"ok", "content", "changes", "untyped"}
         if value.get("navigated") is False:
             hidden |= {"url", "title"}            # still the same page: its long address adds nothing
         if isinstance(value.get("url"), str):
@@ -545,9 +550,14 @@ def browser_tools(svc) -> list[Tool]:
 
     async def type_(args, ctx):
         name = element(args["ref"])
-        return _text(_result(mark(ctx, "type", await _followed(await b.type(
+        raw = await _followed(await b.type(
             int(args["ref"]), args["text"], submit=bool(args.get("submit")), pick=args.get("pick", True) is not False,
-            tainted=ctx.tainted), ctx), label=name, text=str(args["text"]), submit=bool(args.get("submit")))))
+            tainted=ctx.tainted), ctx)
+        if isinstance(raw, dict) and raw.get("untyped"):
+            # What happened was a click that opened a picker: kept as one, with no typed text or Enter.
+            return UNTYPED + "\n" + _text(mark(ctx, "click", raw, label=name))
+        return _text(_result(mark(ctx, "type", raw, label=name, text=str(args["text"]),
+                                  submit=bool(args.get("submit")))))
 
     async def press(args, ctx):
         return _text(_result(mark(ctx, "press", await _followed(await b.press(args["key"], tainted=ctx.tainted), ctx),
@@ -635,7 +645,7 @@ def browser_tools(svc) -> list[Tool]:
         def label(i: int, step: dict) -> str:
             return f"Step {i} ({step.get('action', '')}{' [' + str(step.get('ref')) + ']' if 'ref' in step else ''})"
 
-        parts, address = [], ""
+        parts, address, untyped = [], "", False
         for i, step in enumerate(steps, 1):
             action = str(step.get("action", ""))
             # Auto-recover common local-model batch schema slips (e.g., action="type" with "option" for a <select>).
@@ -660,9 +670,14 @@ def browser_tools(svc) -> list[Tool]:
             except (KeyError, TypeError, ValueError):
                 parts.append(f"Error: step {i} ({action}) needs a numeric ref")
                 break
-            raw = mark(ctx, action, await _followed(raw, ctx), label=name,
-                       **{key: str(step[key]) for key in ("text", "option", "key") if key in step},
-                       **({"submit": bool(step.get("submit"))} if action == "type" else {}))
+            raw = await _followed(raw, ctx)
+            if isinstance(raw, dict) and raw.get("untyped"):
+                untyped = True
+                mark(ctx, "click", raw, label=name)         # a picker clicked open: no typed text or Enter
+            else:
+                raw = mark(ctx, action, raw, label=name,
+                           **{key: str(step[key]) for key in ("text", "option", "key") if key in step},
+                           **({"submit": bool(step.get("submit"))} if action == "type" else {}))
             if raw.get("ok") is False:
                 parts.append(f"{label(i, step)} Error: {raw.get('error', 'browser action failed')}"
                              + (f"; steps {i + 1}-{len(steps)} were not taken" if i < len(steps) else ""))
@@ -671,9 +686,17 @@ def browser_tools(svc) -> list[Tool]:
             changed = bool(raw.get("navigated") or "content" in raw or (address and now and now != address))
             address = now or address
             text = _text(raw)
-            if not (i == len(steps) or changed) and len(text) > BATCH_STEP_CHARS:
+            if not (i == len(steps) or changed or raw.get("untyped")) and len(text) > BATCH_STEP_CHARS:
                 text = text[:BATCH_STEP_CHARS] + " …"
             parts.append(f"{label(i, step)}:\n{text}")
+            if raw.get("untyped") and i < len(steps):
+                # A read-only date field was clicked open instead of typed into: a search clicked next would
+                # run without the date, so the steps after it wait for the day to be chosen.
+                parts.append("\n".join(f"{label(k, later)}: not done: the text did not go in"
+                                       for k, later in enumerate(steps[i:], i + 1))
+                             + f"\nStep {i} opened a picker instead of taking the text: choose in it (see the note), "
+                             "then send the remaining steps again.")
+                break
             if changed and i < len(steps):
                 # That step's result comes in full above (the whole page, or every change on a moved address);
                 # the rest is left for the model to send again from it.
@@ -682,7 +705,8 @@ def browser_tools(svc) -> list[Tool]:
                              + f"\nStep {i} changed the page, so the element numbers of the later steps may now "
                              "point elsewhere. Look at the page above and go on.")
                 break
-        return "\n\n".join(parts)
+        # A step that opened a picker instead of taking its text stops the calls after this one in the reply too.
+        return "\n\n".join(([UNTYPED] if untyped else []) + parts)
 
     async def tabs(args, ctx):
         return _result(await b.tabs(tainted=ctx.tainted))
@@ -710,9 +734,12 @@ def browser_tools(svc) -> list[Tool]:
                                       "Read the page again before going on."]))
 
     tools = [
-        Tool("browser_open", "Open a URL in a new tab of the CodeRunner browser window or tab group, which the "
-             "owner can watch. Returns the page as text with numbered elements [N]. A page read before in this task "
-             "comes back as its key lines; fresh=true loads it again.",
+        # The page opens in the tab the task is on, not a new one: told "a new tab", the model opened two pages in
+        # one turn and used the first one's numbers on the second (2 of a day's 20 unknown numbers).
+        Tool("browser_open", "Open a URL in the current tab of the CodeRunner browser window or tab group, which "
+             "the owner can watch; the page it shows is left, and its element numbers with it, so open the next "
+             "page after acting on this one. Returns the page as text with numbered elements [N]. A page read "
+             "before in this task comes back as its key lines; fresh=true loads it again.",
              _params({"url": STR, "fresh": BOOL}, ["url"]), open_, True),
         Tool("browser_search", "Search the web and get the results, one line each with its link. This is how to "
              "find a page: an address written from memory is often not there.",

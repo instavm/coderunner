@@ -633,6 +633,57 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("r" * 3000, result)
                 await svc.llm.aclose()
 
+    async def test_a_search_sent_beside_a_date_that_did_not_go_in_is_not_clicked(self):
+        # One reply typed a date and clicked Search. The date field was read-only and was clicked open instead of
+        # typed into, so the Search, in the same reply as its own call or a batch's step, would run without it.
+        class Dating(FakeBrowser):
+            def __init__(self, untyped):
+                super().__init__("")
+                self.untyped, self.done = untyped, []
+
+            async def type(self, ref, text, submit=False, tab=None, tainted=False, clear=True, pick=False):
+                self.done.append(("type", ref))
+                if self.untyped:
+                    return {"ok": True, "untyped": True, "url": "https://coach.example/", "navigated": False,
+                            "note": '[4] textbox "Departure" takes no typing (it is read-only), so it was clicked: '
+                                    "it opened a calendar. Click the day you want: days are [20] to [50]",
+                            "changes": '+ [33] button "14 March 2031"'}
+                return {"ok": True, "url": "https://coach.example/", "navigated": False, "changes": "+ 14/03/2031"}
+
+            async def click(self, ref, tab=None, tainted=False):
+                self.done.append(("click", ref))
+                return {"ok": True, "url": "https://coach.example/results", "navigated": True, "content": "Results"}
+
+        def reply(*calls):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                for n, (name, args) in enumerate(calls, 1)]}
+        date, search = ("browser_type", {"ref": 4, "text": "14/03/2031"}), ("browser_click", {"ref": 7})
+        in_batch = ("browser_batch", {"steps": [{"action": "type", "ref": 4, "text": "14/03/2031"}]})
+        search_in_batch = ("browser_batch", {"steps": [{"action": "click", "ref": 7}]})
+        for untyped, calls, done in ((True, (date, search), [("type", 4)]),
+                                     (True, (in_batch, search), [("type", 4)]),
+                                     (True, (date, search_in_batch), [("type", 4)]),
+                                     (False, (date, search), [("type", 4), ("click", 7)])):
+            with self.subTest(untyped=untyped, calls=[name for name, _ in calls]), FakeOpenAI() as fake:
+                svc = Svc()
+                svc.browser = Dating(untyped)
+                svc.llm = LLM(fake.base_url, "test")
+                svc.registry = build_registry(svc)
+                fake.script = [reply(*calls), {"role": "assistant", "content": "chose the day next"}]
+                await Agent(svc, svc.llm, svc.registry).run(RunContext(conversation="t-date"), "find coaches")
+                results = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"]
+                self.assertEqual(svc.browser.done, done)                     # the Search ran once, or not at all
+                if untyped:
+                    self.assertIn("\nError: the text did not go in", results[0][:200])     # the loop's failure
+                    self.assertIn('+ [33] button "14 March 2031"', results[0])   # the calendar, for the next step
+                    self.assertIn("days are [20] to [50]", results[0])
+                    self.assertTrue(results[1].startswith("Skipped: an earlier step in this reply failed"))
+                else:
+                    self.assertNotIn("Error", results[0])
+                    self.assertIn("Results", results[1])
+                await svc.llm.aclose()
+
     async def test_a_long_list_comes_one_line_per_item_with_the_way_on(self):
         class Listing(FakeBrowser):
             async def items(self, start=0, count=40, tab=None, tainted=False):
