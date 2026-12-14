@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # The merge queue tests each queued pull request on top of main and those ahead of it.
+  merge_group:
 
 permissions:
   contents: read
