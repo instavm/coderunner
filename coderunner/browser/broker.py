@@ -99,6 +99,14 @@ HANDED_BACK = ("The owner had control of the browser and handed it back. Your st
                "as they left it: carry on from here, and do not redo what they did.")
 HANDED_BACK_READ = ("The owner had control of the browser and handed it back. This is the page as they left it: "
                     "carry on from here, and do not redo what they did.")
+# The owner taking the screen while a step was already under way (its check, an approval, suggestions loading):
+# the step stops where it is and goes back to the task, rather than waiting and then clicking what it had planned
+# on a page they may have changed.
+OWNER_TOOK = ("The owner took control of the browser while this step was under way, and it was not taken. Your "
+              "next browser step waits until they hand it back, then gets the page as they left it.")
+OWNER_TOOK_PICK = ("The text was typed, but the owner took control of the browser before a suggestion was picked, "
+                   "and none was. Your next browser step waits until they hand it back, then gets the page as they "
+                   "left it.")
 OWNER_TURN_MOST = 1800      # a turn nobody hands back (the app was closed) lapses after this long
 PAUSE_TICK = 15.0           # a wait for the owner moves the task's time limit on as it goes, not only at its end
 NOT_PAUSED = frozenset({"start", "handoff"})        # a hand-off is the owner's turn already
@@ -312,6 +320,11 @@ def site(host: str) -> str:
     return ".".join(labels[-keep:])
 
 
+class OwnerTook(Exception):
+    """The owner has (or had) the assistant's computer's screen since a task's step began: the step stops, nothing
+    more is done or brought to the front, and the task is told (OWNER_TOOK)."""
+
+
 class Requests:
     """A tab's open requests that could bring text, from the Network domain's events: a page that still waits
     for its results is not read yet. Requests that keep starting (analytics, polling) are not waited for: only
@@ -391,6 +404,8 @@ class BrowserBroker:
         self._viewport: tuple[int, int] | None = None   # a fixed page size while a screenshot model works
         self._owner_back = asyncio.Event()      # set while the owner does not have control of the screen
         self._owner_back.set()
+        self._turns = 0                         # how many times the owner has taken the screen
+        self._turns_seen: dict[str, int] = {}   # task (conversation) -> _turns when its current step began
         self._reset()
 
     def _reset(self) -> None:
@@ -529,10 +544,19 @@ class BrowserBroker:
                                  lambda: self._type(ref, text, submit, tab, tainted, clear))
         if target is None or result.get("ok") is False or result.get("handed_back"):
             return result
-        option = await self._suggestion(target, str(text), tainted)
+        # The suggestion is an extra: once the owner has the screen it is not waited for, nor clicked later.
+        try:
+            option = await self._suggestion(target, str(text), tainted)
+        except OwnerTook:
+            option = None
+        if self._owner_turned():
+            self.audit.write("browser.owner_took", action="pick", tab=tab)
+            return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
         if option is None:
             return result
         picked = await self.click(option[0], tab=tab, tainted=tainted)
+        if picked.get("owner_control"):
+            return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
         if picked.get("ok") is False:
             result["note"] = f"Could not pick the suggestion {option[1]!r}: {picked.get('error')}"
             return result
@@ -763,9 +787,18 @@ class BrowserBroker:
             return
         if on:
             self._owner_back.clear()
+            self._turns += 1
         else:
             self._owner_back.set()
         self.audit.write("browser.owner_control", on=bool(on), origin=origin)
+
+    def _owner_turned(self) -> bool:
+        """For a task's step on the assistant's computer: whether the owner has the screen now, or took it since
+        the step began. Then the step must not bring its tab to the front or act on what it planned before. The
+        owner's own steps from the app (no task) and the other browsers are not the owner's screen to take."""
+        if self.mode != "computer" or current_run.get() is None:
+            return False
+        return self.owner_control or self._turns_seen.get(self._scope(), self._turns) != self._turns
 
     async def _owner_turn(self) -> float:
         """Wait while the owner has control, for a step of a running task. Returns the seconds waited (0: none).
@@ -817,18 +850,35 @@ class BrowserBroker:
 
     async def _run(self, name: str, fields: dict, body: Callable[[], Awaitable[dict]]) -> dict:
         waited = 0.0 if name in NOT_PAUSED else await self._owner_turn()
-        if waited and name not in LOOKS:
-            result = await self._handed_back(fields.get("tab"), bool(fields.get("tainted")))
+        turned = bool(waited)
+        if name not in NOT_PAUSED and current_run.get() is not None:
+            # A turn the task did not wait through (taken and handed back between its steps, or during a step that
+            # stopped for it) is caught up on the same way: the page is read afresh, nothing planned before is done.
+            scope = self._scope()
+            turned = turned or (self.mode == "computer" and self._turns_seen.get(scope, self._turns) != self._turns)
+            self._turns_seen[scope] = self._turns
+        if turned and name not in LOOKS:
+            try:
+                result = await self._handed_back(fields.get("tab"), bool(fields.get("tainted")))
+            except OwnerTook:
+                return self._took(name, fields)
             self.audit.write("browser.handed_back", action=name, waited=round(waited), ok=bool(result.get("ok")),
                              page=result.get("url"))
             return result
-        if waited:
+        if turned:
             with contextlib.suppress(BrowserError, CDPError):
                 self._let_go(await self._target(fields.get("tab")))
-        result = await self._attempt(name, fields, body)
-        if waited and result.get("ok") is not False:
+        try:
+            result = await self._attempt(name, fields, body)
+        except OwnerTook:
+            return self._took(name, fields)
+        if turned and result.get("ok") is not False:
             result["note"] = f"{HANDED_BACK_READ} {result.get('note') or ''}".strip()
         return result
+
+    def _took(self, name: str, fields: dict) -> dict:
+        self.audit.write("browser.owner_took", action=name, tab=fields.get("tab"))
+        return {"ok": False, "owner_control": True, "error": OWNER_TOOK}
 
     async def _attempt(self, name: str, fields: dict, body: Callable[[], Awaitable[dict]]) -> dict:
         try:
@@ -1033,6 +1083,8 @@ class BrowserBroker:
             self._last[scope] = self._actives.pop(scope)
         for old in list(self._last)[:-50]:
             del self._last[old]
+        for old in list(self._turns_seen)[:-50]:
+            del self._turns_seen[old]
 
     async def focus(self, scope: str) -> bool:
         """Bring a task's tab to the front of the assistant's own computer, for the owner looking at that task."""
@@ -1050,6 +1102,7 @@ class BrowserBroker:
         if target:
             with contextlib.suppress(Exception):
                 await self._cdp.send("Target.activateTarget", {"targetId": target}, timeout=5)
+                self._fronted = target
                 url = str((self._read_urls.get(target) or ""))
                 return {"shown": True, "active_conversation": scope, "current_url": url}
         current = self._actives.get(active_conv) if active_conv else None
@@ -1077,6 +1130,8 @@ class BrowserBroker:
             table.pop(target, None)
         self._opened.discard(target)
         self._tab_owner.pop(target, None)
+        if self._fronted == target:
+            self._fronted = None
         for table in (self._actives, self._last):
             for scope in [scope for scope, active in table.items() if active == target]:
                 del table[scope]
@@ -1237,9 +1292,15 @@ class BrowserBroker:
 
     @contextlib.asynccontextmanager
     async def _acting(self, target: str, sid: str, tainted: bool = False):
-        if self.mode in ("computer", "mac") and self._fronted != target:
+        if self._owner_turned():
+            # Checked again before every part of a step: the owner may have taken the screen while it was being
+            # judged or approved. Their screen stays as they have it, and nothing planned before is done.
+            raise OwnerTook
+        if self.mode == "computer" or (self.mode == "mac" and self._fronted != target):
             # The owner watches the computer's screen (or the app's Browser tab): the tab being worked in is the
-            # one shown.
+            # one shown. On the computer it is brought to the front before every action, as the owner (or the
+            # app showing another conversation) may have raised another window or tab since, which the broker
+            # cannot see; on the Mac only when the tab changes, so the owner's own windows keep their focus.
             with contextlib.suppress(CDPError):
                 await self._send(sid, "Page.bringToFront", timeout=5)
                 self._fronted = target
@@ -1944,10 +2005,13 @@ class BrowserBroker:
                    and self._tab_owner.get(info["targetId"]) == owner
                    and ref_int in self._refs.get(info["targetId"], {})]
         if len(matches) == 1:
+            if self._owner_turned():        # switching would bring the other tab over the owner's
+                raise OwnerTook
             other = matches[0]
             self._active = other
             with contextlib.suppress(Exception):
                 await self._cdp.send("Target.activateTarget", {"targetId": other})
+                self._fronted = other
             self.audit.write("browser.tab_switched", ref=ref_int, tab=self._tab_id(other))
             return other
         return target
@@ -2095,6 +2159,8 @@ class BrowserBroker:
                     await self._send(sid, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                     moved = _fingerprint(await self._probe(sid, target, element, x, y)) != _fingerprint(plan)
                 if not moved:
+                    if self._owner_turned():        # taken while the pointer was checked: not under their hands
+                        raise OwnerTook
                     watch = self._watch_navigation(sid, target)
                     for count in range(1, clicks + 1):           # a double click is two, the second counted 2
                         for event in ("mousePressed", "mouseReleased"):
@@ -2663,6 +2729,7 @@ class BrowserBroker:
                 await self._send(sid, "Page.setInterceptFileChooserDialog", {"enabled": False})
             with contextlib.suppress(CDPError):
                 await self._send(sid, "Page.bringToFront")
+                self._fronted = target
             # Always a fresh request: a standing grant must not mark the hand-off as done.
             approval = await self.policy.request(action, self.origin)
             completed, note = await self._await_owner(approval.id, target, reason)

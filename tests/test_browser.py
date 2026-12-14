@@ -803,6 +803,40 @@ class OwnTabsTests(BrokerTestCase):
         # A page picture is of the task's own tab, whoever asks.
         self.assertEqual((await self.broker.peek(scope="app:a"))[1], "https://fares.example/")
 
+    async def test_the_screen_shows_the_tab_being_worked_in(self):
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        mode.start()
+        self.addCleanup(mode.stop)
+        a = self.as_task("app:a")
+        await self.broker.open("https://fares.example/")
+        browser, tab_a = self.launcher.browser, self.broker._active
+        fronts = lambda: [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+        await self.broker.snapshot()
+        await self.broker.snapshot()
+        current_run.reset(a)
+        # On the computer the tab comes to the front before every action: the owner (or the app showing another
+        # conversation) may have raised another window since, unseen by the broker.
+        self.assertEqual(fronts(), [tab_a] * 3)
+        b = self.as_task("app:b")
+        await self.broker.open("https://shop.example/")
+        tab_b = self.broker._active
+        current_run.reset(b)
+        self.assertEqual(fronts()[-1], tab_b)
+        # On the Mac only when the tab changes, so the owner's own windows keep their focus; showing another
+        # conversation's tab counts as a change.
+        mode.stop()
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="mac")
+        mode.start()
+        b = self.as_task("app:b")
+        await self.broker.snapshot()
+        self.assertEqual(len(fronts()), 4)
+        self.assertTrue((await self.broker.focus_info("app:a"))["shown"])
+        await self.broker.snapshot()
+        current_run.reset(b)
+        mode.stop()
+        self.assertEqual(fronts()[-1], tab_b)
+        self.assertEqual(len(fronts()), 5)
+
     async def test_two_tasks_on_one_site_do_not_step_at_the_same_moment(self):
         from coderunner.browser import broker as broker_module
         waited = []
@@ -1490,6 +1524,132 @@ class OwnerTurnTests(BrokerTestCase):
         result = await asyncio.wait_for(self.broker.handoff("Type the CAPTCHA, then click Go."), 2)
         self.assertTrue(result["completed"])
         self.assertNotIn("paused", self.kinds_said())
+
+    def on_the_computer(self):
+        mode = mock.patch.object(type(self.broker), "mode", new_callable=mock.PropertyMock, return_value="computer")
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def fronts(self):
+        return [sid for name, _, sid in self.launcher.browser.calls if name == "Page.bringToFront"]
+
+    def owner_opens_another_tab(self, browser):
+        """The owner, in control, opens another tab and leaves it in front; the task's own page changed too."""
+        browser.pages["P9"] = {"url": "https://mail.example/", "title": "Mail"}
+        browser.pages["P1"] = {"url": "https://shop.example/account", "title": "Your account"}
+        browser.ax = [ax(1, "RootWebArea", "Account", children=[2], backend=1),
+                      ax(2, "button", "Buy now", parent=1, backend=211)]
+
+    async def test_the_owner_taking_control_during_a_check_stops_the_step_and_its_raise(self):
+        self.on_the_computer()
+        browser, _ = await self.load_shop()
+        buy = self.ref("Buy now")
+        at_takeover = []
+
+        class TakingJudge:
+            async def commits(judge, state):
+                self.broker.set_owner_control(True)     # "Take control" while the judge is asked
+                at_takeover.append(len(self.fronts()))
+                return False
+        self.broker.decider = TakingJudge()
+        result = await asyncio.wait_for(self.broker.click(buy), 2)
+        # Back to the task at once: not waited for inside the step, and the prepared click is not taken.
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["owner_control"])
+        self.assertEqual(result["error"], broker_module.OWNER_TOOK)
+        self.assertFalse([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"])
+        # The task's tab is not brought back over what the owner has in front.
+        self.assertEqual(len(self.fronts()), at_takeover[0])
+        self.assertEqual(self.audited("browser.owner_took")[0]["action"], "click")
+        # The owner works in another tab and hands back before the task's next step: that step reads the page
+        # as they left it, and the element number read before their turn reaches nothing.
+        self.owner_opens_another_tab(browser)
+        self.broker.set_owner_control(False)
+        again = await asyncio.wait_for(self.broker.click(buy), 2)
+        self.assertTrue(again["handed_back"])
+        self.assertEqual(again["note"], broker_module.HANDED_BACK)
+        self.assertEqual(again["url"], "https://shop.example/account")
+        self.assertFalse([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"])
+        self.assertNotIn(buy, self.broker._refs[self.broker._active])
+        # Handed back, the task's tab comes to the front again for its steps; a turn is caught up on only once.
+        self.assertEqual(self.fronts()[-1], "S-P1")
+        self.assertNotIn(broker_module.HANDED_BACK_READ, (await self.broker.snapshot()).get("note", ""))
+
+    async def test_the_owner_taking_control_during_autocomplete_skips_the_suggestion(self):
+        self.on_the_computer()
+        browser, _ = await self.load_shop()
+        handle, at_takeover = browser.handle, []
+        suggestions = [ax(40, "listbox", "Going to suggestions", parent=2, children=[41], backend=140),
+                       ax(41, "option", "Delhi (DEL) · Indira Gandhi International", parent=40, backend=141)]
+
+        def takeover():
+            # Suggestions fetched as you type arrive just as the owner takes the screen.
+            self.broker.set_owner_control(True)
+            at_takeover.append(len(self.fronts()))
+            browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] \
+                + SHOP_AX[2:] + suggestions
+
+        def typed(method, params, sid):
+            if method == "Input.insertText":
+                asyncio.get_running_loop().call_later(0.25, takeover)
+            return handle(method, params, sid)
+        browser.handle = typed
+        result = await asyncio.wait_for(self.broker.type(2, "delhi", pick=True), 3)
+        self.assertEqual(browser.sent("Input.insertText"), [{"text": "delhi"}])
+        self.assertNotIn("picked", result)
+        self.assertTrue(result["owner_control"])
+        self.assertEqual(result["note"], broker_module.OWNER_TOOK_PICK)
+        self.assertEqual([e for e in self.audit.tail() if e["event"] == "browser.click"], [])
+        self.assertEqual(len(self.fronts()), at_takeover[0])     # no refresh raised the tab over the owner's
+        self.owner_opens_another_tab(browser)
+        self.broker.set_owner_control(False)
+        again = await asyncio.wait_for(self.broker.type(2, "delhi", pick=True), 3)
+        self.assertTrue(again["handed_back"])
+        self.assertEqual(again["url"], "https://shop.example/account")
+        self.assertEqual(browser.sent("Input.insertText"), [{"text": "delhi"}])
+
+    async def test_the_owner_taking_control_before_a_suggestion_is_clicked_skips_it(self):
+        self.on_the_computer()
+        browser, _ = await self.load_shop()
+        handle = browser.handle
+        suggestions = [ax(40, "listbox", "Going to suggestions", parent=2, children=[41], backend=140),
+                       ax(41, "option", "Delhi (DEL) · Indira Gandhi International", parent=40, backend=141)]
+
+        def typed(method, params, sid):
+            if method == "Input.insertText":
+                browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] \
+                    + SHOP_AX[2:] + suggestions
+            return handle(method, params, sid)
+        browser.handle = typed
+        at_takeover = []
+
+        class TakingJudge:
+            async def commits(judge, state):
+                if "Indira Gandhi" in state and not at_takeover:     # the check of the suggestion's click
+                    self.broker.set_owner_control(True)
+                    at_takeover.append(len(self.fronts()))
+                return False
+        self.broker.decider = TakingJudge()
+        result = await asyncio.wait_for(self.broker.type(2, "delhi", pick=True), 2)
+        self.assertNotIn("picked", result)
+        self.assertTrue(result["owner_control"])
+        self.assertEqual(result["note"], broker_module.OWNER_TOOK_PICK)
+        self.assertFalse([p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"])
+        self.assertEqual(len(self.fronts()), at_takeover[0])
+
+    async def test_the_owners_own_steps_and_hand_offs_still_bring_the_tab_forward(self):
+        self.on_the_computer()
+        await self.load_shop()
+        self.broker.set_owner_control(True)
+        self.answers["browser.handoff"] = True
+        before = len(self.fronts())
+        result = await asyncio.wait_for(self.broker.handoff("Type the CAPTCHA, then click Go."), 2)
+        self.assertTrue(result["completed"])
+        self.assertEqual(len(self.fronts()), before + 1)
+        current_run.reset(self.run_token)
+        self.run_token = current_run.set(None)
+        self.assertTrue((await asyncio.wait_for(self.broker.snapshot(), 2))["ok"])   # the owner's own step
+        self.assertEqual(len(self.fronts()), before + 2)
 
     async def test_a_handoff_counts_as_done_when_the_captcha_is_gone(self):
         browser, _ = await self.load_shop()
