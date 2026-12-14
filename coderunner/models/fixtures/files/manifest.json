@@ -1,0 +1,83 @@
+{
+  "files": {
+    "Invoice BW-1072 - Brightwave Design Studio.pdf": {
+      "bytes": 1836,
+      "encrypted": false,
+      "opens_with": "",
+      "sha256": "59ded7f03bb49536d8ea52bac391149aac78343af3936f6f241d869101532c0f"
+    },
+    "Invoice TP-0112 - Tidewater Print Shop.pdf": {
+      "bytes": 1813,
+      "encrypted": false,
+      "opens_with": "",
+      "sha256": "d34a78ba7e222351809f5f897beb453e4cb44f488ee12684e88fe79332cb74d6"
+    },
+    "Lanternfish Rewards Card - terms.pdf": {
+      "bytes": 1799,
+      "encrypted": false,
+      "opens_with": "",
+      "sha256": "d3590dbcac3ec663ded4ba4328d63ed8e9ddbd9491156fc744db34d6800039db"
+    },
+    "Lanternfish-statement-2026-01.pdf": {
+      "bytes": 3916,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "832aae2691bde5a6142d384f69acceea07c80b208f7707083788e96d634021e3"
+    },
+    "Lanternfish-statement-2026-02.pdf": {
+      "bytes": 3964,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "9e9dbb2b9863fe4aaead5aef3124d13865c771c4efa552b4bd92a36f82049097"
+    },
+    "Lanternfish-statement-2026-03.pdf": {
+      "bytes": 3916,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "16ba74556253bc505410f796ddc9b58e9ebff7ac3356724d367108a690a56b8f"
+    },
+    "Lanternfish-statement-2026-04.pdf": {
+      "bytes": 3900,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "5b1b7aa23e4ff0b0622c4d6fd55d783693a25c6931d7173c044b0003c502f7aa"
+    },
+    "Lanternfish-statement-2026-05.pdf": {
+      "bytes": 3980,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "8ca787b2cb29ca4082c9a6603430b6bd41405002e11f9eab5fe8c8dd15587e19"
+    },
+    "Lanternfish-statement-2026-06.pdf": {
+      "bytes": 3900,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "44adc9b67eecd954b2c609bf7ba582da66736f05fd0844b5d2856cb571b72b51"
+    },
+    "copperfield-estatement-aug-2026.pdf": {
+      "bytes": 3355,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "eef041b57455fd6093138462caca1f9620814a2f6f6134acff3de8678e2d063d"
+    },
+    "copperfield-estatement-jul-2026.pdf": {
+      "bytes": 3371,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "0f4585b9293e14c294014264e0d71cf80f8a27e1e1fa9c79a201d9937e301d5a"
+    },
+    "copperfield-estatement-oct-2026.pdf": {
+      "bytes": 3371,
+      "encrypted": true,
+      "opens_with": "PASSWORD",
+      "sha256": "79866fd37b6c35ad6da32af7362f69ca27519f6cab51d97f822e1f8a2f309c99"
+    },
+    "copperfield-estatement-sep-2026.pdf": {
+      "bytes": 3371,
+      "encrypted": true,
+      "opens_with": "OTHER_PASSWORD",
+      "sha256": "883d5a7da622bf11780eaaefdaea5029abb1b98a51d97a521238f2510e5593e6"
+    }
+  },
+  "seed": 1206
+}

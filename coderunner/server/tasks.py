@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import contextlib
+import errno
 import json
 import secrets
 import shutil
@@ -504,10 +505,14 @@ class Tasks:
             status, reply = "failed", NOT_STARTED.format(str(exc) or "no reason given")
         except Exception as exc:        # the app shows the failure instead of waiting for ever
             # Said as a person would say it. What went wrong is in the audit trail for whoever looks.
-            self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
+            with contextlib.suppress(OSError):      # the audit file needs room too: the reply is set either way
+                self.daemon.svc.audit.write("task.failed", task=task_id, error=f"{type(exc).__name__}: {exc}"[:400])
             log.exception("task %s failed", task_id)       # where it broke, for whoever reads the daemon log
-            status, reply = "failed", ("I couldn't finish this: something went wrong on my side partway through. "
-                                       "Anything said above still stands. You can ask again.")
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                status, reply = "failed", "I couldn't finish this: the disk is full. Free some space and ask again."
+            else:
+                status, reply = "failed", ("I couldn't finish this: something went wrong on my side partway through. "
+                                           "Anything said above still stands. You can ask again.")
         finally:
             emit.inbox = None                   # it reads no more: what the owner sends now is a new task
             if emit.hard is not None:
@@ -752,6 +757,8 @@ class Tasks:
         from ..files import attached
         ids = [row["id"] for row in self.store.query("SELECT id FROM tasks WHERE conversation = ?", (conversation,))]
         files = self._attached_only_here(conversation)
+        copied = self.store.one("SELECT 1 AS x FROM task_events WHERE conversation = ? AND data LIKE '%files_copy%' "
+                                "LIMIT 1", (conversation,))
         # The thread's own text (messages is what the model was shown as history), its journal rows and events.
         for task_id in ids:
             for table in ("task_calls", "task_journal"):
@@ -769,6 +776,20 @@ class Tasks:
                 shot.unlink(missing_ok=True)
         for upload_id in files:
             shutil.rmtree(attached.attached_dir() / upload_id, ignore_errors=True)
+        from ..safety import file_passwords
+        file_passwords.RECENT.forget(conversation)          # passwords that opened its files, held in memory
+        sandbox = getattr(self.daemon.svc, "sandbox", None)
+        if copied and sandbox is not None:
+            # The copies of shared files its tasks put in the sandbox (files_copy), unlocked PDFs among them, go with
+            # the files the owner attached (a task removes its own as it ends; this is for one that could not). A
+            # sandbox that cannot be reached now keeps them listed, and a later task's end removes them.
+            from ..sandbox import files as sandbox_files
+
+            async def forget() -> None:
+                with contextlib.suppress(Exception):
+                    await sandbox_files.forget_copies(sandbox, conversation)
+            with contextlib.suppress(RuntimeError):         # no event loop: nothing to run it on
+                asyncio.get_running_loop().create_task(forget())
         return True
 
     def _attached_only_here(self, conversation: str) -> set[str]:

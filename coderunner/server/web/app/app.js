@@ -480,10 +480,12 @@ class TaskView {
       case "activity":
         if (e.event === "approval.requested") {
           this.ask(e);
-          this.feed.push({id: `appr-${e.id}`, name: "approval", title: "Requested your approval", sub: trunc(e.summary || e.kind || "", 90), state: "pivot", ts: e.ts || Date.now() / 1000, duration: null});
+          this.feed.push({id: `appr-${e.id}`, name: "approval", title: e.kind === "files.password" ? "Asked for a password" : "Requested your approval", sub: trunc(e.summary || e.kind || "", 90), state: "pivot", ts: e.ts || Date.now() / 1000, duration: null});
           scheduleDeck();
+        } else if (e.event === "approval.again") {
+          state.approvals.get(e.id)?.again?.();     // the password typed did not open the file: asked once more
         } else if (e.event === "approval.decided") {
-          closeAsk(e.id, e.status === "approved" ? true : e.status === "denied" ? false : "late");
+          closeAsk(e.id, e.status === "approved" ? true : e.status === "denied" ? false : e.status === "failed" ? "failed" : "late");
           const item = this.feed.find((x) => x.id === `appr-${e.id}`);
           if (item) item.state = e.status === "approved" ? "ok" : "err";
           scheduleDeck();
@@ -545,6 +547,7 @@ class TaskView {
   }
 
   ask(e) {
+    if (e.kind === "files.password") return this.askPassword(e);
     const handoff = e.kind === "browser.handoff";
     const mac = e.kind === "browser.mac";               // a blocked site, to go on in the browser on this Mac
     const onMac = handoff && e.detail?.browser === "mac" && shellBrowser;     // a step that is the owner's, there
@@ -654,6 +657,74 @@ class TaskView {
     this.setNow("Waiting for you");
     state.approvals.set(e.id, {conversation: state.conversation, card, row, handoff});
     if (!state.pending.has(e.id) && e.ts && Date.now() / 1000 - e.ts > 5) closeAsk(e.id, null);
+    card.scrollIntoView({block: "nearest", behavior: gently()});
+  }
+
+  // A protected file's password, typed here and sent to the task alone (never to the model): the file's name, its
+  // folder small under it, the field, Remember, Open. Enter opens; a password that did not open it is asked again
+  // on this card, at most three times in all.
+  askPassword(e) {
+    const path = String(e.target || ""), cut = path.lastIndexOf("/");
+    const name = path.slice(cut + 1) || String(e.summary || "").replace(/^Password for /, "");
+    const card = el("div", "ask ask-password");
+    card.appendChild(el("div", "ask-title", "Needs a password"));
+    card.appendChild(el("div", "", `Password for ${name}`));
+    if (cut > 0) {
+      const where = el("div", "ask-where", path.slice(0, cut).split("/").slice(-2).join("/"));
+      where.title = path.slice(0, cut);
+      card.appendChild(where);
+    }
+    const form = el("form", "ask-secret"), field = el("input", "ask-field-input");
+    field.type = "password";
+    field.autocomplete = "off";
+    field.spellcheck = false;
+    field.placeholder = "Password";
+    field.setAttribute("aria-label", `Password for ${name}`);
+    const remember = el("label", "ask-check"), box = el("input", "");
+    box.type = "checkbox";
+    remember.append(box, el("span", "", "Remember"));
+    remember.title = "Keep it in your Keychain for this folder";
+    const wrong = el("div", "ask-wrong", "That password didn't open it.");
+    wrong.hidden = true;
+    form.append(field, wrong, remember);
+    const row = el("div", "row"), before = this.now?.what.textContent || "Working";
+    const open = el("button", "btn primary", "Open"), skip = el("button", "btn danger", "Skip");
+    open.type = "submit";
+    skip.type = "button";
+    row.append(open, skip);
+    form.appendChild(row);
+    card.appendChild(form);
+    const busy = (on) => { field.disabled = open.disabled = skip.disabled = on; };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const password = field.value;
+      if (!password) { field.focus(); return; }
+      field.value = "";             // out of the page once read: the request carries it, nothing keeps it
+      wrong.hidden = true;
+      busy(true);
+      try { await api(`/api/approvals/${e.id}`, {method: "POST", body: JSON.stringify({allow: true, password, remember: box.checked})}); }
+      catch (err) { busy(false); field.focus(); notice(err.message); return; }
+      this.setNow(before);
+    };
+    skip.onclick = async () => {
+      busy(true);
+      try { await api(`/api/approvals/${e.id}`, {method: "POST", body: JSON.stringify({allow: false})}); }
+      catch (err) { busy(false); notice(err.message); return; }
+      closeAsk(e.id, false);
+      this.setNow(before);
+    };
+    this.say(card);
+    this.setNow("Waiting for you");
+    const again = () => {
+      if (card.classList.contains("closed")) return;      // a thread read again: it ended long ago
+      busy(false);
+      wrong.hidden = false;
+      field.focus();
+      this.setNow("Waiting for you");
+    };
+    state.approvals.set(e.id, {conversation: state.conversation, card, row, handoff: false, secret: true, again});
+    if (!state.pending.has(e.id) && e.ts && Date.now() / 1000 - e.ts > 5) closeAsk(e.id, null);
+    else field.focus({preventScroll: true});
     card.scrollIntoView({block: "nearest", behavior: gently()});
   }
 
@@ -816,6 +887,12 @@ function closeAsk(id, allowed) {
   if (!entry || (entry.card.classList.contains("closed") && (allowed === null || entry.final))) return;
   entry.final = allowed !== null;
   entry.card.classList.add("closed");
+  if (entry.secret) {             // a password card: its field goes with it
+    entry.card.querySelector("form")?.replaceWith(entry.row);
+    entry.row.replaceChildren(el("span", "muted small", allowed === "late" ? "Not answered in time" : allowed === null ? "Answered" :
+                                                        allowed === "failed" ? "Didn't open" : allowed ? "Opened" : "Skipped"));
+    return;
+  }
   // A turn on the computer that ended (the page moved on, or Skip): the screen goes back to the task.
   if (entry.handoff && control) setControl(false);
   entry.row.replaceChildren(el("span", "muted small", allowed === "late" ? "Not answered in time" : allowed === null ? "Answered" :
@@ -1986,6 +2063,8 @@ function followTo(tool, task) {
 // ---- Code: the files the task writes on its computer ------------------------------
 // Each write_file and edit_file arrives with the file as it now is; files a command made are named, and read from
 // the sandbox when opened. Shown as text, read-only: nothing here runs or renders what the assistant wrote.
+// A tab is keyed by the file's name as the owner knows it (e.name: the workspace by one name where its two names are
+// one folder); file.at is the path it is read again from, which the sandbox gave.
 const code = {conversation: "", files: new Map(), open: "", picked: false};
 
 function codeReset(conversation) {
@@ -1998,17 +2077,20 @@ function codeReset(conversation) {
 function codeSaw(e, live, task) {
   if (e.conversation && e.conversation !== code.conversation) codeReset(e.conversation);
   const paths = e.type === "file" ? [e.path] : (e.paths || []);
-  for (const path of paths) {
-    const known = code.files.get(path) || {};
-    code.files.delete(path);                     // the latest goes last, as the newest tab
-    code.files.set(path, e.type === "file"
-      ? {body: e.body || "", lines: e.lines || 0, cut: !!e.cut, line: e.line || 0, until: e.until || 0, op: e.op, made: false, fresh: live}
-      : {...known, body: null, made: !known.op, op: known.op, fresh: live, line: 0, until: 0});
-  }
+  const names = e.type === "file" ? [e.name || e.path] : paths.map((path, i) => (e.names || [])[i] || path);
+  names.forEach((name, i) => {
+    const known = code.files.get(name) || {};
+    code.files.delete(name);                     // the latest goes last, as the newest tab
+    // A live file cut to its preview is read whole when opened; one read back with the thread stays as it was then.
+    code.files.set(name, e.type === "file"
+      ? {at: paths[i], body: e.body || "", lines: e.lines || 0, cut: !!e.cut, more: live && !!e.cut, line: e.line || 0, until: e.until || 0, op: e.op, made: false, fresh: live}
+      : {...known, at: paths[i], body: null, more: false, made: !known.op, op: known.op, fresh: live, line: 0, until: 0});
+  });
   while (code.files.size > 30) code.files.delete(code.files.keys().next().value);
+  if (code.open && !code.files.has(code.open)) Object.assign(code, {open: "", picked: false});   // its tab went
   $("viewCode").hidden = false;
-  if (e.type === "file" && (!code.picked || !live)) code.open = e.path;
-  else if (!code.open && paths.length) code.open = paths[0];
+  if (e.type === "file" && (!code.picked || !live)) code.open = names[0];
+  else if (!code.open) code.open = names.find((name) => code.files.has(name)) || [...code.files.keys()].pop() || "";
   if (view === "code") drawCode();
   else if (e.type === "file" && live) followTo("write_file", task);   // its tool event came first, with nothing to show yet
 }
@@ -2029,19 +2111,25 @@ async function drawCode() {
   const box = $("codeView");
   if (!file) { box.replaceChildren(); return; }
   file.fresh = false;
-  if (file.body === null) {
-    box.replaceChildren(el("div", "code-note", "Reading…"));
-    const wanted = code.open;
+  if (file.body === null || file.more) {
+    const wanted = code.open, preview = file.body !== null;
+    file.more = false;                           // a cut preview is read whole once; it shows meanwhile
+    if (preview) paintCode(box, strip, file);
+    else box.replaceChildren(el("div", "code-note", "Reading…"));
     try {
-      const got = await api(`/api/sandbox/file?path=${encodeURIComponent(wanted)}`);
+      const got = await api(`/api/sandbox/file?path=${encodeURIComponent(file.at || wanted)}`);
       if (code.files.get(wanted) !== file) return;   // a newer write of the file came while it was read
       Object.assign(file, {body: got.body, lines: got.lines, cut: got.cut});
     } catch (err) {
-      if (code.open === wanted && code.files.get(wanted) === file) box.replaceChildren(el("div", "code-note", err.message));
+      if (!preview && code.open === wanted && code.files.get(wanted) === file) box.replaceChildren(el("div", "code-note", err.message));
       return;
     }
     if (code.open !== wanted) return;
   }
+  paintCode(box, strip, file);
+}
+
+function paintCode(box, strip, file) {
   const rows = file.body.split("\n");
   if (rows.length > 1 && rows[rows.length - 1] === "") rows.pop();
   const from = file.line || 0, to = file.until || from;

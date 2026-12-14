@@ -118,6 +118,22 @@ class RecoveryUnitTests(unittest.TestCase):
                          ("news.example/world?", "3"))
         self.assertIsNone(recovery.result_list("https://shop.example/p/cola-500ml"))
 
+    def test_a_search_engines_pages_under_a_countrys_address_are_search_pages_and_its_news_is_not(self):
+        for url in ("https://www.google.co.uk/search?q=best+ramen", "https://www.google.de/search?q=x",
+                    "https://www.google.com.au/search?q=x", "https://uk.search.yahoo.com/search?p=ramen",
+                    "https://search.yahoo.com/search?p=ramen", "https://www.bing.com/search?q=ramen"):
+            self.assertTrue(recovery.is_search_url(url), url)
+        for url in ("https://news.yahoo.com/best-ramen-osaka", "https://finance.yahoo.com/quote/X",
+                    "https://www.googleblog.example/post", "https://brave.com/blog/"):
+            self.assertFalse(recovery.is_search_url(url), url)
+        # Counted as the run counts sites for the best of something: a news page is one, a results page is not.
+        page = lambda url: recovery.PageRecord(url, recovery.reg_host(url), "", 1)
+        nudge = verify.needs_sources_nudge("best ramen spots osaka", "Try Kadoya.", [
+            page("https://www.google.co.uk/search?q=best+ramen+osaka"), page("https://news.yahoo.com/ramen"),
+            page("https://ramenblog.example/osaka")])
+        self.assertIn("only 2 sites (ramenblog.example, yahoo.com)", nudge)
+
+
 class VerifyUnitTests(unittest.TestCase):
     def test_a_request_written_in_another_language_wants_the_answer_in_it(self):
         german = ("Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
@@ -134,6 +150,51 @@ class VerifyUnitTests(unittest.TestCase):
         german_plan = ("| Woche | Montag | Samstag |\n|---|---|---|\n| 1 | 2 km | 3 km |\n"
                        "Die anderen Tage sind Ruhetage, und am Sonntag ist eine Pause mit einem Spaziergang. " * 2)
         self.assertEqual(verify.build_repair_prompt(german, german_plan, [], read_pages=False), ("", False))
+
+    def test_an_answer_mostly_in_english_is_not_taken_for_the_request_language(self):
+        # A Portuguese request got an English answer with a few Portuguese words (place names, "mesmo site").
+        request = ("Quero ir de ônibus de Vila Nova até Porto Alto na sexta-feira de manhã. Me passa três opções com "
+                   "horário, empresa, preço e link para cada uma.")
+        english = ("Three buses that morning, all on [Rodo A](https://rodo.example/x):\n\n"
+                   "- 07:00 → 13:00, R$ 99,90 (Terminal da Lapa) — mesmo site\n"
+                   "- 08:00 → 14:00, R$ 109,90 (Praça da Sé, \"MUITO POPULAR\") — mesmo site\n\n"
+                   "The 07:00 is the cheapest; the 08:00 arrives at the other terminal for only R$ 10 more. Note: "
+                   "prices are per person and subject to availability on the page.")
+        self.assertIn("Portuguese", verify.build_repair_prompt(request, english, [], read_pages=False)[0])
+        portuguese = ("Três ônibus de manhã, todos na [Rodo A](https://rodo.example/x):\n\n"
+                      "- 07:00 → 13:00, R$ 99,90 (Terminal da Lapa)\n- 08:00 → 14:00, R$ 109,90\n\n"
+                      "O das 07:00 é o mais barato.")
+        self.assertNotIn("Portuguese", verify.build_repair_prompt(request, portuguese, [], read_pages=False)[0])
+        # A German table, then a paragraph in English: half the reply is not in the language asked.
+        german = verify.LANG_CHECKS[0][2]
+        table = ("| Woche | Mo | Mi | Sa |\n|---|---|---|---|\n| 1 | 2 km | 3 km | 4 km |\n| 2 | 3 km | 3 km | 5 km |\n\n"
+                 "Die Ruhetage sind Di, Do und So, und am Sonntag ist eine Pause.")
+        self.assertTrue(german(table))
+        self.assertFalse(german(table + "\n\nMake sure you warm up before each run and stop if anything hurts. If "
+                                        "you feel tired, repeat the week before moving on to the next one."))
+
+    def test_an_answer_in_the_language_with_english_names_and_titles_still_passes(self):
+        # A needless rewrite costs a model turn: product and brand names, quoted or bold English titles, links and
+        # a table of figures are not English prose.
+        german, french, spanish = (verify.LANG_CHECKS[i][2] for i in range(3))
+        self.assertTrue(german("Der Nordwind \"SoundCore Life Q30 Wireless Noise Cancelling\" kostet 79 € bei "
+                               "[Shop A for the best deals](https://a.example/p/1). Der Brightline Pro Max Ultra liegt "
+                               "bei 99 €, beide mit USB-C und Bluetooth 5.3."))
+        self.assertTrue(german("Drei Serien, die im März auf Streamly laufen:\n\n"
+                               "1. **The Last of the Harbour Lights** – Staffel 2 ab dem 4. März\n"
+                               "2. **Into the Quiet Valley** – neue Folgen jeden Freitag\n"
+                               "3. **A Song for the North** – die ganze Staffel am 20. März\n\n"
+                               "Mein Tipp ist die erste, weil sie die besten Kritiken hat."))
+        self.assertTrue(german("Auf [shop.example](https://shop.example/) habe ich drei Verbindungen von Nordstadt "
+                               "nach Südheim gefunden – alle ohne Umstieg, mit einem Preis ab 56,99 € für die 2. Klasse."))
+        self.assertTrue(german("| Abfahrt | Ankunft | Preis |\n|---|---|---|\n| 08:36 | 12:37 | 56,99 € |\n"
+                               "| 09:10 | 13:02 | 39,99 € |\n\nAlle Preise gelten pro Person, ohne Rabattkarte."))
+        self.assertTrue(french("Le livre « The Name of the Wind » coûte 9,90 € chez [Librairie A](https://a.example/b)."
+                               " C'est le moins cher des trois, et il est livré en deux jours."))
+        self.assertTrue(spanish("El tren Rápido sale a las 07:30 y llega a las 10:15; el precio es de 29 €. Bluewing "
+                                "Business Class cuesta 45 € con salida a las 08:00."))
+        self.assertTrue(german("Ich konnte die Seite nicht öffnen."))
+        self.assertFalse(german("Here are three machines under 500 €: Machine A, B, C. I recommend A."))
 
     def test_a_partial_answer_is_still_asked_for_the_request_language(self):
         request = "Compare o preço do iPhone 16 de 128 GB na Amazon e no Mercado Livre. Diga qual é mais barato."
@@ -182,6 +243,39 @@ class VerifyUnitTests(unittest.TestCase):
         bad_date = "Purchased 14 March 2025, 2-year warranty to 13 March 2027, Care+ adds 3 years after that, ending 13 March 2028."
         self.assertTrue(verify.needs_python_nudge(doc_req, bad_date, {"files_search", "file_read"}, True))
         self.assertEqual(verify.needs_python_nudge(doc_req, bad_date, {"files_search", "file_read", "run_python"}, True), "")
+
+    def test_the_best_of_something_is_not_answered_from_one_list(self):
+        page = lambda url: recovery.PageRecord(url, recovery.reg_host(url), "", 1)
+        search = page("https://www.bing.com/search?q=best+ramen+osaka")
+        blog = page("https://ramenblog.example/osaka-top-10")
+        nudge = verify.needs_sources_nudge("find best ramen spots osaka", "Try Menya Joroku and Kadoya.", [search, blog])
+        self.assertIn("only 1 site (ramenblog.example)", nudge)       # the search page is not a source
+        self.assertIn("at least 2 more", nudge)
+        three = [search, blog, page("https://www.timeout.com/osaka/ramen"), page("https://kadoya.example/")]
+        self.assertEqual(verify.needs_sources_nudge("find best ramen spots osaka", "Try Kadoya.", three), "")
+        from coderunner.server import realworld
+        picks = [task.prompt for task in realworld.PICKS]
+        self.assertEqual(len(picks), 6)
+        # Open picks: every request of the picks check, and the same asked other ways. "on a budget" and "on sale"
+        # name no site, and "from France" is where the thing is from.
+        for request in (*picks, "what are the best coffee shops in lisbon", "best laptop on a budget",
+                        "best wireless earbuds on sale", "best cheese from France", "top three ramen shops in osaka",
+                        "Best ramen in Osaka?", "best news apps for android"):
+            self.assertTrue(verify.needs_sources_nudge(request, "An answer.", [blog]), request)
+        # Not an open pick: a best month or day, a greeting, a deal hunt, the news, a source named or ruled out, or
+        # a long, detailed request.
+        for request in ("what's the best month to visit goa", "best day for a picnic this week",
+                        "best price for this phone on amazon.in", "top three headlines from The Hindu",
+                        "top three headlines from the hindu", "top 5 news stories today",
+                        "Find the best deals", "find the best deals on flights", "good morning",
+                        "Good morning! What's on today?", "great job, thanks", "good day", "top up my phone",
+                        "best ramen osaka, no browsing", "best ramen osaka from memory",
+                        "best ramen osaka, don't search the web", "best ramen osaka from tabelog only",
+                        "best ramen osaka on reddit", "best ramen near the station on Tabelog",
+                        "Which is the best phone under 30000 according to two review sites?",
+                        "best laptop under $1000 " + "with a long list of needs " * 6):
+            self.assertEqual(verify.needs_sources_nudge(request, "An answer.", [blog]), "", request)
+        self.assertEqual(verify.needs_sources_nudge("best ramen osaka", "I couldn't find any lists.", [blog]), "")
 
     def test_repair_prompt_catches_missing_rec_table_language_and_links(self):
         pages = [
@@ -244,6 +338,16 @@ class VerifyUnitTests(unittest.TestCase):
         self.assertIn("Markdown table", comb)
         self.assertIn("recommendation", comb)
 
+    def test_a_recommendation_is_asked_for_only_where_the_request_wants_a_choice(self):
+        figures = "Groceries came to $2,004.23, Travel to $1,101.40 and Dining to $686.63."
+        fact, _ = verify.build_repair_prompt(
+            "Add up what I spent in each category and tell me which shop I spent the most at.", figures, [], False)
+        self.assertNotIn("recommendation", fact)
+        for request in ("Compare these two kettles and tell me which one to get.",
+                        "Check both shops and tell me which is better value."):
+            choice, _ = verify.build_repair_prompt(request, "The Alder costs $40 and the Birch $55.", [], False)
+            self.assertIn("recommendation", choice)
+
     def test_dead_landed_url_evicted_and_raw_trail_url_preferred(self):
         mon = recovery.RunMonitor()
         # /missing redirects to /404 -> BOTH /missing and /404 must be excluded from verified_pages(trail)
@@ -260,6 +364,24 @@ class VerifyUnitTests(unittest.TestCase):
         urls = [p.url for p in pages]
         self.assertEqual(urls, ["https://shop.example/p?q=" + "a" * 50])
         self.assertNotIn("https://shop.example/404", urls)
+
+    def test_links_with_no_page_opened_are_questioned_only_when_no_other_tool_read_pages(self):
+        request = "Find two prepaid plans with 2 GB a day and give me the links."
+        answer = "Plan A is ₹500 ([Plans](https://plans.example/news)); Plan B is ₹550 ([Other](https://other.example/))."
+        reads = {"browser_search", "web_read"}
+        self.assertIn(verify.NO_PAGE_OPENED, verify.build_repair_prompt(request, answer, [], True, tools_used=reads)[0])
+        # The browser driver opens pages this run does not see; a link the owner gave, a search page or the
+        # sandbox's own server is not a page made up from the results.
+        self.assertEqual(verify.build_repair_prompt(request, answer, [], True,
+                                                    tools_used=reads | {"browser_task"}), ("", False))
+        for own in ("https://plans.example/news", "https://www.bing.com/search?q=plans",
+                    "http://127.0.0.1:8765/plans.html"):
+            linked = f"Plan A is ₹500 ([Plans]({own}))."
+            self.assertNotIn(verify.NO_PAGE_OPENED, verify.build_repair_prompt(
+                f"Read {own} and give me the links." if "plans.example" in own else request, linked, [], True,
+                tools_used=reads)[0], own)
+        self.assertNotIn(verify.NO_PAGE_OPENED, verify.build_repair_prompt(request, answer, [], False,
+                                                                           tools_used=reads)[0])
 
     def test_without_meta_strips_final_answer_narration(self):
         raw = "Lhotse confirmed: 8,516 m. All three verified. Final answer:\n\nEverest, K2, Kangchenjunga."
@@ -308,6 +430,85 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake.requests[-1]["tool_choice"], "none")
             self.assertTrue(any(e["event"] == "agent.answer_verified" for e in svc.audit.tail()))
             await svc.llm.aclose()
+
+    async def _run_with_reads(self, pages: list[dict], answer: str) -> tuple[str, str]:
+        """A run that searches, reads with web_read (the reader answering with `pages`), then answers; (the
+        repair request, the reply)."""
+        from unittest import mock
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser = FakeBrowser("")
+            svc.llm = LLM(fake.base_url, "test")
+            svc.registry = build_registry(svc)
+            fake.script = [tool_call("browser_search", {"query": "prepaid plans 2 GB a day 30 days"}),
+                           tool_call("web_read", {"urls": [p["url"] for p in pages]}),
+                           {"role": "assistant", "content": answer},
+                           {"role": "assistant", "content": "Rewritten: Plan A costs ₹500 for 30 days."}]
+            ctx = RunContext(conversation="reads-1")
+            with mock.patch("coderunner.agent.reader.read_many", new=mock.AsyncMock(return_value=pages)):
+                reply = await Agent(svc, svc.llm, svc.registry).run(
+                    ctx, "Which two prepaid plans give 2 GB a day for 30 days? A table with price and the link.")
+            await svc.llm.aclose()
+            last = fake.requests[-1]["messages"][-1]
+            return (last["content"] if last["role"] == "user" else ""), reply
+
+    async def test_pages_read_with_web_read_ground_the_answers_links(self):
+        # A run that read articles with web_read only linked each plan to its site's front page.
+        article = "https://plans.example/news/plan-a-30-days-2gb"
+        pages = [{"ok": True, "url": article, "title": "Plan A", "content": "Plan A: ₹500, 2 GB a day, 30 days."},
+                 {"ok": False, "url": "https://other.example/plan-b", "error": "HTTP 503"}]
+        answer = ("| Plan | Price | Link |\n|---|---|---|\n| A | ₹500 | [Plans](https://plans.example/news) |\n"
+                  "| B | ₹550 | [Other](https://other.example/) |")
+        repair, _ = await self._run_with_reads(pages, answer)
+        self.assertIn("Replace", repair)
+        self.assertIn(article, repair)
+        self.assertNotIn("other.example", repair)                # a failed read is not an opened page
+        mon = recovery.RunMonitor()
+        trail = [{"action": "open", "url": article, "ok": True}]
+        self.assertIn(article, verify.sources_line("Plan A's price, with the link.", "Plan A costs ₹500 a month "
+                                                   "and gives 2 GB a day for 30 days.", mon.verified_pages(trail)))
+
+    async def test_links_when_every_page_read_failed_are_taken_out(self):
+        # Four reads came back 404, and the answer linked front pages written from the search results.
+        pages = [{"ok": False, "url": "https://plans.example/news/plan-a", "status": 404, "error": "HTTP 404"},
+                 {"ok": False, "url": "https://other.example/plan-b", "status": 404, "error": "HTTP 404"}]
+        answer = ("| Plan | Price | Link |\n|---|---|---|\n| A | ₹500 | [Plans](https://plans.example/news) |\n"
+                  "| B | ₹550 | [Other](https://other.example/) |")
+        repair, _ = await self._run_with_reads(pages, answer)
+        self.assertIn(verify.NO_PAGE_OPENED, repair)
+
+    async def test_web_read_keeps_the_address_asked_for_and_an_empty_read_is_no_page_read(self):
+        import httpx
+
+        from coderunner.agent import reader
+
+        def handler(request):
+            if request.url.host == "cafes.example":       # moved: the address asked for redirects
+                return httpx.Response(301, headers={"location": "https://www.cafes.example/lisbon/"})
+            return httpx.Response(200, html="<html><head><title>Cafes</title></head><body><p>"
+                                            + "Cafe One opens at 7. " * 40 + "</p></body></html>")
+        read = await reader.read_many(["http://cafes.example/lisbon"], transport=httpx.MockTransport(handler))
+        self.assertEqual((read[0]["url"], read[0]["asked"]), ("https://www.cafes.example/lisbon/",
+                                                              "http://cafes.example/lisbon"))
+        from unittest import mock
+        svc = Svc()
+        svc.browser = FakeBrowser("")
+        registry = build_registry(svc)
+        events = []
+        ctx = RunContext(conversation="reads-2", events=events.append)
+        pages = [{"ok": True, "url": "https://www.cafes.example/lisbon/", "asked": "http://cafes.example/lisbon",
+                  "title": "Cafes", "content": "Cafe One opens at 7."},
+                 {"ok": True, "url": "https://blank.example/list", "asked": "https://blank.example/list",
+                  "title": "", "content": "  "}]
+        with mock.patch("coderunner.agent.reader.read_many", new=mock.AsyncMock(return_value=pages)):
+            await registry.invoke("web_read", {"urls": [p["asked"] for p in pages]}, ctx)
+        self.assertEqual([e for e in events if e.get("type") == "web_read"],
+                         [{"type": "web_read", "url": "https://www.cafes.example/lisbon/",
+                           "asked": "http://cafes.example/lisbon"}])
+        self.assertEqual([(t["url"], t["ok"]) for t in ctx.trail],
+                         [("https://www.cafes.example/lisbon/", True), ("https://blank.example/list", False)])
+        self.assertEqual([p.url for p in recovery.RunMonitor().verified_pages(ctx.trail)],
+                         ["https://www.cafes.example/lisbon/"])
 
     async def test_eval_runner_resolves_active_openai_server(self):
         from coderunner.core.config import Config

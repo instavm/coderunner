@@ -323,6 +323,24 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(re.search(parts["news"]["three items"], news, re.I | re.S))
         self.assertFalse(re.search(parts["news"]["three items"], news.split("\n\n")[0], re.I | re.S))
 
+    def test_bold_figures_and_labels_count_for_a_tasks_parts(self):
+        # A correct German plan whose table had "| **8** |" for its last week failed "missing eight weeks".
+        from coderunner.server import realworld
+        plan = next(t for t in realworld.EVERYDAY if t.name == "laufplan")
+        rows = "\n".join(f"| **{n}** | Mo: {n + 1} km locker – Mi: Ruhetag – Sa: {n + 2} km |" for n in range(1, 9))
+        answer = ("Hier ist dein Plan für den ersten 10-km-Lauf ab Montag, 4. Januar 2027, mit einer Pause nach "
+                  "jedem Lauf und der Steigerung, die du dir wünschst:\n\n| Woche | Läufe |\n|---|---|\n" + rows)
+        self.assertEqual(realworld.grade(plan, answer, [], [], [])[0], "passed")
+        for row in ("| 8. | Sa: 10 km |", "| W8 | Sa: 10 km |", "8. Woche: Sa 10 km"):
+            self.assertNotIn("eight weeks", realworld.grade(plan, answer.replace(rows, row), [], [], [])[1], row)
+        self.assertIn("eight weeks", realworld.grade(plan, answer.replace(rows, "| **7** | Sa: 9 km |"), [], [], [])[1])
+        task = realworld.Real("plans", "bills", "", "", {"84 days": r"84\s?days", "a pick": r"best value"}, links=0)
+        self.assertEqual(realworld.grade(task, "Both run **84** days; the __best value__ is Plan B.", [], [], [])[0],
+                         "passed")
+        steps = realworld.Real("steps", "subscription", "", "", {"the steps": realworld.STEPS}, links=0)
+        self.assertEqual(realworld.grade(steps, "* Write to the club.\n* Then send the form back.", [], [], [])[0],
+                         "passed")
+
     def test_tasks_abroad_are_graded_in_their_own_language_and_currency(self):
         from coderunner.server import realworld
         world = {t.name: t for t in realworld.WORLD}
@@ -348,6 +366,111 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state, "passed", why)
         self.assertIn("scores of 90% or more", realworld.grade(world["streaming"], films.replace("96%", "86%")
                                                                .replace("100%", "88%"), [], [], [])[1])
+
+    def test_a_pick_of_the_best_is_graded_on_several_sites_read(self):
+        from coderunner.server import realworld
+        ramen = next(t for t in realworld.PICKS if t.name == "ramen")
+        answer = ("Try [Menya Joroku](https://tabelog.com/osaka/a) and [Kadoya Shokudo](https://www.timeout.com/osaka/b), "
+                  "both on more than one list.")
+        one = ["https://www.bing.com/search?q=ramen", "https://tabelog.com/osaka/a"]
+        state, why, _ = realworld.grade(ramen, answer, one, [], [])
+        self.assertEqual(state, "failed")
+        self.assertIn("read 1 of 3 sites", why)         # the search page is not a source
+        three = one + ["https://www.timeout.com/osaka/b", "https://www.japan-guide.com/r"]
+        state, why, _ = realworld.grade(ramen, answer, three, [], [])
+        self.assertEqual(state, "passed", why)
+
+    def test_a_pick_of_the_best_links_only_pages_it_read(self):
+        from coderunner.server import realworld
+        ramen = next(t for t in realworld.PICKS if t.name == "ramen")
+        sites = ["https://www.bing.com/search?q=ramen", "https://ramen.example/osaka?area=namba#top",
+                 "https://www.guide.example/osaka/best-ramen", "https://news.example/ramen-ranking"]
+
+        def grade(*links, visited=sites, events=None):
+            answer = "Two picks: " + " and ".join(f"[Shop]({link})" for link in links) + "."
+            return realworld.grade(ramen, answer, visited, [], [], events=events)
+
+        # The very pages read, written with or without "www.", a fragment or a trailing slash, over http or https.
+        self.assertEqual(grade("https://ramen.example/osaka?area=namba", "http://guide.example/osaka/best-ramen/#a")[0],
+                         "passed")
+        # A made-up address on a site it read, or the same page with another query, is not a page it read.
+        state, why, _ = grade("https://ramen.example/osaka?area=namba", "https://ramen.example/osaka/kadoya")
+        self.assertEqual((state, why), ("failed", "1 of 2 links to pages it opened"))
+        self.assertEqual(grade("https://ramen.example/osaka?area=umeda", "https://news.example/ramen-ranking")[1],
+                         "1 of 2 links to pages it opened")
+        # Two pages of one site are two links, with three sites read.
+        two = [*sites, "https://news.example/ramen-ranking/page-2"]
+        self.assertEqual(grade("https://news.example/ramen-ranking", "https://news.example/ramen-ranking/page-2",
+                               visited=two)[0], "passed")
+        # A page that redirected: the browser and the reader each keep the address asked for and where it landed.
+        moved = [{"type": "activity", "event": "browser.open", "url": "http://old.example/ramen",
+                  "page": "https://ramen.example/osaka/best"},
+                 {"type": "web_read", "url": "https://www.guide.example/osaka/ramen/", "asked": "http://guide.example/r"}]
+        self.assertEqual(grade("http://old.example/ramen", "https://guide.example/r", events=moved)[0], "passed")
+        self.assertEqual(grade("https://ramen.example/osaka/best", "https://www.guide.example/osaka/ramen",
+                               events=moved)[0], "passed")
+        # A failed or blocked browser step opened nothing.
+        failed = [{"type": "activity", "event": "browser.open", "url": "https://made-up.example/a", "ok": False},
+                  {"type": "activity", "event": "browser.blocked", "url": "https://made-up.example/b"}]
+        self.assertEqual(grade("https://made-up.example/a", "https://made-up.example/b", events=failed)[1],
+                         "0 of 2 links to pages it opened")
+
+    def test_a_pick_counts_sites_as_the_run_does(self):
+        from coderunner.server import realworld
+        ramen = next(t for t in realworld.PICKS if t.name == "ramen")
+        answer = "[A](https://ramen.example/osaka) and [B](https://guide.example/osaka)."
+        # A results page under a country's address is no site read; Yahoo's news is one.
+        searched = ["https://www.google.co.uk/search?q=ramen", "https://uk.search.yahoo.com/search?p=ramen",
+                    "https://ramen.example/osaka", "https://guide.example/osaka"]
+        self.assertEqual(realworld.grade(ramen, answer, searched, [], [])[:2], ("failed", "read 2 of 3 sites"))
+        news = ["https://news.yahoo.com/ramen", "https://ramen.example/osaka", "https://guide.example/osaka"]
+        self.assertEqual(realworld.grade(ramen, answer, news, [], [])[0], "passed")
+        # A page read with no text in it was not read: the reader sends no web_read for it.
+        read = [{"type": "web_read", "url": "https://news.yahoo.com/ramen"}]
+        self.assertEqual(realworld.grade(ramen, answer, news[1:], [], [], events=read)[0], "passed")
+        self.assertEqual(realworld.grade(ramen, answer, news[1:], [], [], events=[])[1], "read 2 of 3 sites")
+
+    def test_a_short_answer_in_portuguese_is_graded_as_portuguese(self):
+        import re
+
+        from coderunner.server import realworld
+        short = ("Você tem três boas opções de manhã, saídas de São Paulo no dia 5, todas via Viação Azul: 06:00 → 13:30 "
+                 "(R$ 131,90), 10:00 → 16:30 (R$ 269,50) e 11:30 → 19:20 (R$ 124,90).")
+        english = ("Three morning departures that day from Rodoviária do Tietê to Rio de Janeiro: 07:30 → 13:45 "
+                   "(R$ 149,99), 08:15 → 14:20 and 09:30 → 15:40. Preço médio on the page: R$ 160.")
+        self.assertTrue(re.search(realworld.PORTUGUESE, short, re.I | re.S))
+        self.assertFalse(re.search(realworld.PORTUGUESE, english, re.I | re.S))
+
+    def test_five_dinners_named_in_one_sentence_count_as_five(self):
+        import re
+
+        from coderunner.server import realworld
+        five = next(t for t in realworld.EVERYDAY if t.name == "dinners").parts["five dinners"]
+        named = ("Five dinners for two (next week): veggie chilli, chickpea tikka masala, mushroom risotto, "
+                 "butternut squash lasagne, tofu stir-fry.\n\nPriced at one shop:\n- Kidney beans 400 g x2: 0.78")
+        self.assertTrue(re.search(five, named, re.I | re.S))
+        self.assertTrue(re.search(five, named.replace("lasagne, tofu", "lasagne and tofu"), re.I | re.S))
+        self.assertFalse(re.search(five, named.replace(", tofu stir-fry", ""), re.I | re.S))      # four of them
+
+    def test_a_one_bed_flat_written_with_a_hyphen_counts_as_one_bedroom(self):
+        import re
+
+        from coderunner.server import realworld
+        task = next(t for group in (realworld.WORLD, realworld.EVERYDAY) for t in group if "one bedroom" in t.parts)
+        one = task.parts["one bedroom"]
+        for said in ("£2,450 pcm, 1-bed furnished flat", "a 1 bed flat", "1 bedroom flat", "one-bedroom flat"):
+            self.assertTrue(re.search(one, said, re.I | re.S), said)
+        self.assertFalse(re.search(one, "a 2-bed flat on the 11th floor", re.I | re.S))
+
+    def test_a_plans_eighth_week_with_its_date_in_the_cell_counts_as_eight_weeks(self):
+        import re
+
+        from coderunner.server import realworld
+        eight = next(t for t in realworld.EVERYDAY if "eight weeks" in t.parts).parts["eight weeks"]
+        plan = "| Woche | Montag | Samstag |\n|---|---|---|\n| 7 (15. Feb) | 3 km | 6 km |\n| 8 (22. Feb) | 2,5 km | ruhen |"
+        self.assertTrue(re.search(eight, plan, re.I | re.S))
+        self.assertFalse(re.search(eight, plan.replace("| 8 (22. Feb) | 2,5 km | ruhen |", "| 7b | 8 km | ruhen |"),
+                                   re.I | re.S))
 
     def test_headless_handoff_requires_the_right_form_step_or_an_observed_wall(self):
         from coderunner.browser.errors import HEADLESS_HANDOFF
@@ -529,6 +652,28 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
             if task.name == "llmrepos":
                 changed = changed.replace("Apache-2.0", "BSD")
             self.assertEqual(realworld.grade(task, changed, visited, [], [])[0], "failed", task.name)
+
+    def test_the_picks_and_files_checks_are_registered_and_run_and_shown_from_the_command_line(self):
+        from coderunner import cli
+        from coderunner.server import filesuite, realworld
+        self.assertIs(check_module.SUITES["picks"], realworld.PICKS)
+        self.assertIs(check_module.SUITES["files"], filesuite.TASKS)
+        self.assertIn("picks", check_module.WEB)                # only the picks go on the web
+        self.assertNotIn("files", check_module.WEB)
+        shown = {"check": {"x": 0}, "picks": {"x": "picks"}, "files": {"x": "files"}, "real": {"result": None}}
+        for flag in ("picks", "files"):
+            args = cli.build_parser().parse_args(["check", f"--{flag}", "--last"])
+            with mock.patch.object(cli, "_daemon_up", return_value=True), \
+                    mock.patch.object(cli, "_admin", return_value=shown), \
+                    mock.patch.object(cli, "_print_check", return_value=0) as printed:
+                self.assertEqual(args.func(args, None), 0)
+            printed.assert_called_once_with({"x": flag})
+            args = cli.build_parser().parse_args(["check", f"--{flag}"])
+            with mock.patch.object(cli, "_daemon_up", return_value=True), \
+                    mock.patch.object(cli, "_admin", side_effect=RuntimeError("409: {\"error\": \"busy\"}")) as sent, \
+                    mock.patch("builtins.print"):
+                self.assertEqual(args.func(args, None), 1)
+            self.assertEqual(sent.call_args.args[3]["suite"], flag)
 
     def test_the_everyday_tasks_are_registered_and_worded_as_the_owner_would(self):
         import re

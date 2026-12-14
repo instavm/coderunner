@@ -301,9 +301,14 @@ def admin_app(svc, daemon) -> Starlette:
 
     async def decide(request: Request):
         body = await request.json()
+        # A file's password typed on the card goes to the waiting call (Policy.decide) and nowhere else: not
+        # into the reply, the approval's row or the audit log.
+        password = body.pop("password", None)
         try:
             approval = svc.policy.decide(request.path_params["id"], bool(body.get("allow")),
-                                         body.get("scope", "once"), principal(request))
+                                         body.get("scope", "once"), principal(request),
+                                         secret=password if isinstance(password, str) else "",
+                                         remember=bool(body.get("remember")))
         except (KeyError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         return JSONResponse(approval.public())
@@ -585,14 +590,14 @@ def admin_app(svc, daemon) -> Starlette:
             return JSONResponse({"error": "Which file?"}, status_code=400)
         if svc.sandbox is None:
             return JSONResponse({"error": "The assistant's computer is not running."}, status_code=503)
-        path = sandbox_files.resolve(path)
+        path = sandbox_files.resolve(path)       # the file itself: the tab keeps the path it was read by
         try:
             found = await sandbox_files.run(svc.sandbox, "read", path=path, shown=sandbox_files.READ_MOST)
         except (httpx.TransportError, OSError):
             return JSONResponse({"error": "The assistant's computer is not running."}, status_code=503)
         if found.get("error"):
             words = {"missing": "That file is gone.", "directory": "That is a folder.",
-                     "binary": "That file is not text."}.get(found["error"], "That file could not be read.")
+                     "binary": "That file is not text.", "special": "That is not a file."}.get(found["error"], "That file could not be read.")
             return JSONResponse({"error": words, "kind": found["error"]}, status_code=404)
         return JSONResponse({"path": path, "body": found.get("body", ""), "lines": found.get("lines", 0),
                              "cut": bool(found.get("cut"))})

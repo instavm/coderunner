@@ -64,8 +64,13 @@ SELECT_OPTION_JS = r"""function(choice) {
   const want = norm(choice).toLowerCase();
   const options = Array.from(this.options).filter(o => !o.disabled);
   const label = o => norm(o.label || o.text);
+  // The exact label or value first, then the text as a whole word or number of a label ("15" is "15 Sat"), and
+  // only then as part of one, never for a number: "1" is not "10 Fri".
+  const escaped = want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const whole = new RegExp('(^|[^\\p{L}\\p{N}])' + escaped + '($|[^\\p{L}\\p{N}])', 'u');
   const match = options.find(o => label(o).toLowerCase() === want) || options.find(o => o.value.toLowerCase() === want)
-    || options.find(o => label(o).toLowerCase().includes(want));
+    || options.find(o => whole.test(label(o).toLowerCase()))
+    || (/^[\d\s.,:/-]+$/.test(want) ? undefined : options.find(o => label(o).toLowerCase().includes(want)));
   if (!match) return {ok: false, error: 'no such option', options: options.slice(0, 60).map(label)};
   this.value = match.value;
   this.dispatchEvent(new Event('input', {bubbles: true}));
@@ -97,6 +102,31 @@ SLIDER_JS = r"""function(value) {
           min: number(range ? (this.min || '0') : aria('valuemin')),
           max: number(range ? (this.max || '100') : aria('valuemax')),
           text: aria('valuetext') || ''};
+}"""
+# A browser's own date or time field takes its value in one fixed form (2031-03-14, 07:30), set through the
+# element's own setter with the events typing sends; typed text does not reach its day, month and year parts.
+# A value the field refuses would empty it, so it is put back as it was. The field is read again after the
+# events too: a page's own change handler can reset it at once (taken, then not kept).
+DATE_FIELD_JS = r"""function(value) {
+  if (this.tagName !== 'INPUT') return {ok: false, value: ''};
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  const old = this.value;
+  set.call(this, value);
+  if (this.value !== value) {
+    set.call(this, old);
+    return {ok: false, value: this.value, min: this.min, max: this.max};
+  }
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return {ok: this.value === value, taken: true, value: this.value,
+          valid: this.validity ? this.validity.valid : true, min: this.min, max: this.max};
+}"""
+# What a field holds now, whether it is still in the page and whether it has the focus: read after the page
+# settled, to tell a value kept from one a reactive form reset later.
+FIELD_NOW_JS = r"""function() {
+  const root = this.getRootNode ? this.getRootNode() : document;
+  return {connected: this.isConnected, value: typeof this.value === 'string' ? this.value : '',
+          focused: !!root && root.activeElement === this};
 }"""
 # The text of a field and of the focused element, to tell whether typed text went in anywhere.
 FIELD_TEXT_JS = r"""function() {
@@ -203,12 +233,18 @@ LIST_JS = r"""function(start, count, limit) {
     }
   }
   if (!best) return {total: 0, items: [], links: []};
-  // An item's link is its first one that is shown and read out: a product's picture link is often hidden from
-  // screen readers (Amazon), and so has no number in the page text.
+  // An item's link is one that is shown and read out (a product's picture link is often hidden from screen
+  // readers, Amazon, and so has no number in the page text): its title's link, in or around its heading, else
+  // its first link that does not go back into the site's own image or video search. A search result's thumbnail
+  // comes before its title in some results, and its image-search link was shown and clicked for the result.
   const read = a => !a.closest('[aria-hidden="true"]') && boxed(a);
+  const heading = 'h1,h2,h3,h4,h5,h6,[role="heading"]';
+  const titled = (a, e) => { const h = a.closest(heading); return (h && e.contains(h)) || a.querySelector(heading); };
+  const pictures = a => a.origin === location.origin && /^\/(images|videos)(\/|$)/i.test(a.pathname);
   const shown = best.slice(start, start + count);
   const all = shown.map(e => (e.matches('a[href]') ? [e] : []).concat(Array.from(e.querySelectorAll('a[href]'))));
-  const links = all.map(found => found.find(read) || null);
+  const links = all.map((found, i) => found.find(a => read(a) && titled(a, shown[i]))
+                                      || found.find(a => read(a) && !pictures(a)) || found.find(read) || null);
   const items = shown.map((e, i) => ({text: clean(e.innerText || e.textContent).slice(0, limit),
                                       href: (links[i] || all[i][0] || {}).href || ''}));
   return {total: best.length, items, links};      // the links themselves, for the numbers the page text gives them
