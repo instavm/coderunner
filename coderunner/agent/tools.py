@@ -267,8 +267,11 @@ def sandbox_tools(svc) -> list[Tool]:
         return SANDBOX_DOWN
 
     def show_file(ctx, path: str, found: dict, **extra) -> None:
-        """The file as it now is, for the app's Code tab, which shows it while the task goes on."""
-        ctx.emit({"type": "file", "path": path, "body": found.get("body", ""), "lines": found.get("lines", 0),
+        """The file as it now is, for the app's Code tab, which shows it while the task goes on. path is the file
+        itself, which the tab reads again; name, when the sandbox gave another, is what the tab is called (the
+        workspace by one name, where its two names are one folder)."""
+        named = {"name": found["name"]} if found.get("name") and found["name"] != path else {}
+        ctx.emit({"type": "file", "path": path, **named, "body": found.get("body", ""), "lines": found.get("lines", 0),
                   "cut": bool(found.get("cut")), **extra})
 
     async def write_file(args, ctx):
@@ -306,13 +309,35 @@ def sandbox_tools(svc) -> list[Tool]:
         return (f"Edited {path} at line {line}{times}; it has {found.get('lines', 0)} lines now:\n"
                 + sandbox_files.excerpt(found.get("body", ""), line, new))
 
-    async def made_by(command_started: float, ctx) -> None:
-        """Files a command made or changed in the workspace, named to the app's Code tab (not to the model)."""
+    async def made_by(command_started: float, ctx, command: str = "", outputs: bool = False, before: str | None = None,
+                      cwd: str = "") -> None:
+        """Files a command made or changed in the workspace, named to the app's Code tab (not to the model). A file
+        the command wrote text of its own into (a heredoc, echo into a file, sed -i) is sent whole, as write_file's
+        is: small models write code that way whatever the prompt says, and the owner should see it as it is written.
+        Those files are found by their paths, taken from the directory the command was in (before) as it wrote them,
+        and come first, so a build's many outputs cannot push them out. With outputs, the outputs folder is looked
+        at too: the prompt sends files the owner opens there."""
         from ..sandbox import files as sandbox_files
-        found = await file_op("changed", ctx, root=sandbox_files.WORKSPACE, since=command_started - 1,
+        written = sandbox_files.written_paths(command, before) or []
+        roots = [sandbox_files.WORKSPACE]
+        # /data/workspace is a folder of its own when the host's is mounted at /workspace: looked at when used.
+        roots += [real for real in sandbox_files.WORKSPACE_REAL
+                  if real in command or any(path == real or path.startswith(real + "/") for path in (cwd, *written))]
+        if outputs:
+            roots.append(sandbox_files.OUTPUTS)
+        found = await file_op("changed", ctx, roots=roots, first=written, since=command_started - 1,
                               skip=list(sandbox_files.SKIP_DIRS), most=sandbox_files.CHANGED_MOST)
-        if isinstance(found, dict) and found.get("paths"):
-            ctx.emit({"type": "files_changed", "paths": found["paths"], "more": found.get("more", 0)})
+        if not (isinstance(found, dict) and found.get("paths")):
+            return
+        event = {"type": "files_changed", "paths": found["paths"], "more": found.get("more", 0)}
+        if found.get("names") and found["names"] != found["paths"]:
+            event["names"] = found["names"]
+        ctx.emit(event)
+        written = [path for path in found.get("written") or () if path in found["paths"]]
+        for path in written[:sandbox_files.WRITTEN_SHOWN]:
+            body = await file_op("read", ctx, path=path)
+            if isinstance(body, dict) and not body.get("error"):
+                show_file(ctx, path, body, op="written")
 
     async def run_shell(args, ctx):
         command, session = in_sandbox(args["command"]), args.get("session") or own(ctx)
@@ -320,7 +345,7 @@ def sandbox_tools(svc) -> list[Tool]:
         if not await approved(f"Run in the sandbox shell:\n{command}", session, ctx):
             return "Error: the owner did not approve running this command."
         await owner_pause(ctx)
-        started = time.time()
+        started, before = time.time(), cwds.get(session)
         for last in (False, True):
             try:
                 result = await svc.sandbox.shell(command, session, timeout, bool(args.get("background")))
@@ -340,9 +365,14 @@ def sandbox_tools(svc) -> list[Tool]:
                     f"See its output with shell_job.\n{_fit(result.get('output', ''), limit)}").strip()
         if result.get("cwd"):
             cwds[session] = result["cwd"]
-        if str(result.get("cwd") or "").startswith("/workspace"):
-            with contextlib.suppress(Exception):     # the Code tab's list only: never the command's result
-                await made_by(started, ctx)
+        # A new shell starts in /data/workspace (where /workspace leads), and a command may write there from elsewhere;
+        # files for the owner go to the outputs folder.
+        from ..sandbox import files as sandbox_files
+        cwd = str(result.get("cwd") or "")
+        outputs = sandbox_files.in_outputs(cwd) or sandbox_files.OUTPUTS in command
+        if sandbox_files.in_workspace(cwd) or "/workspace" in command or outputs:
+            with contextlib.suppress(Exception):     # the Code tab only: never the command's result
+                await made_by(started, ctx, command, outputs, before, cwd)
         notes = [f"exit code {result.get('exit_code')}", f"cwd {result.get('cwd', '')}"]
         if result.get("timed_out"):
             notes.append(f"stopped after {timeout} s; the shell lives on (for long work use background=true)")
