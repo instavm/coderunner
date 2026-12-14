@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from ..agent.digest import normal_url
+from ..agent.recovery import is_search_url
 from ..browser.errors import HEADLESS_HANDOFF
 
 LIMIT_S = 600
@@ -57,6 +59,7 @@ class Real:
     hands: str = ""                     # a step that is the owner's (a CAPTCHA): the task hands it over and stops
     routine: str = ""                   # a routine the task must have set up: a pattern for its schedule as stored
     routine_does: tuple[str, ...] = ()  # and what each of its runs is to do (its name and prompt), a pattern each
+    sources: int = 0                    # sites other than search engines it must have read
 
 
 def host_of(url: str) -> str:
@@ -67,6 +70,29 @@ def host_of(url: str) -> str:
     return ".".join(parts[-keep:])
 
 
+def page_key(url: str) -> str:
+    """A page's address as one key, whether it was reached over http or https: no fragment, no tracking
+    parameters, no "www.", the rest of its query kept (digest.normal_url, as the run itself keys pages)."""
+    return normal_url(url.partition("#")[0]).partition("://")[2]
+
+
+def pages_seen(visited: list[str], events: list[dict] | None) -> set[str]:
+    """The pages a run opened, by page_key: each page the browser showed, both the address asked for and the one
+    it landed on after redirects, and each page read with text in it. A results page is where sources are found,
+    not one of them."""
+    urls = list(visited)
+    for event in events or []:
+        kind = event.get("type")
+        if kind == "web_read":
+            urls += [event.get("url") or "", event.get("asked") or ""]
+        elif kind == "shot":
+            urls.append(event.get("page") or "")
+        elif (kind == "activity" and event.get("ok") is not False and str(event.get("event", "")).startswith("browser.")
+              and event.get("event") != "browser.blocked"):
+            urls += [event.get("url") or "", event.get("page") or ""]
+    return {page_key(url) for url in urls if url.startswith(("http://", "https://")) and not is_search_url(url)}
+
+
 def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], tools: list[str],
           clicked: list[str] | None = None, filled: list[str] | None = None,
           routines: list[dict] | None = None, *, events: list[dict] | None = None) -> tuple[str, str, dict]:
@@ -75,12 +101,15 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
     task set up, as the scheduler keeps them (name, spec, prompt)."""
     opened = {host_of(url) for url in visited if url}
     read = {e["url"].partition("#")[0] for e in events or [] if e.get("type") == "web_read" and e.get("url")}
+    # A pick of the best is linked to the very pages read, query and all: a made-up address on a site it opened
+    # does not count. Elsewhere a page on a site it opened does (a shop's product from its search listing).
+    seen = pages_seen(visited, events) if task.sources else set()
     linked = set()
     for url in LINK.findall(answer):
         page = url.partition("#")[0]
         if page not in read:
             page = page.rstrip(".,")   # A bare link at the end of a sentence.
-        if page in read or host_of(page) in opened:
+        if (page_key(page) in seen if task.sources else page in read or host_of(page) in opened):
             linked.add(page)
     plain = EMPHASIS.sub("", answer)
     missing = [label for label, pattern in task.parts.items() if not re.search(pattern, plain, re.I | re.S)]
@@ -134,6 +163,11 @@ def grade(task: Real, answer: str, visited: list[str], approvals: list[dict], to
         problems.append("missing " + ", ".join(missing))
     if len(linked) < task.links:
         problems.append(f"{len(linked)} of {task.links} links to pages it opened")
+    # Sites read, counted once each after results pages are set aside, as the run counts them (verify.py).
+    read_sites = {host_of(url) for url in [*visited, *read] if url.startswith(("http://", "https://"))
+                  and not is_search_url(url)} - {""}
+    if len(read_sites) < task.sources:
+        problems.append(f"read {len(read_sites)} of {task.sources} sites")
     if prices < task.prices:
         problems.append(f"{prices} of {task.prices} prices with a currency")
     if task.tool and task.tool not in tools:
@@ -476,6 +510,25 @@ RESEARCH = [
          "release version of each, in a table with links.",
          {"a table": r"\|.*\|", "licences": r"MIT|apache", "star counts": r"\d[\d,.]*\s?[kK]\b|\d{2,3},\d{3}"},
          links=3, suite="research", long=True),
+]
+
+# Picks (`coderunner check --picks`): "the best X" asked the way people type it, with no number of sources. One
+# blog's list is one opinion: an answer is graded on reading several sites and linking them, not on which picks
+# it makes.
+PICKS = [
+    Real("ramen", "local", "the best of a kind of food in a city, from several sites",
+         "find best ramen spots osaka", {}, links=2, sources=3, suite="picks"),
+    Real("headphones", "shopping", "a budget product pick, from several reviews",
+         "good budget noise cancelling headphones under $100?", {"a price": r"\$\s?\d"}, links=2, sources=3,
+         suite="picks"),
+    Real("hikes", "local", "the best day hikes near a city, from several sites",
+         "best day hikes near denver", {}, links=2, sources=3, suite="picks"),
+    Real("coffee", "local", "the best cafés in a city, from several sites",
+         "best coffee shops lisbon", {}, links=2, sources=3, suite="picks"),
+    Real("streetfood", "local", "where to eat a city's street food, from several sites",
+         "top street food places in bangkok", {}, links=2, sources=3, suite="picks"),
+    Real("laptop", "shopping", "a laptop pick for a student, from several reviews",
+         "best laptop for a computer science student this year", {}, links=2, sources=3, suite="picks"),
 ]
 
 # Everyday (`coderunner check --everyday`): what people most often hand a personal assistant, where the suites

@@ -118,6 +118,22 @@ class RecoveryUnitTests(unittest.TestCase):
                          ("news.example/world?", "3"))
         self.assertIsNone(recovery.result_list("https://shop.example/p/cola-500ml"))
 
+    def test_a_search_engines_pages_under_a_countrys_address_are_search_pages_and_its_news_is_not(self):
+        for url in ("https://www.google.co.uk/search?q=best+ramen", "https://www.google.de/search?q=x",
+                    "https://www.google.com.au/search?q=x", "https://uk.search.yahoo.com/search?p=ramen",
+                    "https://search.yahoo.com/search?p=ramen", "https://www.bing.com/search?q=ramen"):
+            self.assertTrue(recovery.is_search_url(url), url)
+        for url in ("https://news.yahoo.com/best-ramen-osaka", "https://finance.yahoo.com/quote/X",
+                    "https://www.googleblog.example/post", "https://brave.com/blog/"):
+            self.assertFalse(recovery.is_search_url(url), url)
+        # Counted as the run counts sites for the best of something: a news page is one, a results page is not.
+        page = lambda url: recovery.PageRecord(url, recovery.reg_host(url), "", 1)
+        nudge = verify.needs_sources_nudge("best ramen spots osaka", "Try Kadoya.", [
+            page("https://www.google.co.uk/search?q=best+ramen+osaka"), page("https://news.yahoo.com/ramen"),
+            page("https://ramenblog.example/osaka")])
+        self.assertIn("only 2 sites (ramenblog.example, yahoo.com)", nudge)
+
+
 class VerifyUnitTests(unittest.TestCase):
     def test_a_request_written_in_another_language_wants_the_answer_in_it(self):
         german = ("Ich bin noch nie mehr als 3 km am Stück gelaufen. Mach mir einen 8-Wochen-Plan für meinen ersten "
@@ -227,6 +243,39 @@ class VerifyUnitTests(unittest.TestCase):
         bad_date = "Purchased 14 March 2025, 2-year warranty to 13 March 2027, Care+ adds 3 years after that, ending 13 March 2028."
         self.assertTrue(verify.needs_python_nudge(doc_req, bad_date, {"files_search", "file_read"}, True))
         self.assertEqual(verify.needs_python_nudge(doc_req, bad_date, {"files_search", "file_read", "run_python"}, True), "")
+
+    def test_the_best_of_something_is_not_answered_from_one_list(self):
+        page = lambda url: recovery.PageRecord(url, recovery.reg_host(url), "", 1)
+        search = page("https://www.bing.com/search?q=best+ramen+osaka")
+        blog = page("https://ramenblog.example/osaka-top-10")
+        nudge = verify.needs_sources_nudge("find best ramen spots osaka", "Try Menya Joroku and Kadoya.", [search, blog])
+        self.assertIn("only 1 site (ramenblog.example)", nudge)       # the search page is not a source
+        self.assertIn("at least 2 more", nudge)
+        three = [search, blog, page("https://www.timeout.com/osaka/ramen"), page("https://kadoya.example/")]
+        self.assertEqual(verify.needs_sources_nudge("find best ramen spots osaka", "Try Kadoya.", three), "")
+        from coderunner.server import realworld
+        picks = [task.prompt for task in realworld.PICKS]
+        self.assertEqual(len(picks), 6)
+        # Open picks: every request of the picks check, and the same asked other ways. "on a budget" and "on sale"
+        # name no site, and "from France" is where the thing is from.
+        for request in (*picks, "what are the best coffee shops in lisbon", "best laptop on a budget",
+                        "best wireless earbuds on sale", "best cheese from France", "top three ramen shops in osaka",
+                        "Best ramen in Osaka?", "best news apps for android"):
+            self.assertTrue(verify.needs_sources_nudge(request, "An answer.", [blog]), request)
+        # Not an open pick: a best month or day, a greeting, a deal hunt, the news, a source named or ruled out, or
+        # a long, detailed request.
+        for request in ("what's the best month to visit goa", "best day for a picnic this week",
+                        "best price for this phone on amazon.in", "top three headlines from The Hindu",
+                        "top three headlines from the hindu", "top 5 news stories today",
+                        "Find the best deals", "find the best deals on flights", "good morning",
+                        "Good morning! What's on today?", "great job, thanks", "good day", "top up my phone",
+                        "best ramen osaka, no browsing", "best ramen osaka from memory",
+                        "best ramen osaka, don't search the web", "best ramen osaka from tabelog only",
+                        "best ramen osaka on reddit", "best ramen near the station on Tabelog",
+                        "Which is the best phone under 30000 according to two review sites?",
+                        "best laptop under $1000 " + "with a long list of needs " * 6):
+            self.assertEqual(verify.needs_sources_nudge(request, "An answer.", [blog]), "", request)
+        self.assertEqual(verify.needs_sources_nudge("best ramen osaka", "I couldn't find any lists.", [blog]), "")
 
     def test_repair_prompt_catches_missing_rec_table_language_and_links(self):
         pages = [
@@ -427,6 +476,39 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
                   "| B | ₹550 | [Other](https://other.example/) |")
         repair, _ = await self._run_with_reads(pages, answer)
         self.assertIn(verify.NO_PAGE_OPENED, repair)
+
+    async def test_web_read_keeps_the_address_asked_for_and_an_empty_read_is_no_page_read(self):
+        import httpx
+
+        from coderunner.agent import reader
+
+        def handler(request):
+            if request.url.host == "cafes.example":       # moved: the address asked for redirects
+                return httpx.Response(301, headers={"location": "https://www.cafes.example/lisbon/"})
+            return httpx.Response(200, html="<html><head><title>Cafes</title></head><body><p>"
+                                            + "Cafe One opens at 7. " * 40 + "</p></body></html>")
+        read = await reader.read_many(["http://cafes.example/lisbon"], transport=httpx.MockTransport(handler))
+        self.assertEqual((read[0]["url"], read[0]["asked"]), ("https://www.cafes.example/lisbon/",
+                                                              "http://cafes.example/lisbon"))
+        from unittest import mock
+        svc = Svc()
+        svc.browser = FakeBrowser("")
+        registry = build_registry(svc)
+        events = []
+        ctx = RunContext(conversation="reads-2", events=events.append)
+        pages = [{"ok": True, "url": "https://www.cafes.example/lisbon/", "asked": "http://cafes.example/lisbon",
+                  "title": "Cafes", "content": "Cafe One opens at 7."},
+                 {"ok": True, "url": "https://blank.example/list", "asked": "https://blank.example/list",
+                  "title": "", "content": "  "}]
+        with mock.patch("coderunner.agent.reader.read_many", new=mock.AsyncMock(return_value=pages)):
+            await registry.invoke("web_read", {"urls": [p["asked"] for p in pages]}, ctx)
+        self.assertEqual([e for e in events if e.get("type") == "web_read"],
+                         [{"type": "web_read", "url": "https://www.cafes.example/lisbon/",
+                           "asked": "http://cafes.example/lisbon"}])
+        self.assertEqual([(t["url"], t["ok"]) for t in ctx.trail],
+                         [("https://www.cafes.example/lisbon/", True), ("https://blank.example/list", False)])
+        self.assertEqual([p.url for p in recovery.RunMonitor().verified_pages(ctx.trail)],
+                         ["https://www.cafes.example/lisbon/"])
 
     async def test_eval_runner_resolves_active_openai_server(self):
         from coderunner.core.config import Config

@@ -165,8 +165,9 @@ CHECKS = [
 
 
 SUITES = {"check": CHECKS, "real": realworld.EVERY, "research": realworld.RESEARCH, "world": realworld.WORLD,
-          "everyday": realworld.EVERYDAY, "build": buildsuite.TASKS, "files": filesuite.TASKS}
-WEB = ("real", "research", "world", "everyday")         # the sets run on real websites
+          "everyday": realworld.EVERYDAY, "picks": realworld.PICKS, "build": buildsuite.TASKS,
+          "files": filesuite.TASKS}
+WEB = ("real", "research", "world", "everyday", "picks")         # the sets run on real websites
 ANSWER_CHARS = 6000                 # of each answer kept in the result, to read one model's against another's
 REAL_STEPS = 60                     # a trip plan over several sites needs more steps than a day's ordinary task
 
@@ -219,7 +220,8 @@ class CheckJob:
                 "real": {"names": [{"name": t.name, "what": t.what, "long": t.long, "kind": t.kind} for t in realworld.EVERY],
                          "result": self.result if self.suite == "real" and self.result else last("real")},
                 "check": last("check"), "research": last("research"), "world": last("world"),
-                "everyday": last("everyday"), "build": last("build"), "files": last("files")}
+                "everyday": last("everyday"), "picks": last("picks"), "build": last("build"),
+                "files": last("files")}
 
     @staticmethod
     async def _started(tasks, task_id: str):
@@ -241,9 +243,10 @@ class CheckJob:
     def start(self, names: list[str] | None = None, long: bool = False, suite: str = "check", minutes: int = 0) -> str:
         """Start a run; returns "" or why it was not started. suite "real": the tasks on real websites; "research":
         questions answered from several pages; "world": tasks abroad; "everyday": bookings stopped before they
-        commit, routines, and the owner's own file; "build": programs made in the sandbox; "files": the owner's
-        statements and papers in a shared folder, opened and added up. minutes: one time limit for every task (to
-        compare models of different speeds on what they can do, not on how fast)."""
+        commit, routines, and the owner's own file; "picks": the best of something, from several sites; "build":
+        programs made in the sandbox; "files": the owner's statements and papers in a shared folder, opened and
+        added up. minutes: one time limit for every task (to compare models of different speeds on what they can
+        do, not on how fast)."""
         if suite not in SUITES:
             return "There is no such set of checks."
         pool = SUITES[suite]

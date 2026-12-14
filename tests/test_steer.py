@@ -128,6 +128,52 @@ class SteerTests(unittest.IsolatedAsyncioTestCase):
                                 ("user", "And for Tuesday?\n\nOutside if possible"),
                                 ("assistant", "Tuesday has one at 9, outside.")])
 
+    def reading_agent(self):
+        """The agent with one tool, which reads the pages it is given (as web_read keeps them in the trail)."""
+        async def read(arguments, ctx):
+            for url in arguments.get("urls") or []:
+                ctx.trail.append({"action": "open", "url": url, "ok": True})
+            return "Read."
+        tool = Tool("read_pages", "Reads.", {"type": "object", "properties": {"urls": {"type": "array"}}}, read)
+        self.svc.registry = ToolRegistry(self.svc, [tool])
+        self.svc.agent = Agent(self.svc, self.llm, self.svc.registry)
+
+    async def test_the_best_of_something_answered_while_a_follow_up_waits_is_posted_before_the_follow_up(self):
+        # An answer from no site would be sent back to read more; with the owner's next message waiting, it is
+        # posted as it is, and the run goes on to that message.
+        async def last_words(messages):
+            self.tasks.start("app:p", "And which of them opens earliest?", "admin-token")
+            return answer("Cafe One and Cafe Two.")
+        self.llm.script = [last_words, answer("Cafe Two opens at 7.")]
+        task = self.tasks.start("app:p", "best coffee shops lisbon", "admin-token")
+        row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual((row["status"], row["reply"]), ("done", "Cafe Two opens at 7."))
+        self.assertEqual([(e["text"], e.get("answer")) for e in self.events("interim", "app:p")],
+                         [("Cafe One and Cafe Two.", True)])
+        self.assertEqual(self.llm.requests[-1][-2:], [
+            {"role": "assistant", "content": "Cafe One and Cafe Two."},
+            {"role": "user", "content": "And which of them opens earliest?"}])
+
+    async def test_a_follow_up_for_the_best_of_something_counts_only_the_sites_read_for_it(self):
+        self.reading_agent()
+        lisbon = ["https://guide.example/lisbon", "https://reviews.example/lisbon", "https://cafe-one.example/"]
+
+        async def last_words(messages):
+            self.tasks.start("app:q", "best coffee shops porto", "admin-token")
+            return answer("Cafe One and Cafe Two.")
+        self.llm.script = [call("read_pages", {"urls": lisbon}), last_words, answer("Cafe Three."),
+                           answer("Cafe Three and Cafe Four.")]
+        task = self.tasks.start("app:q", "best coffee shops lisbon", "admin-token")
+        row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual((row["status"], row["reply"]), ("done", "Cafe Three and Cafe Four."))
+        self.assertEqual([e["text"] for e in self.events("interim", "app:q")], ["Cafe One and Cafe Two."])
+        # Lisbon's three sites were enough for Lisbon (no nudge), and none of them counts for Porto.
+        said = [m["content"] for m in self.llm.requests[-1] if m["role"] == "user"]
+        nudges = [line for line in said if str(line).startswith("[Not a new request] Before answering")]
+        self.assertEqual(len(nudges), 1)
+        self.assertIn("you have read no site yet", nudges[0])
+        self.assertLess(said.index("best coffee shops porto"), said.index(nudges[0]))
+
     async def test_one_sent_after_the_run_ended_starts_a_task_of_its_own(self):
         run = self.svc.agent.run
 
