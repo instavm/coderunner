@@ -228,17 +228,21 @@ def _page_position(envelope, value, recut: bool) -> str:
         if type(page.get(key)) in (int, str) and page[key] != "":
             state[key] = page[key]
             break
+    cursor = state.copy()
     if not recut or not state:
         for key in ("distinct_pages", "all_offsets_returned", "has_more"):
             if type(page.get(key)) in (int, bool):
                 state[key] = page[key]
-        metadata = value.get("metadata") if isinstance(value, dict) else None
+        metadata = page if recut else value.get("metadata") if isinstance(value, dict) else None
         if isinstance(metadata, dict):
             ranges = [v for k, v in metadata.items() if k == "range" or k.endswith("_range")]
             if len(ranges) == 1 and isinstance(ranges[0], list) and len(ranges[0]) == 2:
                 if all(type(n) is int for n in ranges[0]):
                     state["range"] = ranges[0]
     text = _record_json(state)
+    if len(text) > 110 and cursor:
+        # Optional coverage details must not evict a usable continuation.
+        text = _record_json(cursor)
     return "Pagination: " + text if state and len(text) <= 110 else ""
 
 
@@ -270,17 +274,39 @@ def index_excerpt(block: str, words: frozenset[str]) -> str:
     return "\n".join(line for line in lines if not line.startswith("{") or request_words(line) & words)
 
 
+_BASELINE = "Baseline only. Earlier state unknown."
+_CHANGED = "New or changed: "
+_COUNTS = re.compile(r"New or changed: ([0-9]{1,3})\. Previous rows not returned: ([0-9]{1,3})\.")
+
+
 def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: bool = False,
                   index_chars: int = 0) -> list[str]:
     """Keep a page's cursor and relevant records when a tool returned one long JSON line."""
+    lines = []
+    changed = set()
     try:
         if recut and body:
+            # A digest is a sample. Keep the original counts, even when only
+            # some changed rows survived the first cut.
+            counts = _COUNTS.fullmatch(body[0])
+            if body[0] == _BASELINE or counts:
+                if counts and max(map(int, counts.groups())) > 512:
+                    return []
+                lines.append(body[0])
+                body = body[1:]
             page = {}
-            if body[0].startswith("Pagination: "):
+            if body and body[0].startswith("Pagination: "):
                 page = json.loads(body[0].removeprefix("Pagination: "))
                 body = body[1:]
             index = body[0] if body and body[0].startswith("Index: [[") else ""
-            rows = [json.loads(line) for line in (body[1:] if index else body)]
+            rows = []
+            for line in (body[1:] if index else body):
+                if line.startswith(_CHANGED):
+                    if not counts or len(changed) >= int(counts[1]):
+                        return []
+                    changed.add(len(rows) + 1)
+                    line = line.removeprefix(_CHANGED)
+                rows.append(json.loads(line))
             if index:
                 for item in _index_matches(index, words):
                     key = next(iter(item))
@@ -306,15 +332,13 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
     if not isinstance(rows, list) or not 0 < len(rows) <= 512:
         return []
 
-    lines = []
-    changed = set()
     comparison = envelope.get("compared_with_previous_read") if isinstance(envelope, dict) else None
     if isinstance(comparison, dict):
         count = comparison.get("new_or_changed_count")
         missing = comparison.get("previous_rows_not_returned")
         positions = comparison.get("new_or_changed_row_numbers")
         if comparison.get("baseline") is True:
-            lines.append("Baseline only. Earlier state unknown.")
+            lines.append(_BASELINE)
         elif (type(count) is int and 0 <= count <= len(rows) and type(missing) is int and 0 <= missing <= 512
               and isinstance(positions, list) and len(positions) == min(count, 32)
               and all(type(n) is int and 1 <= n <= len(rows) for n in positions)
@@ -333,7 +357,7 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
     for i, row in enumerate(rows):
         if not isinstance(row, (dict, str)):
             continue
-        prefix = "New or changed: " if i + 1 in changed else ""
+        prefix = _CHANGED if i + 1 in changed else ""
         space = remaining - len(prefix)
         if isinstance(row, dict):
             # Prefer stable identifiers and fields matching the request. Keep

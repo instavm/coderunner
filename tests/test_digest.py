@@ -114,6 +114,22 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(kept.count("</untrusted>"), 1)
         self.assertEqual(json.loads(kept.splitlines()[2].removeprefix("Pagination: ")), {"next_cursor": cursor})
 
+    def test_coverage_metadata_cannot_displace_a_usable_cursor(self):
+        cursor = "abc123" * 12
+        page = dict(next_page_token=cursor, distinct_pages=8, has_more=True, all_offsets_returned=False)
+        data = dict(pagination=page, result=dict(rows=[dict(id=i) for i in range(40)],
+                                                 metadata=dict(item_range=[70, 80])))
+        raw = '<untrusted source="lookup">\n' + json.dumps(data) + '\n</untrusted>'
+        first = digest(raw, 7)
+        second = digest(first, 7, short=True)
+        for text in (first, second):
+            self.assertEqual(json.loads(text.splitlines()[2].removeprefix("Pagination: ")),
+                             {"next_page_token": cursor})
+        data["pagination"] = dict(has_more=False)
+        raw = '<untrusted source="lookup">\n' + json.dumps(data) + '\n</untrusted>'
+        last = digest(digest(raw, 8), 8, short=True)
+        self.assertIn('Pagination: {"has_more":false,"range":[70,80]}', last)
+
     def test_change_summary_distinguishes_a_baseline_from_a_changed_row(self):
         comparison = dict(baseline=True)
         data = dict(compared_with_previous_read=comparison, result=[dict(id=i, name="item") for i in range(40)])
@@ -127,6 +143,34 @@ class DigestTests(unittest.TestCase):
         self.assertIn('New or changed: {"id":39,"name":"item"}', lines())
         comparison.update(new_or_changed_count=2, new_or_changed_row_numbers=[40, 40])
         self.assertEqual(lines(), [])
+
+    def test_second_trim_keeps_monitor_counts_cursor_and_changed_row_together(self):
+        rows = [dict(id=i, name="item", price=i + 10) for i in range(40)]
+        comparison = dict(new_or_changed_count=1, previous_rows_not_returned=1, new_or_changed_row_numbers=[40])
+        data = dict(pagination=dict(first_unseen_offset=40, distinct_pages=4),
+                    compared_with_previous_read=comparison, result=rows)
+
+        def recut():
+            text = '<untrusted source="catalog">\n' + json.dumps(data) + '\n</untrusted>'
+            words = request_words("item price")
+            first = digest(text, 9, words, index_chars=750)
+            return digest(first, 9, words, short=True).splitlines()[2:-1]
+
+        short = recut()
+        self.assertIn('Pagination: {"first_unseen_offset":40}', short)
+        self.assertIn("New or changed: 1. Previous rows not returned: 1.", short)
+        self.assertIn('New or changed: {"id":39,"name":"item","price":49}', short)
+        self.assertLessEqual(sum(len(s) + 1 for s in short), 150)
+        data["compared_with_previous_read"] = dict(baseline=True)
+        baseline = recut()
+        self.assertIn("Baseline only. Earlier state unknown.", baseline)
+        self.assertIn('Pagination: {"first_unseen_offset":40}', baseline)
+        self.assertFalse(any(line.startswith("New or changed:") for line in baseline))
+
+    def test_recut_does_not_invent_changes_from_an_inconsistent_sample(self):
+        for header in ("Baseline only. Earlier state unknown.", "New or changed: 0. Previous rows not returned: 0."):
+            body = [header, 'New or changed: {"id":17}']
+            self.assertEqual(digest_module._record_lines(body, frozenset(), 150, recut=True), [])
 
     def test_second_trim_preserves_matching_record_and_cursor(self):
         rows = [dict(id=i, name="plain") for i in range(15)]
