@@ -19,7 +19,7 @@ from ..core import paths
 from ..core.llm import LLM, LLMError
 from ..safety.policy import current_run
 from . import compaction, profile as owner_profile, recovery, verify
-from .digest import Readings, cut_level, digest, is_cut, let_go, normal_url, request_words
+from .digest import OUTPUT_CHARS, Readings, cut_level, digest, is_cut, let_go, normal_url, request_words
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
 from .tools import ToolRegistry, progress_line, shown_arguments
@@ -239,9 +239,9 @@ def holds(messages: list[dict], text: str) -> bool:
                for m in messages)
 
 
-def cut_down(text: str, step: int, words: frozenset[str]) -> str:
+def cut_down(text: str, step: int, words: frozenset[str], *, index_chars: int = 0) -> str:
     """A result let go, as its key lines (agent.digest), or as before when even those would not be shorter."""
-    short = digest(text, step, words)
+    short = digest(text, step, words, index_chars=index_chars)
     return short if len(short) < len(text) else dropped(text)
 
 
@@ -761,6 +761,13 @@ class Agent:
         must = size > FIT * room
         steps = [i for i, m in enumerate(messages) if m.get("tool_calls")]
         keep_from = steps[-KEEP_STEPS] if len(steps) >= KEEP_STEPS else 0
+        # Use only spare digest capacity for name/ID tables. Keep the same
+        # global watermark on small models and as more tool results accumulate.
+        slots = sum(m.get("role") == "tool" and isinstance(m.get("content"), str)
+                    and (len(m["content"]) > MEDIUM_RESULT or shrunk(m["content"]))
+                    for m in messages[:keep_from])
+        per_result = int(DIGESTS * low * CHARS_PER_TOKEN / max(slots, 1))
+        index_chars = max(0, per_result - OUTPUT_CHARS - 120)  # Leave space for the source tag and step marker.
         numbers, own = step_numbers(messages), own_results(messages)
         trial, removed = list(messages), []
         for least, pages_only in ((BIG_RESULT, True), (BIG_RESULT, False), (MEDIUM_RESULT, False)):
@@ -771,7 +778,7 @@ class Agent:
                 if (m.get("role") != "tool" or not isinstance(text, str) or len(text) <= least or shrunk(text)
                         or m.get("tool_call_id") in own or (pages_only and not text.startswith(PAGE_PREFIX))):
                     continue
-                short = cut_down(text, numbers[index], words)
+                short = cut_down(text, numbers[index], words, index_chars=index_chars)
                 if len(short) >= len(text):
                     continue
                 trial[index] = {**m, "content": short}

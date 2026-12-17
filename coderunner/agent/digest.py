@@ -189,7 +189,158 @@ def _pick(lines: list[str], words: frozenset[str], page: bool, limit: int, keep:
     return [line for _, line in sorted(chosen)]
 
 
-def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: bool = False) -> str:
+_ALERTS = {"notifications", "error", "errors", "warning", "warnings"}
+
+
+def _record_json(obj) -> str:
+    # Decoding JSON can reintroduce an escaped closing trust boundary.
+    text = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _record_index(rows: list, budget: int) -> str:
+    """Keep a complete lookup table when the next useful name isn't known at trim time."""
+    if budget < 60 or not 3 <= len(rows) <= 64 or not all(isinstance(r, dict) for r in rows):
+        return ""
+    common = set(rows[0]).intersection(*(r.keys() for r in rows[1:]))
+    ids = sorted(k for k in common if k.endswith("_id"))
+    key = "id" if "id" in common else ids[0] if len(ids) == 1 else None
+    label = next((k for k in ("name", "display_name", "full_name", "title", "label", "subject") if k in common), None)
+    names = [label] if label else [k for k in ("first_name", "last_name") if k in common]
+    if not key or not names or any(type(r[key]) not in (int, str) or r[key] == ""
+                                   or not all(isinstance(r[k], str) for k in names) for r in rows):
+        return ""
+    if len({r[key] for r in rows}) != len(rows):
+        return ""
+    columns = [key, *names]
+    line = "Index: " + _record_json([columns, *[[r[k] for k in columns] for r in rows]])
+    return line if len(line) <= budget else ""
+
+
+def _page_position(envelope, value, recut: bool) -> str:
+    if not isinstance(envelope, dict):
+        return ""
+    page = envelope.get("pagination", envelope)
+    if not isinstance(page, dict):
+        return ""
+    state = {}
+    for key in ("first_unseen_offset", "next_offset", "next_cursor", "next_page_token"):
+        if type(page.get(key)) in (int, str) and page[key] != "":
+            state[key] = page[key]
+            break
+    if not recut or not state:
+        for key in ("distinct_pages", "all_offsets_returned", "has_more"):
+            if type(page.get(key)) in (int, bool):
+                state[key] = page[key]
+        metadata = value.get("metadata") if isinstance(value, dict) else None
+        if isinstance(metadata, dict):
+            ranges = [v for k, v in metadata.items() if k == "range" or k.endswith("_range")]
+            if len(ranges) == 1 and isinstance(ranges[0], list) and len(ranges[0]) == 2:
+                if all(type(n) is int for n in ranges[0]):
+                    state["range"] = ranges[0]
+    text = _record_json(state)
+    return "Pagination: " + text if state and len(text) <= 110 else ""
+
+
+def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: bool = False,
+                  index_chars: int = 0) -> list[str]:
+    """Keep a page's cursor and relevant records when a tool returned one long JSON line."""
+    try:
+        if recut and body:
+            page = {}
+            if body[0].startswith("Pagination: "):
+                page = json.loads(body[0].removeprefix("Pagination: "))
+                body = body[1:]
+            envelope = {"pagination": page, "result": [json.loads(line) for line in body]}
+        elif len(body) == 1 and body[0].startswith(("{", "[")) and len(body[0]) <= 128_000:
+            envelope = json.loads(body[0])
+        else:
+            return []
+    except (ValueError, RecursionError):
+        return []
+    if isinstance(envelope, dict) and _ALERTS & envelope.keys():
+        return []
+    value = envelope.get("result", envelope) if isinstance(envelope, dict) else envelope
+    if isinstance(value, dict):
+        lists = [v for v in value.values() if isinstance(v, list)]
+        if len(lists) != 1 or _ALERTS & value.keys():
+            return []
+        rows = lists[0]
+    else:
+        rows = value
+    if not isinstance(rows, list) or not 0 < len(rows) <= 512:
+        return []
+
+    lines = []
+    changed = set()
+    comparison = envelope.get("compared_with_previous_read") if isinstance(envelope, dict) else None
+    if isinstance(comparison, dict):
+        count = comparison.get("new_or_changed_count")
+        missing = comparison.get("previous_rows_not_returned")
+        positions = comparison.get("new_or_changed_row_numbers")
+        if comparison.get("baseline") is True:
+            lines.append("Baseline only. Earlier state unknown.")
+        elif (type(count) is int and 0 <= count <= len(rows) and type(missing) is int and 0 <= missing <= 512
+              and isinstance(positions, list) and len(positions) == min(count, 32)
+              and all(type(n) is int and 1 <= n <= len(rows) for n in positions)
+              and len(set(positions)) == len(positions)):
+            changed = set(positions)
+            lines.append(f"New or changed: {count}. Previous rows not returned: {missing}.")
+        else:
+            return []
+    cursor = _page_position(envelope, value, recut)
+    if cursor:
+        lines.append(cursor)
+    remaining = limit - sum(len(s) + 1 for s in lines)
+    if remaining < 0:
+        return []
+    ranked = []
+    for i, row in enumerate(rows):
+        if not isinstance(row, (dict, str)):
+            continue
+        prefix = "New or changed: " if i + 1 in changed else ""
+        space = remaining - len(prefix)
+        if isinstance(row, dict):
+            # Prefer stable identifiers and fields matching the request. Keep
+            # whole scalar values only, never a partial number or identifier.
+            fields = [(k, v) for k, v in row.items() if type(v) in (str, int, float, bool)]
+
+            def priority(item):
+                k, v = item
+                return (k == "id" or k.endswith("_id"), len(request_words(str(v)) & words),
+                        k in ("name", "title", "label"), len(request_words(k) & words))
+
+            kept = {}
+            for k, v in sorted(fields, key=priority, reverse=True):
+                if len(_record_json({**kept, k: v})) <= min(LINE_CHARS, space - 1):
+                    kept[k] = v
+            if not kept:
+                continue
+            row = kept
+        line = _record_json(row)
+        if isinstance(row, str) and len(line) + 1 > space:
+            # Excerpt prose at a matching word. Never shorten a structured identifier.
+            hit = next((m for m in re.finditer(r"[^\W_]+", row) if m[0].lower() in words), None)
+            if not hit:
+                continue
+            start = max(0, hit.start() - 32)
+            end = start + min(LINE_CHARS, space - 6)
+            if end < hit.end():
+                continue
+            line = _record_json(("…" if start else "") + row[start:end] + ("…" if end < len(row) else ""))
+        ranked.append((len(request_words(line) & words), i, prefix + line))
+    chosen = []
+    for _, i, line in sorted(ranked, key=lambda r: (r[1] + 1 not in changed, -r[0], r[1])):
+        if len(line) + 1 <= remaining:
+            chosen.append((i, line))
+            remaining -= len(line) + 1
+    if len(chosen) < len(rows) and (index := _record_index(rows, index_chars)):
+        lines.append(index)
+    return lines + [line for _, line in sorted(chosen)]
+
+
+def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: bool = False,
+           *, index_chars: int = 0) -> str:
     """A tool result cut to its key lines, marked as such, inside the same untrusted tag as the result was.
     short: fewer of them (a digest cut again, when the digests together pass their share)."""
     lines = text.split("\n")
@@ -219,10 +370,17 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
         out += [f"title: {title[:60 if short else 100]}"] if title else []
         out += kept
     else:
-        filled = [i for i, line in enumerate(body) if line.strip()]
-        ends = set(filled[:1] + filled[-1:]) if short else set(filled[:2] + filled[-2:])
-        out = [f"[output of step {step}, {how}]"] + _pick(body, words, False, SHORT_CHARS if short else OUTPUT_CHARS,
-                                                         ends)
+        limit = SHORT_CHARS if short else OUTPUT_CHARS
+        if short and is_cut(text):
+            # Never pass an incomplete or truncated identifier table to the model.
+            body = [line for line in body if not line.startswith("Index: [[")]
+        extra = 0 if short else min(750, index_chars, len(text) // 4)
+        kept = _record_lines(body, words, limit, recut=short and is_cut(text), index_chars=extra) if tag else []
+        if not kept:
+            filled = [i for i, line in enumerate(body) if line.strip()]
+            n = 1 if short else 2
+            kept = _pick(body, words, False, limit, set(filled[:n] + filled[-n:]))
+        out = [f"[output of step {step}, {how}]"] + kept
     return "\n".join(([lines[0]] if tag else []) + out + ([END] if tag else []))
 
 
