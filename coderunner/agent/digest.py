@@ -242,6 +242,34 @@ def _page_position(envelope, value, recut: bool) -> str:
     return "Pagination: " + text if state and len(text) <= 110 else ""
 
 
+def _index_matches(line: str, words: frozenset[str]) -> list[dict]:
+    """Recover a newly relevant ID before dropping an index on a second trim."""
+    if not words or len(line) > 750:
+        return []
+    try:
+        columns, *data = json.loads(line.removeprefix("Index: "))
+        if not isinstance(columns, list) or not all(isinstance(k, str) for k in columns):
+            return []
+        rows = [dict(zip(columns, values, strict=True)) for values in data]
+    except (ValueError, TypeError, RecursionError):
+        return []
+    # Only use complete tables in the format we write. Re-encoding also
+    # checks unique identifiers, column names, value types and tag escaping.
+    if _record_index(rows, len(line)) != line:
+        return []
+    return [row for row in rows if any(request_words(str(v)) & words for v in row.values())]
+
+
+def index_excerpt(block: str, words: frozenset[str]) -> str:
+    """Keep the page position and complete index in preference to unrelated sample rows."""
+    if "\nIndex: [[" not in block or not is_cut(block):
+        return block
+    lines = block.split("\n")
+    if not TAG.match(lines[0]) or lines[-1] != END:
+        return block
+    return "\n".join(line for line in lines if not line.startswith("{") or request_words(line) & words)
+
+
 def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: bool = False,
                   index_chars: int = 0) -> list[str]:
     """Keep a page's cursor and relevant records when a tool returned one long JSON line."""
@@ -251,7 +279,14 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
             if body[0].startswith("Pagination: "):
                 page = json.loads(body[0].removeprefix("Pagination: "))
                 body = body[1:]
-            envelope = {"pagination": page, "result": [json.loads(line) for line in body]}
+            index = body[0] if body and body[0].startswith("Index: [[") else ""
+            rows = [json.loads(line) for line in (body[1:] if index else body)]
+            if index:
+                for item in _index_matches(index, words):
+                    key = next(iter(item))
+                    if not any(isinstance(r, dict) and r.get(key) == item[key] for r in rows):
+                        rows.append(item)
+            envelope = {"pagination": page, "result": rows}
         elif len(body) == 1 and body[0].startswith(("{", "[")) and len(body[0]) <= 128_000:
             envelope = json.loads(body[0])
         else:
@@ -371,12 +406,12 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
         out += kept
     else:
         limit = SHORT_CHARS if short else OUTPUT_CHARS
-        if short and is_cut(text):
-            # Never pass an incomplete or truncated identifier table to the model.
-            body = [line for line in body if not line.startswith("Index: [[")]
         extra = 0 if short else min(750, index_chars, len(text) // 4)
         kept = _record_lines(body, words, limit, recut=short and is_cut(text), index_chars=extra) if tag else []
         if not kept:
+            if short and is_cut(text):
+                # Never present a truncated table as a complete set of IDs.
+                body = [line for line in body if not line.startswith("Index: [[")]
             filled = [i for i, line in enumerate(body) if line.strip()]
             n = 1 if short else 2
             kept = _pick(body, words, False, limit, set(filled[:n] + filled[-n:]))

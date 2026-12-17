@@ -107,26 +107,47 @@ def cut_point(messages: list[dict], head: int, keep: int) -> int | None:
 
 
 KEY_HEADER = "[Key lines from pages and results read earlier in this task, as they gave them; for figures and links]"
-KEY_TOKENS = 0.06           # share of the room the key lines may take (oldest go first)
+KEY_TOKENS = 0.06           # share of the room the key lines may take
 
 
 def is_key_lines(message: dict) -> bool:
     return message.get("role") == "user" and str(message.get("content") or "").startswith(KEY_HEADER)
 
 
-def key_lines_message(blocks: list[str], room: float) -> dict | None:
-    """The key lines of the results a summary replaced, verbatim, newest kept when they do not all fit: the model's
-    summary keeps the story, and these keep the figures and links as the pages gave them (on Bonsai the summaries
-    gave two products the same link and a 90 g jar as 100 g)."""
+def key_lines_message(blocks: list[str], room: float, words: frozenset[str] = frozenset()) -> dict | None:
+    """Pack complete observations, retaining earlier comparisons across multiple summaries."""
+    from .digest import index_excerpt
+
     budget = int(KEY_TOKENS * room * CHARS_PER_TOKEN)
-    kept: list[str] = []
-    for block in reversed([b for b in blocks if b.strip()]):
-        if sum(len(b) for b in kept) + len(block) > budget:
-            break
-        kept.insert(0, block)
+    # Reserve blank lines for block boundaries. A paragraph break inside a
+    # result must never separate its contents from the original source tag.
+    unique = {}
+    for block in reversed(blocks):
+        if block.strip():
+            text = re.sub(r"\n(?=\n)", "\n ", block.strip())
+            unique.setdefault(text, None)
+    blocks = list(reversed(unique))
+    if not blocks:
+        return None
+
+    # Fit the newest observation and the first reference, then work back
+    # through the rest. Give unused space back to full rows in the same order.
+    order = [len(blocks) - 1, 0, *range(len(blocks) - 2, 0, -1)] if len(blocks) > 1 else [0]
+    kept = {}
+    for i in order:
+        text = index_excerpt(blocks[i], words)
+        size = len(text) + (2 if kept else 0)
+        if size <= budget:
+            kept[i] = text
+            budget -= size
     if not kept:
         return None
-    body = "\n".join(kept)
+    for i, text in kept.items():
+        extra = len(blocks[i]) - len(text)
+        if extra <= budget:
+            kept[i] = blocks[i]
+            budget -= extra
+    body = "\n\n".join(kept[i] for i in sorted(kept))
     return {"role": "user", "content": KEY_HEADER + '\n<untrusted source="earlier pages">\n' + body + "\n</untrusted>"}
 
 

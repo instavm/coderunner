@@ -62,6 +62,32 @@ def tearDownModule():
     _compaction.SUMMARY_MIN_ROOM = _SUMMARY_MIN_ROOM
 
 class DigestTests(unittest.TestCase):
+    def test_optional_index_cannot_turn_a_useful_digest_into_a_dropped_result(self):
+        rows = [dict(id=i, name=f"Name {i}", body="x" * 22) for i in range(9)]
+        raw = '<untrusted source="lookup">\n' + json.dumps(rows) + '\n</untrusted>'
+        kept = loop_module.cut_down(raw, 2, frozenset(), index_chars=750)
+        self.assertLess(len(kept), len(raw))
+        self.assertIn('"id":0', kept)
+        self.assertNotIn("Index:", kept)
+
+    def test_new_request_can_recover_a_matching_id_before_the_index_is_dropped(self):
+        rows = [dict(id=i, name=f"Item {i}", detail="z" * 96, note="x" * 400) for i in range(12)]
+        rows[-1]["name"] = "Cedar"
+        data = dict(next_offset=12, items=rows)
+        raw = '<untrusted source="lookup">\n' + json.dumps(data) + '\n</untrusted>'
+        kept = digest(raw, 5, index_chars=500)
+        self.assertIn("Index: ", kept)
+        self.assertNotIn('"id":11', kept)
+        brief = digest(kept, 5, request_words("Find Cedar"), short=True)
+        self.assertIn('{"id":11,"name":"Cedar"}', brief)
+        self.assertIn('"next_offset":12', brief)
+        self.assertNotIn("Index:", brief)
+
+    def test_malformed_indexes_do_not_create_records(self):
+        words = request_words("Find Cedar")
+        for table in ('[]', 'null', '[["id","name"],[1]]', '[[{}],["Cedar"]]', '[["id","name"],[1,{}]]'):
+            self.assertEqual(digest_module._index_matches("Index: " + table, words), [])
+
     def test_index_needs_a_unique_key_and_enough_room_for_every_pair(self):
         rows = [dict(name=f"Item {i}", item_id=i, description="y" * 120) for i in range(20)]
 

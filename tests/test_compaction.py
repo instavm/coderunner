@@ -250,6 +250,65 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"(summary {number})", earlier[0]["content"])
             self.assertIn("If an earlier summary is above, start from it", request["messages"][-1]["content"])
 
+    def test_repacking_skips_oversize_blocks_without_splitting_a_source(self):
+        fact = '<untrusted source="lookup">\nA\n\nB\n</untrusted>'
+        keys = compaction.key_lines_message([fact, "x" * 500, "last"], 400)
+        blocks = compaction.key_blocks(keys)
+        self.assertEqual(len(blocks), 2)
+        self.assertTrue(blocks[0].startswith('<untrusted source="lookup">'))
+        self.assertTrue(blocks[0].endswith("B\n</untrusted>"))
+        self.assertEqual(blocks[-1], "last")
+        again = compaction.key_lines_message(blocks + ["last"], 400)
+        self.assertEqual(compaction.key_blocks(again), blocks)
+
+    async def test_successive_summaries_keep_lookup_indexes_within_the_evidence_budget(self):
+        agent, _ = agent_for(Model(65536, []))
+        ctx = RunContext(conversation="lookup")
+        messages = [dict(role="system", content="Instructions"), dict(role="user", content="Compare assets")]
+        for batch in range(3):
+            for n in range(batch * 13, (batch + 1) * 13):
+                rows = [dict(asset_id=i, name=f"Asset {i}", detail="z" * 96, note="x" * 1400)
+                        for i in range(n * 10, (n + 1) * 10)]
+                data = dict(result=rows, pagination=dict(first_unseen_offset=(n + 1) * 10))
+                text = '<untrusted source="lookup">\n' + json.dumps(data) + '\n</untrusted>'
+                messages.extend([dict(role="assistant", **opened(n)), dict(role="tool", tool_call_id=f"c{n}", content=text)])
+            known = [len(messages), 59000]
+            await agent._shrink(ctx, messages, known, 65536, 65536, frozenset(), 2, (batch + 1) * 13)
+            keys, = [m for m in messages if compaction.is_key_lines(m)]
+            blocks = compaction.key_blocks(keys)
+            self.assertLessEqual(len("\n\n".join(blocks)), compaction.KEY_TOKENS * 65536 * compaction.CHARS_PER_TOKEN)
+            self.assertEqual(len(blocks), len(set(blocks)))
+            self.assertTrue(paired(messages))
+            lookups = {}
+            for block in blocks:
+                table = next(line[7:] for line in block.splitlines() if line.startswith("Index: "))
+                columns, *pairs = json.loads(table)
+                self.assertEqual(columns, ["asset_id", "name"])
+                self.assertEqual(len(pairs), 10)
+                lookups.update(pairs)
+            for m in messages:
+                if m.get("role") == "tool":
+                    rows = json.loads(m["content"].splitlines()[1])["result"]
+                    lookups.update((r["asset_id"], r["name"]) for r in rows)
+            self.assertEqual(lookups, {i: f"Asset {i}" for i in range(130 * (batch + 1))})
+
+    async def test_short_evidence_survives_an_automatic_compaction_without_duplicate_blocks(self):
+        model = Model(65536, [])
+        agent, svc = agent_for(model)
+        messages = [dict(role="system", content="Instructions"), dict(role="user", content="Compare")]
+        fact = '<untrusted source="file_read">\nTotal 187.42 EUR\n</untrusted>'
+        for n in range(45):
+            messages.append(dict(role="assistant", **opened(n)))
+            messages.append(dict(role="tool", tool_call_id=f"c{n}", content=fact if n < 2 else "x" * 5300))
+        known = [len(messages), 59_000]
+        ctx = RunContext(conversation="kept")
+        await agent._shrink(ctx, messages, known, 65536, 65536, frozenset(), 2, 45)
+        keys = [m["content"] for m in messages if compaction.is_key_lines(m)]
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0].count("Total 187.42 EUR"), 1)
+        self.assertTrue(paired(messages))
+        self.assertLess(known[1], 32768)
+
     async def test_the_summarized_pages_keep_their_key_lines_beside_a_summary_that_forgets(self):
         # On Bonsai the summaries gave two products the same link and a 90 g jar as 100 g; the pages' own key lines
         # are kept beside the summary, carried from one compaction to the next within their share of the room.

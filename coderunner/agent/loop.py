@@ -242,6 +242,9 @@ def holds(messages: list[dict], text: str) -> bool:
 def cut_down(text: str, step: int, words: frozenset[str], *, index_chars: int = 0) -> str:
     """A result let go, as its key lines (agent.digest), or as before when even those would not be shorter."""
     short = digest(text, step, words, index_chars=index_chars)
+    if index_chars and len(short) >= len(text) and "\nIndex: [[" in short:
+        # A table is optional. Never lose the entire result to make room for it.
+        short = digest(text, step, words)
     return short if len(short) < len(text) else dropped(text)
 
 
@@ -924,10 +927,15 @@ class Agent:
             m = messages[i]
             if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("tool_call_id") not in own:
                 content = m["content"]
-                line = content if shrunk(content) else cut_down(content, numbers[i], words)
+                # A short ID or total may be smaller than its digest. Keep it
+                # verbatim here, where all the results share a fixed budget.
+                if shrunk(content) or len(content) <= MEDIUM_RESULT:
+                    line = content
+                else:
+                    line = cut_down(content, numbers[i], words, index_chars=750)
                 if not line.endswith(DROPPED):
                     blocks.append(line.strip())
-        keys = compaction.key_lines_message(blocks, base)
+        keys = compaction.key_lines_message(blocks, base, words)
         rebuilt = (messages[:head] + [compaction.summary_message(text)] + ([keys] if keys else []) + plan + steers
                    + tail)
         messages[:] = rebuilt
