@@ -12,6 +12,9 @@ def plain_summary(runs: list[dict], preference: str = "balanced") -> dict:
         return {"winner": None, "preference": preference, "rows": []}
     winner = ordered[0]
     w_score = score_run(winner)
+    comparable = {(r.get("suite"), r.get("task_suite"), tuple(r.get("task_names") or []),
+                   r.get("thinking"), r.get("total")) for r in runs}
+    can_win = len(comparable) == 1 and w_score["eligible"] and all(r.get("ok") is True for r in runs)
     rows = []
     for idx, run in enumerate(ordered):
         s = score_run(run)
@@ -21,7 +24,9 @@ def plain_summary(runs: list[dict], preference: str = "balanced") -> dict:
             "rank": idx + 1,
             "id": stack.get("id") or run.get("signature") or "",
             "label": stack.get("label") or stack.get("planner") or "Setup",
-            "winner": idx == 0 and s["safe"],
+            "winner": idx == 0 and can_win,
+            "signature": run.get("signature"),
+            "checks": run.get("checks") or [],
             "passed": s["passed"],
             "total": s["total"],
             "pass_rate": s["pass_rate"],
@@ -40,7 +45,7 @@ def plain_summary(runs: list[dict], preference: str = "balanced") -> dict:
             "date": run.get("date") or "",
             "tasks": run.get("tasks") or [],
         })
-    return {"winner": rows[0] if rows and rows[0]["safe"] else None, "preference": preference, "rows": rows}
+    return {"winner": rows[0] if can_win else None, "preference": preference, "rows": rows}
 
 
 def compare_markdown(runs: list[dict], preference: str = "balanced") -> str:

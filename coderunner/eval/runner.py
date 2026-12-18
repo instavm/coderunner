@@ -10,12 +10,12 @@ import time
 from typing import Any, Callable
 
 from ..core.config import Config
-from ..models import bench, catalog, coreml, hardware, manager, probe, remote
+from ..models import bench, catalog, coreml, hardware, manager, probe, remote, tasks as sample_tasks
 from ..models.runtimes import DriverRuntime, JudgeRuntime, LlamaCppRuntime, MLXRuntime, OllamaRuntime, PrismRuntime
 from .report import compare_markdown, plain_summary
 from .spec import StackSpec, estimate_stack_memory, stack_from_config
 from .suites import ane_workload_bench, run_safety_check, tier1_gate, tier2_combo_tasks
-from .telemetry import load_history, save_run
+from .telemetry import QUICK_SUITE, load_history, save_run, valid_measurement
 
 _BENCH_LOCK = asyncio.Lock()
 
@@ -77,6 +77,8 @@ async def run_tier1(config, spec: StackSpec | None = None, *, progress: Callable
     record = {
         "ok": gate["ok"],
         "suite": "tier1",
+        "quick_suite": QUICK_SUITE,
+        "vision": bool(ep.vision),
         "signature": spec.signature(),
         "machine": bench.fingerprint(hw),
         "stack": spec.to_dict(),
@@ -365,6 +367,10 @@ async def run_stack(config, spec: StackSpec, *, suite: str = "tier2", names: lis
                 record = {
                     "ok": True,
                     "suite": suite,
+                    "task_suite": result.get("suite"),
+                    "task_names": [t["name"] for t in result.get("tasks", [])],
+                    "thinking": result.get("thinking"),
+                    "complete_suite": sample_tasks.full_suite(result),
                     "signature": spec.signature(),
                     "machine": bench.fingerprint(hw),
                     "stack": spec.to_dict(),
@@ -394,7 +400,17 @@ async def compare_stacks(config, specs: list[StackSpec], *, suite: str = "tier2"
                          reuse_cached: bool = True) -> dict[str, Any]:
     """Compare 2-4 single models or multi-model combinations head-to-head and return a Pareto scoreboard."""
     hw = manager._hardware(config, None)
-    history = {r.get("signature"): r for r in load_history(hw=hw, suite=suite)}
+    history = {}
+    if reuse_cached:
+        wanted = [t.name for t in sample_tasks.TASKS if not names or t.name in names]
+        for row in load_history(hw=hw, suite=suite):
+            if not valid_measurement(row):
+                continue
+            if suite == "tier2" and (row.get("task_suite") != sample_tasks.SUITE or row.get("task_names") != wanted
+                                     or row.get("thinking") != str(config.get("agent.thinking", "auto"))
+                                     or set(names or []) - set(wanted)):
+                continue
+            history[row.get("signature")] = row
     runs: list[dict] = []
     for spec in specs:
         if reuse_cached and spec.signature() in history and history[spec.signature()].get("ok"):
@@ -404,22 +420,22 @@ async def compare_stacks(config, specs: list[StackSpec], *, suite: str = "tier2"
         progress(f"benchmarking {spec.label} ({suite})")
         res = await run_stack(config, spec, suite=suite, names=names, progress=progress)
         runs.append(res)
-    ok_runs = [r for r in runs if r.get("ok")]
-    summary = plain_summary(ok_runs, preference=preference)
+    failed_runs = [r for r in runs if r.get("ok") is not True]
+    summary = plain_summary(runs, preference=preference)
     err = ""
-    if not ok_runs and runs:
-        first = runs[0]
+    if failed_runs:
+        first = failed_runs[0]
         err = first.get("error") or ""
         if not err:
             failed = [c for c in (first.get("checks") or []) if not c.get("passed")]
             if failed:
                 err = f"{first.get('passed', 0)}/{first.get('total', 0)} checks passed ({failed[0].get('name')}: {failed[0].get('detail', '')})"
     return {
-        "ok": bool(ok_runs),
+        "ok": bool(runs) and not failed_runs,
         "suite": suite,
         "machine": bench.fingerprint(hw),
         "runs": runs,
         "summary": summary,
-        "markdown": compare_markdown(ok_runs, preference=preference) if ok_runs else "",
+        "markdown": compare_markdown(runs, preference=preference) if runs else "",
         **({"error": err} if err else {}),
     }

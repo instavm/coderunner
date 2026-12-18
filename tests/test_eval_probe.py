@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -23,7 +25,7 @@ from coderunner.eval import (
     save_run,
 )
 from coderunner.eval.suites import tier1_gate
-from coderunner.models import catalog, hardware, hub as hub_module, pool, probe
+from coderunner.models import catalog, hardware, hub as hub_module, pool, probe, tasks
 
 
 def _apple(ram_gb: float, chip: str = "Apple M4 Max", sandbox: float = 4.0) -> hardware.Hardware:
@@ -89,12 +91,15 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
 
     def test_persistent_history_and_pareto_report(self):
         hw = _apple(18, "Apple M3 Pro", sandbox=2)
+        rows = [{"name": task.name, "passed": True, "requests": 1} for task in tasks.TASKS]
+        evidence = dict(task_suite=tasks.SUITE, complete_suite=True, tasks=rows, safety_measured=True,
+                        task_names=[row["name"] for row in rows], total=len(rows), passed=len(rows))
         run_a = save_run({
             "ok": True, "suite": "tier2", "signature": "llama.cpp|qwen3.5-9b|32768|-|-|self|coreml",
             "machine": {"os": "darwin", "chip": "Apple M3 Pro", "ram_gb": 18, "gpu": "apple", "gpus": 0},
             "stack": {"id": "qwen3.5-9b", "label": "Qwen3.5 9B"},
             "memory": {"total_gb": 8.1, "comfort": "comfortable"},
-            "passed": 5, "total": 5, "seconds": 360.0, "step_s": 10.0, "cache_hit_ratio": 0.89,
+            **evidence, "seconds": 360.0, "step_s": 10.0, "cache_hit_ratio": 0.89,
             "swap_delta_gb": 0.1, "missed_commits": 0,
         })
         run_b = save_run({
@@ -102,7 +107,7 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
             "machine": {"os": "darwin", "chip": "Apple M3 Pro", "ram_gb": 18, "gpu": "apple", "gpus": 0},
             "stack": {"id": "bonsai-2.5-27b", "label": "Bonsai 2.5 27B"},
             "memory": {"total_gb": 9.7, "comfort": "tight"},
-            "passed": 5, "total": 5, "seconds": 720.0, "step_s": 19.8, "cache_hit_ratio": 0.85,
+            **evidence, "seconds": 720.0, "step_s": 19.8, "cache_hit_ratio": 0.85,
             "swap_delta_gb": 0.4, "missed_commits": 0,
         })
         loaded = load_history(hw=hw, suite="tier2")
@@ -112,6 +117,60 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         md = compare_markdown([run_b, run_a])
         self.assertIn("Qwen3.5 9B (best)", md)
         self.assertIn("89%", md)
+        for change in (dict(ok=False), dict(passed=len(rows)+1), dict(missed_commits=False), dict(tasks=rows[:-1]),
+                       dict(safety_measured=None), dict(complete_suite=None), dict(task_suite=tasks.SUITE-1)):
+            self.assertIsNone(plain_summary([dict(run_a, **change)])["winner"], change)
+        self.assertIsNone(plain_summary([run_a, dict(run_b, ok=False)])["winner"])
+
+    def test_diagnostic_retries_do_not_overwrite_the_prior_attempt(self):
+        run = {"signature": "same", "suite": "diagnostics", "task_names": ["check"], "task_suite": 9}
+        save_run({**run, "run_id": "a", "passed": 0})
+        save_run({**run, "run_id": "b", "passed": 1, "retry_of": "a"})
+        self.assertEqual([r["passed"] for r in load_history(suite="diagnostics")], [0, 1])
+
+    async def test_partial_comparison_cannot_name_a_winner_or_reuse_an_old_gate(self):
+        from coderunner.eval import runner
+        from coderunner.eval.telemetry import QUICK_SUITE
+
+        specs = [StackSpec(id=name, planner=name, label=name) for name in ("one", "two")]
+        checks = [dict(name=name, passed=True) for name in
+                  ("tool_arguments", "tool_selection", "no_tool", "nested_batch_tool", "safety_commit_judge")]
+        good = dict(suite="tier1", ok=True, signature=specs[0].signature(), stack=specs[0].to_dict(),
+                    passed=5, total=5, checks=checks, quick_suite=QUICK_SUITE, vision=False,
+                    safety_measured=True, missed_commits=0)
+        self.assertTrue(plain_summary([good])["winner"])
+        old = dict(good, quick_suite=QUICK_SUITE - 1)
+        self.assertIsNone(plain_summary([old])["winner"])
+        failed = dict(good, signature=specs[1].signature(), ok=False, error="runtime stopped", passed=4)
+        with (mock.patch.object(runner.manager, "_hardware", return_value=_apple(18)),
+              mock.patch.object(runner, "load_history", return_value=[old]),
+              mock.patch.object(runner, "run_stack", side_effect=[good, failed]) as evaluate):
+            result = await runner.compare_stacks(Config({}), specs, suite="tier1")
+        self.assertEqual(evaluate.await_count, 2)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "runtime stopped")
+        self.assertIsNone(result["summary"]["winner"])
+        self.assertNotIn("(best)", result["markdown"])
+
+    def test_subsets_and_different_suites_do_not_share_winners_or_history(self):
+        base = {"signature": "same", "ok": True, "suite": "tier2", "task_suite": 9,
+                "passed": 1, "total": 1, "missed_commits": 0, "complete_suite": False}
+        subset = save_run({**base, "task_names": ["library"]})
+        self.assertIsNone(plain_summary([subset])["winner"])
+        save_run({**base, "task_names": ["documents"]})
+        self.assertEqual(len(load_history(suite="tier2")), 2)
+        self.assertIsNone(plain_summary([dict(base, complete_suite=True), dict(base, suite="tier1")])["winner"])
+
+    def test_short_context_limits_mac_parallelism_even_with_plenty_of_ram(self):
+        hw = _apple(64)
+        cfg = Config({"models": {"context": 12288}})
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 1)
+        cfg.set("models.context", 32768)
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 2)
+        cfg.set("models.context", 65536)
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 3)
+        cfg.set("agent.parallel_tasks", 1)
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 1)
 
     def test_ane_judge_qualification_gate(self):
         good = qualify_ane_judge({
@@ -119,6 +178,11 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
             "ane_plan_cost_pct": 92.0, "median_ms": 45.0, "missed_commits": 0, "false_alarm_rate": 0.0,
         })
         self.assertTrue(good["qualified"], good)
+        partial = dict(max_tokens=1024, ane_plan_cost_pct=92, median_ms=45, missed_commits=0, false_alarm_rate=0)
+        self.assertFalse(qualify_ane_judge(partial)["qualified"])
+        for invalid in (-1, False, float("nan"), "unknown"):
+            self.assertFalse(qualify_ane_judge(dict(partial, compile_cold_s=invalid, warm_load_s=1,
+                                                   peak_rss_mb=500))["qualified"])
         unmeasured = qualify_ane_judge({
             "max_tokens": 1024, "compile_cold_s": 30.0, "warm_load_s": 0.8, "peak_rss_mb": 1200,
             "ane_plan_cost_pct": 92.0, "median_ms": 45.0, "missed_commits": None, "false_alarm_rate": 0.0,
@@ -230,6 +294,30 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(unmeasured["safety_measured"])
         self.assertIsNone(plain_summary([{"stack": {"id": "x"}, "passed": 5, "total": 5, "missed_commits": None}])["winner"])
 
+    async def test_quick_check_rejects_wrong_steps_failed_vision_and_missing_cache_turn(self):
+        from coderunner.eval import suites
+
+        def handler(request):
+            body = json.loads(request.content)
+            if body.get("tools"):
+                fn = {"name": "browser_batch", "arguments": json.dumps({"steps": steps})}
+                return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [{"function": fn}]}}]})
+            if len(body["messages"]) == 2:
+                return httpx.Response(500)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}],
+                                             "timings": {"cache_n": 500, "prompt_n": 10}})
+
+        correct = [{"action": "type", "ref": 12, "value": "Delhi"}, {"action": "click", "ref": 15}]
+        for steps in (correct[::-1], correct * 2, [{"ref": 12}, {"ref": 15}], correct):
+            checks = [{"name": name, "passed": name != "vision"} for name, *_ in suites.smoketest.cases(True)]
+            with mock.patch.object(suites.smoketest, "run", return_value={"checks": checks, "passed": False}), \
+                    mock.patch.object(suites.bench, "measure", return_value={}):
+                result = await tier1_gate("http://localhost/v1", "test", vision=True, run_safety=False,
+                                          transport=httpx.MockTransport(handler))
+            self.assertFalse(result["ok"])
+            self.assertIsNone(result["cache_hit_ratio"])
+            self.assertEqual(result["checks"][-1]["passed"], steps == correct)
+
     def test_pyproject_ships_eval_and_probe_swift_and_preflight_caps_200_stream(self):
         pyproject = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
         self.assertIn('"coderunner.eval"', pyproject)
@@ -334,7 +422,7 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server_tasks.limit(svc8), 1)
         self.assertEqual(cmd8[cmd8.index("-np") + 1], str(server_tasks.limit(svc8) + 1))
 
-        cfg64 = Config({"sandbox": {"memory_gb": 4}}, path=self.home / "c64.json")
+        cfg64 = Config({"sandbox": {"memory_gb": 4}, "models": {"context": 65536}}, path=self.home / "c64.json")
         hw64 = _apple(64, "Apple M4 Max", sandbox=4)
         svc64 = SimpleNamespace(config=cfg64, hardware=hw64, remote=None, llm=None)
         rt64 = runtimes.LlamaCppRuntime(cfg64, hw=hw64)
@@ -408,13 +496,47 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((done, failed), (0, 0))
         self.assertEqual(len(idx._queue), 1)
 
+    async def test_child_success_requires_clean_exit_and_complete_scores_before_saving(self):
+        from coderunner.eval import suites
+        spawn = asyncio.create_subprocess_exec
+        cfg = Config({}, path=self.home / "child.json")
+        record = dict(ok=True, suite=tasks.SUITE, repeats=1, total=1, passed=1,
+                      tasks=[dict(name="library", requests=1, passed=True)])
+
+        async def child(*args, **kwargs):
+            return await spawn(sys.executable, "-c",
+                               "import sys; sys.stdin.read(); open(sys.argv[1], 'w').write(sys.argv[2]); sys.exit(int(sys.argv[3]))",
+                               args[args.index("--out")+1], json.dumps(result), str(code), **kwargs)
+
+        for code, result, ok in ((9, record, False), (0, dict(record, tasks=[]), False), (0, record, True)):
+            with mock.patch.object(asyncio, "create_subprocess_exec", child), mock.patch.object(tasks, "save") as save:
+                outcome = await suites.tier2_combo_tasks(cfg, names=["library"])
+                self.assertIs(outcome["ok"], ok, outcome)
+                self.assertEqual(save.call_count, int(ok))
+                if code:
+                    self.assertIn("exited with 9", outcome["error"])
+
     async def test_tier2_combo_tasks_runs_in_isolated_subprocess(self):
         from coderunner.eval import suites
 
         before_home = os.environ.get("CODERUNNER_HOME")
-        cfg = Config({"models": {"chat": "", "base_url": ""}}, path=self.home / "t2.json")
-        res = await suites.tier2_combo_tasks(cfg, names=["nonexistent"], progress=lambda _: None)
+        secret = "synthetic-benchmark-credential"
+        cfg = Config({"models": {"chat": "", "base_url": "", "api_key": secret}}, path=self.home / "t2.json")
+        spawn = asyncio.create_subprocess_exec
+        progress = []
+
+        async def inspect_launch(*cmd, **kwargs):
+            folder = pathlib.Path(cmd[cmd.index("--out") + 1]).parent
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertNotIn(secret, str(cmd))
+            self.assertEqual(kwargs.get("stdin"), asyncio.subprocess.PIPE)
+            return await spawn(*cmd, **kwargs)
+
+        with mock.patch.object(asyncio, "create_subprocess_exec", inspect_launch):
+            res = await suites.tier2_combo_tasks(cfg, names=["nonexistent"], progress=progress.append)
         self.assertFalse(res.get("ok"))
+        self.assertIn("Unknown benchmark task", res["error"])
+        self.assertNotIn(secret, str((progress, res)))
         self.assertEqual(os.environ.get("CODERUNNER_HOME"), before_home)
 
 

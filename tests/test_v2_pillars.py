@@ -52,6 +52,15 @@ class QrAndProfileTests(unittest.TestCase):
 
 
 class DiffAwareRoutineTests(unittest.IsolatedAsyncioTestCase):
+    def test_price_only_changes_keep_units_conditions_and_precision(self):
+        digest = Scheduler._reply_digest
+        for pair in (("GBP 46", "46.00 GBP"), ("€45.5", "€ 45.50"), ("CAD 0.00", "0 CAD")):
+            self.assertEqual(digest(pair[0]), digest(pair[1]))
+        for changed in ("AUD 46", "$46", "CAD 46.01", "CAD 46 per month", "CAD 46 if booked now",
+                        "about CAD 46", "CAD 46,00", "CAD 46.001", "-46 CAD"):
+            self.assertNotEqual(digest(changed), digest("CAD 46"), changed)
+
+
     async def test_on_change_suppresses_unchanged_delivery_and_notifies_on_diff(self):
         store = Store(":memory:")
         audit = Svc().audit

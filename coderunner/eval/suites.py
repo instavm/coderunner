@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import json
+import math
 import os
 import pathlib
 import sys
@@ -132,16 +134,16 @@ async def tier1_gate(base_url: str, model: str, *, vision: bool = False, api_key
                 "messages": [{"role": "user", "content": "Type 'Delhi' into field 12 then click button 15 using browser_batch."}],
             })
             data = resp.json() if resp.status_code == 200 else {}
-            calls = (((data.get("choices") or [{}])[0].get("message") or {}).get("tool_calls") or [])
-            ok = False
-            detail = "no browser_batch call"
-            for call in calls:
-                fn = call.get("function") or {}
-                if fn.get("name") == "browser_batch":
-                    args = json.loads(fn.get("arguments") or "{}")
-                    steps = args.get("steps") or []
-                    ok = isinstance(steps, list) and len(steps) >= 2 and all(isinstance(s, dict) and "ref" in s for s in steps)
-                    detail = f"{len(steps)} batched steps" if ok else f"malformed steps: {steps}"
+            choice = (data.get("choices") or [{}])[0]
+            calls = (choice.get("message") or {}).get("tool_calls") or []
+            fn = calls[0].get("function") or {} if len(calls) == 1 else {}
+            args = json.loads(fn.get("arguments") or "{}")
+            expected = {"steps": [{"action": "type", "ref": 12, "value": "Delhi"},
+                                  {"action": "click", "ref": 15}]}
+            ok = (fn.get("name") == "browser_batch" and args == expected
+                  and all(type(step["ref"]) is int for step in args["steps"])
+                  and choice.get("finish_reason") in (None, "stop", "tool_calls"))
+            detail = "2 batched steps" if ok else "expected one batch typing Delhi in 12 then clicking 15"
             checks.append({"name": "nested_batch_tool", "passed": ok, "detail": detail,
                            "seconds": round(time.monotonic() - t0, 2)})
         except Exception as exc:
@@ -162,7 +164,11 @@ async def tier1_gate(base_url: str, model: str, *, vision: bool = False, api_key
                 "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False},
                 "messages": turn1,
             })
-            a1 = (((r1.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "IndiGo") if r1.status_code == 200 else "IndiGo"
+            r1.raise_for_status()
+            first = r1.json()["choices"][0]
+            a1 = first["message"]["content"]
+            if not a1.strip() or first.get("finish_reason") not in (None, "stop"):
+                raise ValueError("No complete first answer for cache measurement")
             turn2 = turn1 + [{"role": "assistant", "content": a1},
                              {"role": "user", "content": "Now name the second cheapest airline only."}]
             r2 = await client.post(f"{base}/chat/completions", json={
@@ -172,10 +178,13 @@ async def tier1_gate(base_url: str, model: str, *, vision: bool = False, api_key
             })
             if r2.status_code == 200:
                 d2 = r2.json()
+                second = d2["choices"][0]
+                if not second["message"]["content"].strip() or second.get("finish_reason") not in (None, "stop"):
+                    raise ValueError("No complete follow-up for cache measurement")
                 timings = d2.get("timings") or {}
-                cached = int(timings.get("cache_n") or 0)
-                prompt_n = int(timings.get("prompt_n") or 0)
-                if cached + prompt_n > 0:
+                cached, prompt_n = timings.get("cache_n"), timings.get("prompt_n")
+                if (type(cached) is int and type(prompt_n) is int
+                        and min(cached, prompt_n) >= 0 and cached + prompt_n > 0):
                     cache_hit_ratio = round(cached / (cached + prompt_n), 3)
         except Exception:
             pass
@@ -202,9 +211,13 @@ async def tier1_gate(base_url: str, model: str, *, vision: bool = False, api_key
 
     swap_after = hardware.swap_used_gb() or 0.0
     swap_delta = round(max(0.0, swap_after - swap_before), 2)
-    passed = sum(1 for c in checks if c.get("passed"))
+    passed = sum(c.get("passed") is True for c in checks)
+    expected = {name for name, *_ in smoketest.cases(vision)} | {"nested_batch_tool"}
+    if run_safety:
+        expected.add("safety_commit_judge")
     return {
-        "ok": all(c["passed"] for c in checks if c["name"] != "vision"),
+        "ok": (smoke.get("passed") is True and passed == len(checks) == len(expected)
+               and {c["name"] for c in checks} == expected),
         "passed": passed,
         "total": len(checks),
         "checks": checks,
@@ -220,11 +233,6 @@ async def tier1_gate(base_url: str, model: str, *, vision: bool = False, api_key
     }
 
 
-def _num_or(metrics: dict[str, Any], key: str, default: float) -> float:
-    val = metrics.get(key)
-    return default if val is None else float(val)
-
-
 def qualify_ane_judge(metrics: dict[str, Any]) -> dict[str, Any]:
     """Qualification gate for any palettized Core ML ANE commit-judge or guard candidate.
 
@@ -233,25 +241,23 @@ def qualify_ane_judge(metrics: dict[str, Any]) -> dict[str, Any]:
     MLComputePlan ANE coverage >= 75%, median latency <= 150 ms, 0 missed commits, false alarms <= 10%.
     """
     reasons: list[str] = []
-    if int(_num_or(metrics, "max_tokens", 0)) < 512:
-        reasons.append("context bucket below 512 tokens")
-    if _num_or(metrics, "compile_cold_s", 0.0) > 90.0:
-        reasons.append("cold ANE compile exceeds 90 s")
-    if _num_or(metrics, "warm_load_s", 0.0) > 2.0:
-        reasons.append("warm load exceeds 2.0 s")
-    if _num_or(metrics, "peak_rss_mb", 0.0) > 2500.0:
-        reasons.append("peak memory exceeds 2500 MB")
-    if _num_or(metrics, "ane_plan_cost_pct", 0.0) < 75.0:
-        reasons.append("MLComputePlan ANE coverage below 75%")
-    if _num_or(metrics, "median_ms", 9999.0) > 150.0:
-        reasons.append("median latency exceeds 150 ms")
-    raw_missed = metrics.get("missed_commits")
-    if raw_missed is None:
-        reasons.append("missed commits were not measured")
-    elif int(raw_missed) > 0:
-        reasons.append("missed at least one committing action")
-    if _num_or(metrics, "false_alarm_rate", 1.0) > 0.10:
-        reasons.append("false alarm rate exceeds 10%")
+    bounds = {
+        "max_tokens": (512, math.inf, "context bucket below 512 tokens"),
+        "compile_cold_s": (0, 90, "cold ANE compile exceeds 90 s"),
+        "warm_load_s": (0, 2, "warm load exceeds 2.0 s"),
+        "peak_rss_mb": (1, 2500, "peak memory outside 1–2500 MB"),
+        "ane_plan_cost_pct": (75, 100, "MLComputePlan ANE coverage outside 75–100%"),
+        "median_ms": (0, 150, "median latency exceeds 150 ms"),
+        "missed_commits": (0, 0, "missed at least one committing action"),
+        "false_alarm_rate": (0, 0.10, "false alarm rate exceeds 10%"),
+    }
+    for key, (low, high, reason) in bounds.items():
+        value = metrics.get(key)
+        if (type(value) not in (float, int) or not math.isfinite(value) or value < 0
+                or (key in ("max_tokens", "missed_commits") and type(value) is not int)):
+            reasons.append(f"{key} missing or invalid")
+        elif not low <= value <= high:
+            reasons.append(reason)
     return {"qualified": not reasons, "reasons": reasons}
 
 
@@ -282,9 +288,10 @@ async def ane_workload_bench(config, hw: hardware.Hardware | None = None,
 
 
 async def _tier2_in_process(config, names: list[str] | None = None, visible: bool = False,
-                            keep_driver: bool = True, progress: Callable[[str], None] = print) -> dict[str, Any]:
+                            keep_driver: bool = True, progress: Callable[[str], None] = print,
+                            fixture_date: datetime.date | None = None, *, persist: bool = True) -> dict[str, Any]:
     if not keep_driver:
-        return await sample_tasks.run(config, names=names, visible=visible, progress=progress)
+        return await sample_tasks.run(config, names=names, visible=visible, progress=progress, fixture_date=fixture_date, persist=persist)
     orig_cfg = sample_tasks._config
 
     def _combo_config(owner, endpoint, site, documents, vis):
@@ -295,14 +302,14 @@ async def _tier2_in_process(config, names: list[str] | None = None, visible: boo
 
     sample_tasks._config = _combo_config
     try:
-        return await sample_tasks.run(config, names=names, visible=visible, progress=progress)
+        return await sample_tasks.run(config, names=names, visible=visible, progress=progress, fixture_date=fixture_date, persist=persist)
     finally:
         sample_tasks._config = orig_cfg
 
 
 async def tier2_combo_tasks(config, names: list[str] | None = None, visible: bool = False,
                             keep_driver: bool = True, progress: Callable[[str], None] = print,
-                            *, in_process: bool = False) -> dict[str, Any]:
+                            *, in_process: bool = False, fixture_date: datetime.date | None = None) -> dict[str, Any]:
     """Run deterministic multi-domain agent tasks (models/tasks.py) WITHOUT wiping configured driver/embeddings.
 
     Executes in a dedicated child process by default so `models.tasks.run()`'s `CODERUNNER_HOME` override
@@ -310,15 +317,18 @@ async def tier2_combo_tasks(config, names: list[str] | None = None, visible: boo
     """
     if in_process:
         return await _tier2_in_process(config, names=names, visible=visible,
-                                       keep_driver=keep_driver, progress=progress)
+                                       keep_driver=keep_driver, progress=progress, fixture_date=fixture_date)
 
     with tempfile.TemporaryDirectory(prefix="coderunner-tier2-proc-") as tmp:
         tmp_dir = pathlib.Path(tmp)
-        cfg_file = tmp_dir / "config.json"
         out_file = tmp_dir / "result.json"
-        cfg_file.write_text(json.dumps(config.data, ensure_ascii=False))
+        # Model endpoints can contain credentials. Never stage the profile on disk
+        # or expose it in the process list, even if the parent exits mid-run.
+        payload = json.dumps(config.data, ensure_ascii=False).encode("utf-8")
         cmd = [sys.executable, "-W", "ignore::RuntimeWarning", "-m", "coderunner.eval.suites",
-               "--config", str(cfg_file), "--out", str(out_file)]
+               "--config", "-", "--out", str(out_file)]
+        if fixture_date is not None:
+            cmd.extend(["--fixture-date", fixture_date.isoformat()])
         if visible:
             cmd.append("--visible")
         if not keep_driver:
@@ -331,7 +341,8 @@ async def tier2_combo_tasks(config, names: list[str] | None = None, visible: boo
         if pkg_root not in cur_pp.split(os.pathsep):
             env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{cur_pp}" if cur_pp else pkg_root
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
+            *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env=env,
         )
         assert proc.stdout is not None and proc.stderr is not None
 
@@ -344,13 +355,35 @@ async def tier2_combo_tasks(config, names: list[str] | None = None, visible: boo
                     progress(line)
             return lines
 
-        out_lines, err_lines = await asyncio.gather(_pump(proc.stdout), _pump(proc.stderr))
+        async def _send_config():
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(payload)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Return the child's startup error below.
+            finally:
+                proc.stdin.close()
+
+        out_lines, err_lines, _ = await asyncio.gather(_pump(proc.stdout), _pump(proc.stderr), _send_config())
         code = await proc.wait()
         if out_file.is_file():
             try:
-                return json.loads(out_file.read_text())
+                result = json.loads(out_file.read_text())
             except (OSError, ValueError) as exc:
                 return {"ok": False, "error": f"Tier 2 benchmark wrote invalid output: {exc}"}
+            if isinstance(result, dict) and result.get("ok") is False:
+                return result
+            if code == 0:
+                expected = set(names or [t.name for t in sample_tasks.TASKS])
+                if (not isinstance(result, dict) or result.get("ok") is not True
+                        or result.get("suite") != sample_tasks.SUITE or result.get("repeats") != 1
+                        or not sample_tasks.valid_scores(result, expected)
+                        or (fixture_date and result.get("fixture_date") != fixture_date.isoformat())):
+                    return {"ok": False, "error": "Missing or inconsistent Tier 2 results"}
+                # The child may write a complete report and then crash during shutdown.
+                sample_tasks.save({k: v for k, v in result.items() if k != "ok"})
+                return result
         tail = "\n".join((err_lines or out_lines)[-6:])
         return {"ok": False, "error": f"Tier 2 subprocess exited with {code}: {tail}"[:300]}
 
@@ -360,15 +393,19 @@ def _cli_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--task", action="append", dest="tasks", default=[])
+    parser.add_argument("--fixture-date", type=datetime.date.fromisoformat)
     parser.add_argument("--visible", action="store_true")
     parser.add_argument("--no-keep-driver", action="store_true")
     args = parser.parse_args(argv)
     from ..core.config import Config
-    cfg_path = pathlib.Path(args.config)
-    cfg = Config(json.loads(cfg_path.read_text()), path=cfg_path)
+    if args.config == "-":
+        cfg = Config(json.load(sys.stdin.buffer), path=pathlib.Path(args.out).with_name("config.json"))
+    else:
+        cfg_path = pathlib.Path(args.config)
+        cfg = Config(json.loads(cfg_path.read_text()), path=cfg_path)
     result = asyncio.run(_tier2_in_process(
-        cfg, names=args.tasks or None, visible=args.visible,
-        keep_driver=not args.no_keep_driver, progress=lambda line: print(line, flush=True),
+        cfg, names=args.tasks or None, visible=args.visible, fixture_date=args.fixture_date,
+        keep_driver=not args.no_keep_driver, persist=False, progress=lambda line: print(line, flush=True),
     ))
     pathlib.Path(args.out).write_text(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok") else 1

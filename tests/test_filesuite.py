@@ -596,9 +596,9 @@ class CardRunTests(unittest.IsolatedAsyncioTestCase):
 
     def asked_anyway(self, grade):
         """The grading, as if the card had been shown (a call that carries the password is never asked)."""
-        async def graded(job, *args):
+        async def graded(job, *args, **kwargs):
             job._approvals.append({"kind": "files.password", "summary": "", "allowed": True})
-            return await grade(job, *args)
+            return await grade(job, *args, **kwargs)
         return graded
 
     async def test_an_answer_that_never_asked_for_the_password_fails(self):
