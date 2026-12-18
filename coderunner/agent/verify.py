@@ -2031,6 +2031,23 @@ def _citation_key(url: str) -> str:
     return url.partition("#")[0].rstrip("/")
 
 
+def single_source_report(request: str, body: str, pages: Iterable[PageRecord]) -> bool:
+    """A substantive answer cites a page read under the one requested source."""
+    roots = [_citation_key(_clean_url(u)) for u in URL_RE.findall(request)]
+    if len(roots) != 1 or not _source_url(roots[0]):
+        return False
+    task = URL_RE.sub("", request)
+    if (not re.search(r"\b(?:find|tell|show|list|report|summari[sz]e|look up|what|when|where)\b", task, re.I)
+            or re.search(r"\b(?:verif\w+|confirm\w*|check\w*|cross[- ]?\w+|independent\w*|validat\w+|"
+                         r"corroborat\w+|elsewhere|other sites?|sources|second opinion|audit\w*|research)\b", task, re.I)):
+        return False
+    if len(URL_RE.sub("", body).split()) < 6:
+        return False
+    cited = {_citation_key(_clean_url(u)) for u in URL_RE.findall(body)}
+    opened = {_citation_key(p.url) for p in pages}
+    return bool(cited and cited <= opened and all(u == roots[0] or u.startswith(roots[0] + "/") for u in cited))
+
+
 def draft_correction(request: str, answer: str) -> bool:
     """A discarded guess in a new answer. Quotation and editing requests may need the original wording."""
     return bool(re.search(r"\b(?:no,? correction:|let me correct (?:that|myself)\b)|"

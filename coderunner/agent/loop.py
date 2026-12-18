@@ -388,11 +388,21 @@ def _respected_limit(request: str, answer: str, match: re.Match) -> bool:
             and len((answer[:match.start()] + answer[match.start() + skipped.end():]).strip()) >= 12)
 
 
-def _unfinished(request: str, answer: str) -> bool:
+def _unfinished(request: str, answer: str, pages=()) -> bool:
     """Distinguish missing work from an explicit restriction or optional context."""
     missing = [m for m in UNDONE.finditer(answer)
                if not _respected_limit(request, answer, m) and not _stopped_at_cap(request, answer, m)]
     if not missing:
+        return False
+    # A disclaimer about additional checks does not invalidate a cited lookup.
+    # Keep it in the answer. Any other missing work still takes precedence.
+    if (len(missing) == 1 and pages
+            and re.fullmatch(r"I (?:have not|haven['’]t) done (?:any )?(?:further|additional|independent) "
+                             r"verification(?: beyond (?:this|that))?(?:[.]|; (?:these are the posted [\w ]{1,30}|"
+                             r"(?:the |these )?[\w ]{1,30} (?:is|are) as (?:shown|listed|published) "
+                             r"on (?:the |this )?[\w ]{1,40})[.])?",
+                             answer[missing[0].start():].strip(), re.I)
+            and verify.single_source_report(request, answer[:missing[0].start()], pages)):
         return False
     if len(missing) != 1 or not re.search(r"\bhow often\b", request, re.I):
         return True
@@ -2845,7 +2855,7 @@ class Agent:
         final = error or final
         if (contract and not error and not ctx.heard and not ctx.incomplete and text == ctx.request
                 and not ctx.denied_documents and not ran_out and (ctx.documents_read or ctx.trail)
-                and not _unfinished(text, final)):
+                and not _unfinished(text, final, verified_pages)):
             final = output_format.compact(contract, final, messages)
         if not (error or ctx.heard or ctx.incomplete or ran_out or private_only):
             final = output_format.place_ending(text, final)
@@ -2866,7 +2876,7 @@ class Agent:
             final = "I couldn’t verify a new copy of " + ", ".join(missing_output) + " in Outputs."
         ctx.incomplete = (ctx.incomplete or bool(boundary_mismatch or missing_output)
                           or ran_out or bool(error) or (private_only and asked) or not final.strip() or final == "(no response)"
-                          or _unfinished(request, final) or
+                          or _unfinished(request, final, verified_pages) or
                           bool(ctx.documents_read and (verify.unresolved_calculation(request, final)
                                                        or verify.calculation_unavailable(request, final))))
         if ctx.events is not None:
