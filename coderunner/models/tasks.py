@@ -841,7 +841,7 @@ class Meter:
             return
         self.compactions.append(dict(after_request=len(self.requests), fallback=bool(event.get("fallback")),
                                      **({"cause": event["fallback"]} if event.get("fallback") in
-                                        ("small_room", "nothing_to_summarize", "summaries_failed_before", "timeout",
+                                        ("small_room", "slow_decode", "nothing_to_summarize", "summaries_failed_before", "timeout",
                                          "failed", "reasoning_limit", "truncated", "junk", "too_short") else {}),
                                      **{k: event[k] for k in ("before", "after", "room", "seconds")
                                         if type(event.get(k)) in (int, float) and 0 <= event[k] < float("inf")}))

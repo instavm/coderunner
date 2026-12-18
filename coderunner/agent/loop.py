@@ -1175,6 +1175,19 @@ class Agent:
         fast = getattr(self.llm, "remote", False) and getattr(self.llm, "provider", "") != "openai"
         skip_summary = (ctx.compaction.get("fails", 0) >= compaction.SUMMARY_FAILS
                         or ctx.compaction.get("summary_budget_exhausted"))
+        # On slow direct-mode requests, even a summary can take most of a minute.
+        # Try key lines on a copy. If that leaves little room, summarize the original
+        # evidence with its cached prefix intact. Never trim the latest step here.
+        if (not fast and not force and not skip_summary and held >= compaction.SUMMARY_MIN_ROOM
+                and ctx.compaction.get("slow_direct", 0) >= 2 and size <= FIT * room):
+            trial, counts = list(messages), list(known)
+            done = self._trim(trial, counts, context, room, words)
+            if done and done["after"] <= SHORT_FIT * base:
+                messages[:], known[:] = trial, counts
+                record.update(fallback="slow_decode", after=done["after"], results=done["results"],
+                              seconds=round(time.monotonic() - started, 1))
+                self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
+                return done
         if cut is None or compaction.tokens_of(summarized) < compaction.MIN_SUMMARIZED * held:
             why = "nothing_to_summarize"
         elif held < compaction.SUMMARY_MIN_ROOM and not fast:
@@ -2151,6 +2164,12 @@ class Agent:
                 # Live swap/speed watchdog: if local decode collapses below 30% of calibrated speed twice in a row,
                 # surface an honest slowdown signal so the owner knows why the task is slow.
                 gen_rate = float(timings.get("predicted_per_second") or 0)
+                # Measure generation only. Slow network or prompt processing alone
+                # should never change how much evidence we retain.
+                if gen_rate > 0 and int(timings.get("predicted_n") or 0) >= 32:
+                    slow = (reply.get("reasoning_budget") is not None and reply.get("reasoning_used")
+                            and compaction.SUMMARY_TOKENS / gen_rate > compaction.SUMMARY_TIMEOUT_S / 2)
+                    ctx.compaction["slow_direct"] = ctx.compaction.get("slow_direct", 0) + 1 if slow else 0
                 if expected_tok_s > 0 and gen_rate > 0 and int(timings.get("predicted_n") or 0) >= 8:
                     if gen_rate < 0.30 * expected_tok_s:
                         slow_turns += 1

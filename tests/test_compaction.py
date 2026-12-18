@@ -7,6 +7,7 @@ import copy
 import json
 import re
 import unittest
+from unittest.mock import patch
 
 from coderunner.agent import Agent, RunContext, build_registry
 from coderunner.agent import compaction
@@ -374,6 +375,46 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(loop_module.PLAN_REMINDER + loop_module.render_plan(ctx.plan), contents)
             summary = next(i for i, m in enumerate(messages) if compaction.is_summary(m))
             self.assertLess(contents.index(REQUEST), summary)
+
+    async def test_slow_direct_reasoning_uses_key_lines_only_when_they_free_enough_room(self):
+        for rate, budget, trimmed in ((14, 250, True), (37, 250, False), (14, None, False)):
+            script = [dict(opened(n), reasoning_budget=budget, reasoning_used=True,
+                           timings=dict(predicted_n=120, predicted_per_second=rate)) for n in range(30)]
+            model = Model(65536, script)
+            agent, svc = agent_for(model)
+            make_page = page_text
+            with patch(__name__ + ".page_text", side_effect=lambda n: make_page(n, 8500)):
+                reply = await agent.run(RunContext(conversation="slow"), REQUEST)
+            self.assertEqual(reply, "K0 is the cheapest.")
+            events = compacted(svc)
+            self.assertTrue(events)
+            self.assertEqual(events[0].get("fallback"), "slow_decode" if trimmed else None)
+            self.assertEqual(bool(model.summaries()), not trimmed)
+            self.assertTrue(all(paired(step) for step in model.steps()))
+            if trimmed:
+                self.assertLessEqual(events[0]["after"], 0.6 * events[0]["room"])
+                final = model.steps()[-1]
+                for n in range(30):
+                    self.assertIn(price(n), str(final))
+                self.assertFalse(is_cut(final[-1]["content"]))
+
+    async def test_insufficient_key_line_savings_do_not_change_the_summary_input(self):
+        model = Model(65536, [])
+        agent, _ = agent_for(model)
+        messages = CutPointTests().conversation()
+        original = copy.deepcopy(messages)
+        ctx = RunContext(conversation="preserve", compaction={"slow_direct": 2})
+        known = [len(messages), 54000]
+
+        def insufficient(trial, counts, *args):
+            trial[2] = {"role": "user", "content": "discarded edit"}
+            counts[1] = 45000
+            return {"after": counts[1], "results": 1}
+
+        with patch.object(agent, "_trim", side_effect=insufficient) as attempt:
+            await agent._shrink(ctx, messages, known, 65536, 65536, frozenset(), 2, 1)
+        attempt.assert_called_once()
+        self.assertEqual(model.summaries()[0]["messages"][:-1], original)
 
     async def test_reasoning_that_consumes_the_summary_cap_is_not_retried_on_every_trim(self):
         for used, count in ((compaction.SUMMARY_TOKENS, 1), (80, compaction.SUMMARY_FAILS)):
