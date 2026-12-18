@@ -405,10 +405,26 @@ def _fingerprint(plan: dict) -> tuple:
             plan.get("binding"), plan.get("toggles"), plan.get("picker"), plan.get("text_focus"))
 
 
+def _same_control(before: dict, plan: dict, after: dict) -> bool:
+    return (plan["hit"] == "element" and bool(before.get("backend"))
+            and all(before.get(k) == after.get(k) for k in ("backend", "role", "name")))
+
+
+def _unchanged_control_note(before: dict, plan: dict, after: dict) -> str:
+    """Report stable control state without treating it as a successful action."""
+    if not _same_control(before, plan, after):
+        return ""
+    states = []
+    for key in ("checked", "selected", "expanded", "pressed"):
+        value = plan.get("toggles", {}).get(key)
+        if type(value) is bool and before.get(key) is value and after.get(key) is value:
+            states.append(key if value else "not " + key)
+    return " It was " + " and ".join(states) + " before and after the click." if states else ""
+
+
 def _control_changed(before: dict, plan: dict, after: dict) -> bool:
     """A state transition on the same control, from the state actually shown to the model."""
-    if (plan["hit"] != "element" or not before.get("backend")
-            or any(before.get(k) != after.get(k) for k in ("backend", "role", "name"))):
+    if not _same_control(before, plan, after):
         return False
     # The final pointer probe must agree with the last snapshot. A stale snapshot,
     # a disappeared attribute or a change elsewhere cannot confirm this click.
@@ -2547,6 +2563,9 @@ class BrowserBroker:
                         # moved on (a late redirect) explains a click that did nothing better than a retry. A
                         # click that reached a covering element did something, but not to [ref].
                         result["note"] = f"The click landed on {now['label']}."
+                        if check and not result.get("control_changed") and not result.get("navigated"):
+                            result["note"] += _unchanged_control_note(
+                                element, now, self._refs.get(target, {}).get(ref, {}))
                         if read and result.get("url") and result["url"].split("#")[0] != read.split("#")[0]:
                             result["note"] += " The page's address changed since you read it; take a new snapshot."
                     if _stayed(element.get("url"), url, result.get("url")) and not (
