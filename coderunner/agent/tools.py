@@ -928,10 +928,14 @@ def browser_tools(svc) -> list[Tool]:
             # Keep every check on the type action, including any submission.
             if (action == "click" and i < len(steps) and visible
                     and steps[i].get("action") == "type" and isinstance(steps[i].get("text"), str)
-                    and int(step["ref"]) == int(steps[i]["ref"])
-                    and (visible(step["ref"], **page) or {}).get("role") in {"textbox", "searchbox"}):
-                parts.append(f"{label(i, step)}: focus handled by the following type step.")
-                continue
+                    and int(step["ref"]) == int(steps[i]["ref"])):
+                field = visible(step["ref"], **page) or {}
+                # A native select and a text-entry dropdown can both be
+                # comboboxes. Only the editable one exposes text focus.
+                if field.get("role") in {"textbox", "searchbox"} or (
+                        field.get("role") == "combobox" and type(field.get("text_focus")) is bool):
+                    parts.append(f"{label(i, step)}: focus handled by the following type step.")
+                    continue
             try:
                 if action == "click":
                     raw = await b.click(int(step["ref"]), tainted=ctx.tainted, **page)

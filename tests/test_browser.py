@@ -1064,7 +1064,10 @@ class OwnTabsTests(BrokerTestCase):
         a = self.as_task("app:a")
         await self.broker.open("https://fares.example/")
         browser, tab_a = self.launcher.browser, self.broker._active
-        fronts = lambda: [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+
+        def fronts():
+            return [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+
         await self.broker.snapshot()
         await self.broker.snapshot()
         current_run.reset(a)
@@ -1873,8 +1876,13 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
                                  type=mock.AsyncMock(return_value={"ok": True, "changes": "+ Typed"}))
         tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
         ctx = SimpleNamespace(tainted=True, trail=[])
-        for role, second, clicks in (("textbox", 3, 0), ("searchbox", 3, 0), ("button", 3, 1), ("textbox", 4, 1)):
-            broker._visible_ref = lambda ref, tab=None, role=role: {"role": role}
+        cases = [({"role": role}, ref, count) for role, ref, count in
+                 (("textbox", 3, 0), ("searchbox", 3, 0), ("button", 3, 1), ("textbox", 4, 1), ("combobox", 3, 1))]
+        cases.extend([({"role": "combobox", "text_focus": False}, 3, 0),
+                      ({"role": "combobox", "text_focus": True}, 3, 0),
+                      ({"role": "combobox", "text_focus": False}, 4, 1)])
+        for field, second, clicks in cases:
+            broker._visible_ref = lambda ref, tab=None, field=field: field
             steps = [{"action": "click", "ref": 3}, {"action": "type", "ref": second, "text": "West"}]
             await tools["browser_batch"].handler({"steps": steps, "tab": "m2"}, ctx)
             self.assertEqual(broker.click.await_count, clicks)
