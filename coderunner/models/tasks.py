@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
+
 from ..core import paths
 from ..core.claude import budget_blocked
 from ..files.discover import revision
@@ -825,6 +827,7 @@ class Meter:
         self.compactions = []
         self.steps: list[str] = []
         self.failed_calls = 0
+        self.timeouts = self.wake_retries = 0
         self.cancelled_calls = 0
         self.unfinished_seconds = 0.0
         self._reads = {}
@@ -907,7 +910,14 @@ class Meter:
                 self.cancelled_calls += 1
             else:
                 self.failed_calls += 1
+                if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)) or isinstance(
+                        exc.__cause__, (httpx.TimeoutException, asyncio.TimeoutError)):
+                    self.timeouts += 1
             raise
+        if reply.get("wake_retry") is True:
+            # A recovered observation still interrupted the original attempt.
+            self.failed_calls += 1
+            self.wake_retries += 1
         timings, usage = reply.get("timings") or {}, reply.get("usage") or {}
         # llama.cpp says how much of the prompt it read (the rest was kept); Ollama only gives the prompt's size.
         written, ms = int(timings.get("predicted_n") or 0), float(timings.get("predicted_ms") or 0)
@@ -945,6 +955,7 @@ class Meter:
                 **({"request_trace": list(self._request_trace()), "compactions": list(self.compactions)}
                    if self.trace else {}),
                 "model_failures": self.failed_calls, "model_cancellations": self.cancelled_calls,
+                "model_timeouts": self.timeouts, "wake_retries": self.wake_retries,
                 "unfinished_model_s": round(self.unfinished_seconds, 3),
                 "read_tokens": sum(r["read"] for r in self.requests) or None,
                 "prompt_tokens": sum(r["prompt"] for r in self.requests),

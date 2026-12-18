@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
+import time
 import uuid
 from typing import Any, Awaitable, Callable
 
@@ -87,6 +89,33 @@ def parse_text_tool_calls(content: str, tool_names: set[str]) -> tuple[str, list
 
 class LLMError(Exception):
     pass
+
+
+def _suspended_seconds() -> float | None:
+    """On macOS only the first of these two raw clocks advances during sleep."""
+    if sys.platform != "darwin" or not hasattr(time, "CLOCK_UPTIME_RAW"):
+        return None
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+async def _await_inference(post, baseline: float, *, poll=2.0, grace=4.0):
+    """Let an already buffered reply win before abandoning a stale connection."""
+    pending = asyncio.create_task(post)
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=poll)
+            if done:
+                return pending.result()
+            current = _suspended_seconds()
+            if current is not None and current - baseline >= 15:
+                done, _ = await asyncio.wait({pending}, timeout=grace)
+                if done:
+                    return pending.result()
+                return None
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 KEEP_MISSES = 3         # restores in a row that the server did not resume from, before slot keeping stops
@@ -335,6 +364,7 @@ class LLM:
         # fact of reasoning, never the private text, for a bounded length retry.
         reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
         return {"content": content.strip(), "tool_calls": tool_calls, "usage": data.get("usage", {}),
+                **({"wake_retry": True} if response.extensions.get("coderunner.wake_retry") else {}),
                 **({"reasoning_used": True} if reasoning else {}),
                 "timings": data.get("timings", {}), "finish_reason": choice.get("finish_reason")}
 
@@ -379,13 +409,24 @@ class LLM:
         payload = clean(payload)            # half an emoji cut from a page cannot be encoded: core/text.py
         if self.hosted:
             payload = hosted_payload(payload)
+        # Only repeat an unanswered, non-streaming inference request. Neither
+        # a hosted call nor any tool execution belongs in this recovery path.
+        baseline = None if self.hosted or payload.get("stream") else _suspended_seconds()
         try:
-            return await self._client.post("/chat/completions", json=payload)
+            post = self._client.post("/chat/completions", json=payload)
+            if baseline is None:
+                return await post
+            response = await _await_inference(post, baseline)
+            if response is not None:
+                return response
         except httpx.RemoteProtocolError:
             # llama.cpp's server closes a connection left idle for 5 s, and a request sent on it as it closes
             # comes back "disconnected without sending a response" (2 of 10 reuses after 4.9-5.0 s idle): a
             # browser driver's step lands there often. The server is fine; a new connection carries it.
             return await self._client.post("/chat/completions", json=payload)
+        response = await self._client.post("/chat/completions", json=payload)
+        response.extensions["coderunner.wake_retry"] = True
+        return response
 
     async def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         body = {"model": model or self.model, "input": texts}
