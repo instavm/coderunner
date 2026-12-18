@@ -26,3 +26,14 @@ class VerificationScopeTests(unittest.TestCase):
                      self.report + "I have not done the requested verification.",
                      "I could not confirm the date. " + answer, answer.replace("today)", "other)")):
             self.assertTrue(_unfinished(self.request, text, [self.page]), text)
+
+    def test_labelled_draft_is_complete_only_with_a_body_and_an_unsent_instruction(self):
+        request = "Draft a reply and keep it unsent."
+        header = "**Subject:** A long subject with more than six words in it.\n"
+        statement = "\n\nI did not send it."
+        for label in ("**Message:** ", "Body: ", "> **Reply**: ", "**Draft:** "):
+            complete = header + label + "Hello Alex, can you bring the keys tomorrow?" + statement
+            self.assertFalse(_unfinished(request, complete))
+            self.assertTrue(_unfinished(request + " Actually, send it.", complete))
+            self.assertTrue(_unfinished(request, header + label + "Hi Alex," + statement))
+            self.assertTrue(_unfinished(request, complete + " I could not confirm the time."))
