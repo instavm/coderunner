@@ -134,6 +134,17 @@ def trace_diagnostics(rows):
               and type(t.get("reasoning_used")) is int and t["reasoning_used"] in (0, 1)]
     if direct:
         result.update(direct_requests=len(direct), reasoning_despite_direct=sum(t["reasoning_used"] for t in direct))
+    # Measure the cost of long, cold follow-ups. A changed prefix or a
+    # compaction can also cause these, so never infer eviction or lost data.
+    large = [t for row in rows if measured_cuts(row) is not None for t in row["request_trace"][1:]
+             if type(t.get("prompt")) is int and t["prompt"] >= 8192
+             and type(t.get("read")) is int and t["read"] > 0
+             and type(t.get("cached")) is int and t["cached"] >= 0 and duration(t.get("prefill_ms"))]
+    if large:
+        cold = [t for t in large if not t["cached"] and t["read"] >= t["prompt"]]
+        result.update(large_followups=len(large), cold_followups=len(cold),
+                      cold_tokens=sum(t["read"] for t in cold),
+                      cold_prefill_s=round(sum(t["prefill_ms"] for t in cold) / 1000, 1))
     keys = ("visible", "shortened", "absent", "same_batch")
     observed = [r["repeat_context"] for r in rows if isinstance(r.get("repeat_context"), dict)
                 and all(type(r["repeat_context"].get(k)) is int and r["repeat_context"][k] >= 0 for k in keys)]
@@ -543,6 +554,10 @@ def markdown(report):
     if stats and stats.get("direct_requests"):
         lines += [f"The model reported reasoning on {stats['reasoning_despite_direct']} of "
                   f"{stats['direct_requests']} measured requests for a direct answer.", ""]
+    if stats and stats.get("large_followups"):
+        lines += [f"Of {stats['large_followups']} measured follow-up prompts of at least 8,192 tokens, "
+                  f"{stats['cold_followups']} were read in full with no cache reuse. These reads accounted for "
+                  f"{stats['cold_tokens']:,} tokens and {stats['cold_prefill_s']:,} s of prompt processing.", ""]
     if stats and stats.get("context_tracked"):
         repeats = stats["repeat_context"]
         lines += [f"Across {stats['context_tracked']} scenarios with context tracking, "

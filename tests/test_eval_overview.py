@@ -13,6 +13,15 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(trace_diagnostics([dict(requests=4, request_trace=trace)]),
                          dict(direct_requests=2, reasoning_despite_direct=1))
 
+    def test_large_cold_reads_exclude_first_calls_and_incomplete_telemetry(self):
+        cold = dict(truncated=0, prompt=9000, read=9000, cached=0, prefill_ms=11200)
+        trace = [cold, dict(cold, cached=1, read=8999), cold, dict(cold, prompt=2000, read=2000),
+                 dict(cold, cached=None), dict(cold, cached=False), dict(cold, prefill_ms=float("nan"))]
+        stats = trace_diagnostics([dict(requests=len(trace), request_trace=trace),
+                                   dict(requests=1, request_trace=[cold]),
+                                   dict(requests=4, request_trace=[cold, cold])])
+        self.assertEqual(stats, dict(large_followups=2, cold_followups=1, cold_tokens=9000, cold_prefill_s=11.2))
+
     def test_completed_document_after_a_cut_is_a_recovery(self):
         row = dict(case="a", passed=True, requests=2, request_trace=[dict(truncated=1), dict(truncated=0)])
         report = summary(["a"], [row], "m", key="case")
