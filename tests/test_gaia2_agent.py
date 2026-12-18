@@ -418,6 +418,68 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
         malformed = Inventory(rows, (0, 19), 1, 19)
         self.assertIs(public_result(malformed), malformed)
 
+    async def test_scoped_page_tracks_only_complete_rows_across_multiple_reads(self):
+        action = dict(self.action, read_only=True, arguments={"offset": {"type": "int"}})
+        tools = registry(self.svc, [action], self.dispatch)
+        await tools.invoke("inspect_app", {"query": "Mail"}, self.ctx)
+        rows = [f"Specimen {i} " + "x" * 3000 for i in range(9)]
+        seen = []
+        while len(seen) < len(rows):
+            start = len(seen)
+            page = dict(metadata=dict(sample_range=[start, len(rows)], catalog_length=len(rows)),
+                        specimens=rows[start:])
+            self.dispatch.return_value = json.dumps(dict(clock="now", result=page))
+            text = await tools.invoke("use_app", dict(action=action["name"], arguments={"offset": start}), self.ctx)
+            self.assertNotIn("…[truncated", text[-90:])
+            record = json.loads(text.splitlines()[1])
+            seen.extend(record["result"]["specimens"])
+            self.assertGreater(len(seen), start)
+            meta = record["result"]["metadata"]
+            self.assertEqual(meta["sample_range"], [start, len(seen)])
+            if len(seen) < len(rows):
+                self.assertEqual(meta["next_offset"], len(seen))
+                self.assertEqual(record["pagination"]["first_unseen_offset"], len(seen))
+        self.assertEqual(seen, rows)
+        self.assertTrue(record["pagination"]["all_offsets_returned"])
+
+    async def test_changed_tail_invalidates_a_shortened_page_even_if_prefix_matches(self):
+        from coderunner.agent.digest import digest
+
+        self.ctx.request = "Watch the field notes for updates."
+        action = dict(self.action, read_only=True, arguments={"offset": {"type": "int"}})
+        tools = registry(self.svc, [action], self.dispatch)
+        await tools.invoke("inspect_app", {"query": "Mail"}, self.ctx)
+        rows = ["y" * 3000] * 6
+
+        async def read(offset):
+            page = dict(metadata=dict(range=[offset, len(rows)], total=len(rows)), notes=rows[offset:])
+            self.dispatch.return_value = json.dumps(dict(clock="now", result=page))
+            text = await tools.invoke("use_app", dict(action=action["name"], arguments={"offset": offset}), self.ctx)
+            return json.loads(text.splitlines()[1])
+
+        first = await read(0)
+        cursor = first["pagination"]["first_unseen_offset"]
+        self.assertTrue((await read(cursor))["pagination"]["all_offsets_returned"])
+        self.assertTrue((await read(0))["unchanged_since_previous_read"])
+        rows[-1] = "Updated note"
+        fresh = await read(0)
+        self.assertEqual(first["result"], fresh["result"])
+        self.assertNotIn("unchanged_since_previous_read", fresh)
+        self.assertTrue(fresh["changes_beyond_visible_rows"])
+        self.assertNotIn("compared_with_previous_read", fresh)
+        self.assertEqual(fresh["pagination"]["first_unseen_offset"], cursor)
+        raw = '<untrusted source="use_app">\n' + json.dumps(fresh) + '\n</untrusted>'
+        short = digest(digest(raw, 8), 8, short=True)
+        self.assertIn('"changes_beyond_visible_rows":true', short)
+        self.assertIn(f'"first_unseen_offset":{cursor}', short)
+        self.assertEqual((await read(cursor))["result"]["notes"][-1], rows[-1])
+        # A longer leading row changes the cut point, so the previous spans
+        # cannot fill the gap between this prefix and the old continuation.
+        rows[0] = "z" * 8500
+        resized = await read(0)
+        self.assertNotIn("all_offsets_returned", resized["pagination"])
+        self.assertEqual(resized["pagination"]["first_unseen_offset"], len(resized["result"]["notes"]))
+
     async def test_one_oversized_row_cannot_complete_a_page_scan(self):
         action = dict(self.action, read_only=True, arguments={"offset": {"type": "int"}})
         metrics = {}

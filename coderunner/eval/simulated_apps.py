@@ -15,7 +15,7 @@ class ObservationHistory:
     def __init__(self):
         self.previous = {}
 
-    def observe(self, key, value):
+    def observe(self, key, value, *, visible_count=None):
         field = None
         if isinstance(value, dict):
             lists = [k for k, v in value.items() if isinstance(v, list)]
@@ -45,6 +45,9 @@ class ObservationHistory:
                 remaining[digest] -= 1
             else:
                 changed.append(position)
+        if visible_count is not None and changed and changed[-1] > visible_count:
+            # Row numbers beyond the displayed page cannot be used to locate a result.
+            return {"changes_beyond_visible_rows": True}
         return {"new_or_changed_row_numbers": changed[:32], "new_or_changed_count": len(changed),
                 "previous_rows_not_returned": sum(remaining.values())}
 
@@ -72,7 +75,12 @@ def _visible_page(record, limit):
     meta = value["metadata"]
     page = _page_bounds(meta)
     lists = [k for k, v in value.items() if isinstance(v, list)]
-    if not page or len(lists) != 1 or "range" not in meta:
+    if not page or len(lists) != 1:
+        return None
+    # Keep the declared range key. Mixing scoped and plain ranges would
+    # leave two conflicting cursors in the public result.
+    ranges = [k for k in meta if k == "range" or k.endswith("_range")]
+    if len(ranges) != 1:
         return None
     (start, end), total = page
     field, = lists
@@ -90,8 +98,8 @@ def _visible_page(record, limit):
             if not i:
                 return None
             cursor = start + i
-            shown = dict(meta, range=[start, cursor], remaining=total - cursor,
-                         next_offset=cursor, page_shortened=True)
+            shown = dict(meta, remaining=total - cursor, next_offset=cursor, page_shortened=True)
+            shown[ranges[0]] = [start, cursor]
             return {**record, "result": {**value, "metadata": shown, field: rows[:i]}}
     return record
 
@@ -162,7 +170,7 @@ class PageHistory:
     def __init__(self):
         self.pages = {}
 
-    def observe(self, name, arguments, meta, signature):
+    def observe(self, name, arguments, meta, signature, *, changed=False):
         page = _page_bounds(meta)
         if not page or page[0][0] != arguments.get("offset", 0):
             return None
@@ -171,7 +179,9 @@ class PageHistory:
         key = hashlib.sha256(json.dumps([name, filters], sort_keys=True).encode()).digest()
         old_total, spans = self.pages.get(key, (total, {}))
         span = tuple(bounds)
-        if old_total != total or (span in spans and spans[span] != signature):
+        # A changed row can move the visible cut point even at the same
+        # requested offset. Invalidate that query's old coverage as well.
+        if changed or old_total != total or (span in spans and spans[span] != signature):
             spans = {}
         revisit = span in spans
         # An offset can change without revealing anything new. Count the
@@ -304,6 +314,13 @@ def registry(svc, catalogue, dispatch, *, metrics=None):
             history.pages.clear()
             observations.previous.clear()
             return text
+        # Compare the entire response before fitting it to the model's budget.
+        # An identical visible prefix says nothing about the rest of the page.
+        original = value
+        if isinstance(value, dict) and isinstance(value.get("metadata"), dict):
+            meta = {k: v for k, v in value["metadata"].items() if k != "unchanged_repeats"}
+            original = {**value, "metadata": meta}
+        visible_count = None
         if ("offset" in known[name]["arguments"] and isinstance(value, dict)
                 and isinstance(value.get("metadata"), dict)):
             limit = int(getattr(svc.llm, "tool_output_chars", 0) or svc.config.get("agent.tool_output_chars", 12000))
@@ -318,25 +335,27 @@ def registry(svc, catalogue, dispatch, *, metrics=None):
                     record_metric("shortened_pages")
                     record = fitted
                     value = record["result"]
+                    visible_count = next(len(v) for v in value.values() if isinstance(v, list))
                     text = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        if isinstance(value, dict) and isinstance(value.get("metadata"), dict):
-            # The bridge adds a changing counter to an otherwise identical page.
-            meta = {k: v for k, v in value["metadata"].items() if k != "unchanged_repeats"}
-            value = {**value, "metadata": meta}
+
         def digest(obj):
             return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).digest()
         key = digest([name, arguments])
-        signature = digest(value)
+        signature = digest(original)
+        old, count = reads.get(key, (None, 0))
         monitoring = re.search(r"\b(?:watch|monitor|poll|every (?:\d+ )?(?:second|minute|hour|day)s?|"
                                r"keep checking|notify me when|wait (?:for|until)|when (?:it|they) changes?)\b",
                                ctx.request, re.I)
         if monitoring:
-            comparison = observations.observe(key, value)
-            if comparison is not None:
+            comparison = observations.observe(key, original, visible_count=visible_count)
+            if comparison and comparison.get("changes_beyond_visible_rows"):
+                record = {**comparison, **record}
+            elif comparison is not None:
                 record = {"compared_with_previous_read": comparison, **record}
         paging = None
         if "offset" in known[name]["arguments"] and isinstance(value, dict) and isinstance(value.get("metadata"), dict):
-            paging = history.observe(name, arguments, value["metadata"], signature)
+            paging = history.observe(name, arguments, value["metadata"], signature,
+                                     changed=old is not None and old != signature)
             if paging:
                 record = {"pagination": paging, **record}
                 record_metric("pages_returned")
@@ -347,7 +366,6 @@ def registry(svc, catalogue, dispatch, *, metrics=None):
                 record_metric("positions_overlapping", paging.get("previously_returned_positions", 0))
                 if paging["revisited_page"]:
                     record_metric("pages_revisited")
-        old, count = reads.get(key, (None, 0))
         count = count + 1 if old == signature else 0
         reads[key] = (signature, count)
         if not count:

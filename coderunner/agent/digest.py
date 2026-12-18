@@ -175,7 +175,7 @@ def _pick(lines: list[str], words: frozenset[str], page: bool, limit: int, keep:
     def key(text: str) -> str:
         return re.sub(r"[\W_]+", " ", text.lower()).strip()
 
-    for score, line, index in sorted(cleaned, key=lambda item: (-item[0], item[2])):
+    for _, line, index in sorted(cleaned, key=lambda item: (-item[0], item[2])):
         if key(line) in seen:
             continue
         # A table row comes with its table's first row (its column names), or not at all.
@@ -230,6 +230,10 @@ def _page_position(envelope, value, recut: bool) -> str:
             state[key] = page[key]
             break
     cursor = state.copy()
+    if cursor and (page if recut else envelope).get("changes_beyond_visible_rows") is True:
+        state["changes_beyond_visible_rows"] = True
+        if len(_record_json(state)) <= 110:
+            cursor = state.copy()
     if not recut or not state:
         for key in ("distinct_pages", "all_offsets_returned", "has_more"):
             if type(page.get(key)) in (int, bool):
