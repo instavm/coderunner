@@ -1003,6 +1003,8 @@ def browser_tools(svc) -> list[Tool]:
                 break
             if uncertain and not changed and i < len(steps):
                 reason = "Choose an option first." if raw.get("needs_choice") else "The click’s effect is unconfirmed."
+                if raw.get("already_selected"):
+                    reason = "This option was already selected. The click’s effect is unconfirmed."
                 return (f"Error: batch stopped after step {i}. {reason} "
                         f"Steps {i + 1}–{len(steps)} not done. Check the current controls before continuing. "
                         "Do not repeat the last action without checking its effect.\n\n" + "\n\n".join(parts))

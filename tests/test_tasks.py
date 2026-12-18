@@ -906,10 +906,11 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
     def test_browser_recovery_traces_distinguish_unloaded_items_and_unconfirmed_clicks(self):
         trace = tasks.ToolTrace()
         for name, detail in (("browser_batch", "Error: batch stopped after step 1. The click’s effect is unconfirmed."),
+                             ("browser_batch", "This option was already selected. The click’s effect is unconfirmed."),
                              ("browser_snapshot", "Nothing on this page mentions 'private'. A snapshot only searches loaded items.")):
             trace(dict(type="tool", name=name, id=name))
             trace(dict(type="tool_done", name=name, id=name, ok=False, preview=detail))
-        self.assertEqual(trace.failure_kinds, ["unconfirmed click", "unloaded snapshot item"])
+        self.assertEqual(trace.failure_kinds, ["unconfirmed click", "already selected", "unloaded snapshot item"])
         self.assertNotIn("private", str(vars(trace)))
 
     async def test_timing_trace_matches_compaction_and_omits_untrusted_text(self):

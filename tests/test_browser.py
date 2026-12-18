@@ -445,7 +445,7 @@ class RenderTests(unittest.TestCase):
         nodes += card(10, "IndiGo", "Direct", 300) + card(20, "IndiGo", "Direct", 301)
         content, _ = render_ax(nodes)
         self.assertEqual(content.splitlines(), [
-            '[1] radio "One-way" checked',                  # its label is not repeated under it
+            '[1] radio "One-way" checked (current choice)',                  # its label is not repeated under it
             "IndiGo Direct", '[2] button "View details"',
             "IndiGo Direct", '[3] button "View details"'])   # each result keeps its airline and stops
 
@@ -3560,6 +3560,24 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page("document.getElementById('title').onfocus = () => document.getElementById('author').focus(); true")
         self.assertIn("unconfirmed", await visit("Title", "Other"))
         self.assertEqual(await self.page("window.clicks"), ["author", "title", "title", "author", "title"])
+
+    async def test_current_radio_is_visible_and_an_unchanged_click_still_stops_the_batch(self):
+        from coderunner.agent.tools import browser_tools
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML = `
+          <input type="radio" name="format" aria-label="Brief" checked>
+          <input type="radio" name="format" aria-label="Full">`; true""")
+        page = await self.broker.snapshot()
+        self.assertIn('radio "Brief" checked (current choice)', page["content"])
+        self.assertNotIn('radio "Full" unchecked (current choice)', page["content"])
+        steps = [dict(action="click", ref=self.refs()[name]) for name in ("Brief", "Full")]
+        tool = next(t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))
+                    if t.name == "browser_batch")
+        result = await tool.handler(dict(steps=steps), SimpleNamespace(tainted=False, trail=[]))
+        self.assertIn("already selected", result)
+        self.assertIn("effect is unconfirmed", result)
+        self.assertIn("not done", result)
+        self.assertTrue(await self.page("document.querySelector('[aria-label=Brief]').checked"))
 
     async def test_batch_requires_a_change_on_the_clicked_control(self):
         from coderunner.agent.tools import browser_tools

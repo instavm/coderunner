@@ -733,6 +733,7 @@ class ToolTrace:
                                       ("set one tab on the batch", "mixed tabs"),
                                       ("no steps were taken", "invalid batch"),
                                       ("json array", "invalid batch"), ("timed out", "timeout"),
+                                      ("this option was already selected", "already selected"),
                                       ("effect is unconfirmed", "unconfirmed click"),
                                       ("choose an option first", "unresolved choice"),
                                       ("snapshot only searches loaded items", "unloaded snapshot item"),

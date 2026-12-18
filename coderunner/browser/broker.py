@@ -2564,8 +2564,12 @@ class BrowserBroker:
                         # click that reached a covering element did something, but not to [ref].
                         result["note"] = f"The click landed on {now['label']}."
                         if check and not result.get("control_changed") and not result.get("navigated"):
-                            result["note"] += _unchanged_control_note(
-                                element, now, self._refs.get(target, {}).get(ref, {}))
+                            after = self._refs.get(target, {}).get(ref, {})
+                            result["note"] += _unchanged_control_note(element, now, after)
+                            if (element.get("role") in {"radio", "menuitemradio"} and _same_control(element, now, after)
+                                    and all(state.get("checked") is True for state in
+                                            (element, now.get("toggles", {}), after))):
+                                result["already_selected"] = True
                         if read and result.get("url") and result["url"].split("#")[0] != read.split("#")[0]:
                             result["note"] += " The page's address changed since you read it; take a new snapshot."
                     if _stayed(element.get("url"), url, result.get("url")) and not (

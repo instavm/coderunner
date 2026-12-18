@@ -262,6 +262,8 @@ def _element_line(ref: int, role: str, name: str, node: dict, props: dict, page_
     checked = props.get("checked")
     if role in CHECKABLE and checked is not None:
         line += {"true": " checked", "mixed": " mixed"}.get(str(checked).lower(), " unchecked")
+    if role in ("radio", "menuitemradio") and str(checked).lower() == "true":
+        line += " (current choice)"
     if props.get("expanded") is not None:
         line += " expanded" if props["expanded"] in (True, "true") else " collapsed"
     if props.get("pressed") is not None:
