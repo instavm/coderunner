@@ -71,6 +71,44 @@ class ProfileTests(Home):
 
 
 class RouteTests(Home):
+    async def test_reviewed_retry_uses_only_the_selected_profile_and_rechecks_it(self):
+        from coderunner.agent import build_registry
+        from coderunner.server.daemon import Daemon
+        from coderunner.server.gateway import admin_app
+        from fakes import Svc
+        from test_gateway import ADMIN, FakeDaemon
+        svc = Svc({"models": {"chat": "local"}})
+        svc.registry = build_registry(svc)
+        daemon = FakeDaemon(svc)
+        daemon.config = svc.config
+        daemon.tasks = mock.Mock(start=mock.Mock(return_value={"id": "retry"}))
+        daemon.tasks.model_destination.return_value = {}
+        admin = {"Authorization": "Bearer " + ADMIN}
+        self.assertFalse(profiles.retry_options(svc.config))
+        chosen = profiles.add(svc.config, "openai", "sample", key="isolated-test-key")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=admin_app(svc, daemon)),
+                                     base_url="http://127.0.0.1:8224", headers=admin) as client:
+            info = await client.get("/api/remote")
+            self.assertNotIn("isolated-test-key", info.text)
+            option, = info.json()["retry_options"]
+            self.assertEqual(option["host"], "api.openai.com")
+            body = {"retry_target": option["token"], "message": "edited"}
+            self.assertEqual((await client.post("/api/tasks", json=body)).status_code, 409)
+            body["confirm_remote"] = True
+            for extra in [{"conversation": "app:old"}, {"files_only": True}, {"attachments": ["abc"]}]:
+                self.assertEqual((await client.post("/api/tasks", json={**body, **extra})).status_code, 409)
+            daemon.tasks.start.assert_not_called()
+            self.assertEqual((await client.post("/api/tasks", json=body)).status_code, 200)
+            self.assertEqual(daemon.tasks.start.call_args.kwargs["retry_target"], option)
+            with mock.patch.object(remote, "server_client", return_value=mock.Mock()) as client_factory:
+                await Daemon.retry_agent(daemon, option["token"])
+                self.assertEqual(client_factory.call_args.kwargs, {"api_key": "isolated-test-key"})
+            self.assertIsNone(remote.active(svc.config))
+            profiles.remove(svc.config, chosen["id"])
+            with self.assertRaises(ValueError):
+                await Daemon.retry_agent(daemon, option["token"])
+            self.assertEqual((await client.post("/api/tasks", json=body)).status_code, 409)
+
     async def test_a_server_profile_is_switched_to_only_when_it_answers(self):
         from coderunner.agent import build_registry
         from coderunner.server.gateway import admin_app

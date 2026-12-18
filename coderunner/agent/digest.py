@@ -16,6 +16,7 @@ import urllib.parse
 from typing import Callable
 
 from ..browser.page import CELL_GAP, ELEMENT, cut_address
+from ..connectors.redact import LINK_MASK, private_browser_url
 
 PAGE_CHARS = 400            # key lines kept of one page (its address and title come on top)
 OUTPUT_CHARS = 400          # of other output (a shell's, a script's)
@@ -30,7 +31,7 @@ END = "</untrusted>"
 MARK = re.compile(r"^\[(?:page read at|output of) step \d+, (?:cut to its key lines|cut short|let go)\]$")
 SHORT_CHARS = 150           # of a digest cut again, when the digests together pass their share
 MOST = 1500                 # a result longer than this is never taken for a digest, whatever its second line says
-HEADER = re.compile(r"^(tab|url|title|navigated|note|list|dialog|new_tabs|picked|tab_note): ?(.*)$")
+HEADER = re.compile(r"^(tab|url|title|navigated|note|list|dialog|new_tabs|closed_tabs|picked|tab_note|opened_instead|loaded|changed|matches): ?(.*)$")
 CURRENCY = r"(?:rs|inr|usd|eur|gbp|aed|aud|cad|sgd|jpy|cny|chf|dollars?|euros?|rupees?|pounds?)"
 MONEY = re.compile(rf"[₹$€£¥]\s?\d|\d\s?[₹$€£¥]|\b{CURRENCY}\b\.?\s?\d|\d[\d,.]*\s?{CURRENCY}\b|\d\s?/-", re.I)
 RATING = re.compile(r"\b\d(?:[.,]\d)?\s?(?:/\s?(?:5|10)\b|out of (?:5|10)\b|stars?\b)|\b(?:rated|rating|ratings|"
@@ -410,17 +411,10 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
         body = body[:-1]
     how = "cut short" if short else "cut to its key lines"
     if source.startswith("browser_"):
-        url = title = ""
-        rest = []
-        for line in body:
-            header = HEADER.match(line)
-            if header:
-                if header.group(1) == "url":
-                    url = header.group(2).strip()      # the last one: where a batch of steps ended
-                elif header.group(1) == "title" and not title:
-                    title = header.group(2).strip()
-                continue
-            rest.append(line)
+        headers, rest = browser_headers(body)
+        url, title = headers.get("url", ""), headers.get("title", "")
+        # Do not promote metadata-looking lines from the page or nested batch steps.
+        rest = [line for line in rest if not HEADER.match(line)]
         kept = _pick(rest, words, True, SHORT_CHARS if short else PAGE_CHARS, set())
         if not kept:
             kept = [_shorten(_clean(line)) for line in rest if _clean(line) and not JUNK.match(_clean(line))][:2]
@@ -483,18 +477,37 @@ ACTIONS = frozenset({"browser_click", "browser_type", "browser_select", "browser
                      "browser_scroll"})
 # Actions that, made in place, may change a site's other pages (a cart); typing and scrolling change only the page.
 SITE_CHANGES = frozenset({"browser_click", "browser_select", "browser_press", "browser_batch"})
-READS = frozenset({"browser_open", "browser_snapshot", "browser_back", "browser_list", "browser_search"})
+READS = frozenset({"browser_open", "browser_snapshot", "browser_back"})
 ELSEWHERE = frozenset({"browser_task", "browser_handoff"})      # someone else moved the browser on
 SNAPSHOT_GAP = 2            # a snapshot of a page read in the step just before is a look again (still loading)
+
+
+def _cache_address(address: str) -> str:
+    # A display abbreviation cannot distinguish two long IDs with a shared prefix.
+    if not address or address == LINK_MASK or "…" in address:
+        return ""
+    query = address.partition("?")[2].partition("#")[0]
+    if any(len(piece.partition("=")[2]) > LONG_VALUE for piece in query.split("&")):
+        return ""
+    return normal_url(address)
 
 
 def _host(url: str) -> str:
     return urllib.parse.urlsplit(url).netloc if "://" in url else ""
 
 
-def _result_url(result: str) -> str:
-    found = re.findall(r"^url: (\S+)", result, re.M)
-    return normal_url(found[-1]) if found else ""
+def browser_headers(lines: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Only the leading metadata belongs to the browser. A page can print its own url: or tab: lines."""
+    start = 1 if lines and TAG.match(lines[0]) else 0
+    end = len(lines) - 1 if start and lines[-1] == END else len(lines)
+    headers = {}
+    while start < end:
+        match = HEADER.match(lines[start])
+        if not match or match[1] in headers:
+            break
+        headers[match[1]] = match[2].strip()
+        start += 1
+    return headers, lines[start:end]
 
 
 class Readings:
@@ -511,8 +524,25 @@ class Readings:
         self.acted: set[str] = set()
         self.alias: dict[str, str] = {}     # an address asked for and the one it ended at (a redirect)
         self.current = ""
+        self.tab_urls: dict[str, str] = {}
+        self.displaced: dict[str, str] = {}
+        self.snapshot_ready = False
         # How the last call was answered: "" not from here, "short" key lines while its reading is above,
         # "whole" its whole text given back, "key_lines" key lines while its whole text is not above.
+        self.answered = ""
+
+    def new_request(self, words: frozenset[str]) -> None:
+        """A new owner message may ask for a fresh reading of the same address.
+        Keep the current location and pages acted on, but never serve a prior
+        turn's snapshot instead of executing the model's next read.
+        """
+        self.words = words
+        self.pages.clear()
+        self.texts.clear()
+        self.given.clear()
+        self.alias.clear()
+        self.displaced.clear()
+        self.snapshot_ready = False
         self.answered = ""
 
     def kept(self, name: str, args: dict, step: int, held: Callable[[str], bool] | None = None) -> str:
@@ -524,9 +554,14 @@ class Readings:
         self.answered = ""
         if not isinstance(args, dict) or args.get("fresh") is True:
             return ""
+        if name == "browser_find":
+            return self._find_displaced(args)
         if name == "browser_open":
-            url = normal_url(str(args.get("url") or ""))
+            url = _cache_address(str(args.get("url") or ""))
         elif name == "browser_snapshot" and not args.get("start") and not args.get("more"):
+            # Only the broker can validate a named tab and switch focus for subsequent calls.
+            if "tab" in args or not self.snapshot_ready:
+                return ""
             url = self.current
         else:
             return ""
@@ -548,6 +583,32 @@ class Readings:
         self.answered = "key_lines"
         return short + KEY_LINES_ONLY
 
+    def _find_displaced(self, args: dict) -> str:
+        """Search text already read in this turn when the tab limit closed its tab."""
+        tab, query = args.get("tab"), args.get("text")
+        if not isinstance(tab, str) or not isinstance(query, str) or not query.strip():
+            return ""
+        url = self.displaced.get(tab)
+        if not url or url in self.acted or url not in self.texts or url not in self.pages:
+            return ""
+        # No post-page instructions, controls, or stale refs. Verify the handle
+        # too, since a second tab can have the same normalized URL.
+        original, end, _ = self.texts[url].partition(END)
+        headers, lines = browser_headers(original.splitlines())
+        if (not end or headers.get("tab") != tab or private_browser_url(headers.get("url", ""))
+                or not original.startswith(('<untrusted source="browser_open">', '<untrusted source="browser_snapshot">'))):
+            return ""
+        needle = query.strip().casefold()
+        hits = [i for i, line in enumerate(lines) if needle in line.casefold()]
+        if not hits:
+            return ""  # A partial reading cannot establish absence.
+        indices = sorted({j for i in hits[:3] for j in range(i, min(i + 9, len(lines)))})
+        excerpt = "\n".join(re.sub(r"^(?:\+ )?\[\d+\] ", "", lines[j]) for j in indices)
+        self.answered = "previous_find"
+        return (f"Tab {tab} closed at the tab limit. Matches in the earlier reading at step {self.pages[url][0]} "
+                "(not a live search). Reopen with fresh=true to act or check for changes.\n"
+                '<untrusted source="previous_reading">\n' + excerpt[:1800] + "\n" + END)
+
     def _keep(self, url: str, step: int, result: str, whole: bool = True) -> None:
         """A reading's key lines, and its whole text unless `whole` is false (an address that redirected to
         another, whose own entry keeps it)."""
@@ -563,41 +624,70 @@ class Readings:
             total -= len(self.texts.pop(oldest))
 
     def _forget(self, url: str) -> None:
+        for asked, landed in list(self.alias.items()):
+            if landed == url or asked == url:
+                del self.alias[asked]
+                self.pages.pop(asked, None)
         self.pages.pop(url, None)
         self.texts.pop(url, None)
         self.given.pop(url, None)
 
+    def lost_focus(self) -> None:
+        """A failed navigation or handoff may have changed the active tab or its content."""
+        self.new_request(self.words)
+        self.current = ""
+        self.tab_urls.clear()
+
     def record(self, name: str, args: dict, result: str, step: int) -> None:
         """After a browser call that worked: where the browser is now, and what it read there."""
-        if name in ELSEWHERE:
-            self.pages.clear()
-            self.texts.clear()
-            self.given.clear()
-            self.current = ""
+        if name in ELSEWHERE or name == "browser_batch":
+            # A batch can touch several pages. Its nested text is not a single page header.
+            self.lost_focus()
             return
-        if not name.startswith("browser_"):
+        if not name.startswith("browser_") or name == "browser_tabs":
             return
-        url = _result_url(result)
-        moved = bool(url) and url != self.current
+        headers, body = browser_headers(result.split("\n"))
+        if name == "browser_open":
+            for closed in re.findall(r"\b[mt]\d+\b", headers.get("closed_tabs", "")):
+                previous = self.tab_urls.pop(closed, "")
+                if previous in self.texts:
+                    self.displaced[closed] = previous
+            while len(self.displaced) > TEXT_PAGES:
+                self.displaced.pop(next(iter(self.displaced)))
+        address = headers.get("url", "")
+        url = _cache_address(address)
+        tab = headers.get("tab") or str(args.get("tab") or "").strip()
+        before = self.tab_urls.get(tab, "") if tab else self.current
+        moved = bool(url) and url != before
+        self.snapshot_ready = False
         if name in ACTIONS:
-            before = self.current
-            if before:
+            if not before:
+                # Unknown tab, e.g. a newly opened popup. Do not guess which page changed.
+                self.lost_focus()
+            else:
                 self.acted.add(before)
                 self._forget(before)
                 if not moved and name in SITE_CHANGES:
                     host = _host(before)
                     for other in [u for u in set(self.pages) | set(self.texts) if _host(u) == host]:
                         self._forget(other)
+        self.current = url or (before if name in ACTIONS and not address else "")
+        if tab:
+            self.displaced.pop(tab, None)
+            self.tab_urls[tab] = self.current
         if not url:
             return
-        self.current = url
-        whole = name in READS or (name in ACTIONS and moved and "\n\n" in result)
+        whole = (name in READS or (name in ACTIONS and moved)) and any(line.strip() for line in body)
         if name == "browser_snapshot" and (args.get("start") or args.get("more")):
             whole = False                       # a part of the page: the whole reading stays
-        if name == "browser_open" and isinstance(args, dict) and args.get("url"):
-            asked = normal_url(str(args["url"]))
-            if asked != url and asked not in self.acted:
+        if not whole:
+            return
+        self.snapshot_ready = True
+        if name == "browser_open" and args.get("url"):
+            asked = _cache_address(str(args["url"]))
+            if asked and asked != url and asked not in self.acted:
                 self.alias[asked] = url
                 self._keep(asked, step, result, whole=False)
-        if whole and url not in self.acted:
+        if url not in self.acted:
+            self.alias.pop(url, None)
             self._keep(url, step, result)

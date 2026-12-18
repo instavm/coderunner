@@ -1,12 +1,11 @@
 import asyncio
 import base64
-import pathlib
-import tempfile
 import unittest
 
 import httpx
 
 from coderunner.core.audit import AuditLog
+from fakes import fixture_directory
 from coderunner.core.config import Config
 from coderunner.safety.egress import EgressDenied, EgressGuard, EgressProxy, fetch
 from coderunner.safety.policy import Policy
@@ -17,7 +16,7 @@ TOKEN = "proxy-token-for-tests-0123456789abcdef"
 
 
 def make(data=None, addresses=None):
-    tmp = pathlib.Path(tempfile.mkdtemp())
+    tmp = fixture_directory()
     config = Config(data or {}, path=tmp / "config.json")
     audit = AuditLog(tmp / "audit.jsonl")
     policy = Policy(config, Store(":memory:"), audit)

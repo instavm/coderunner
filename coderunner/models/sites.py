@@ -252,6 +252,13 @@ def _fare(f: dict, query: dict) -> int:
     return round(price * CABINS[query["cabin"]][1]) * query["adults"]
 
 
+def _disclosure(key: str, label: str, detail: str) -> str:
+    return (f'<button type="button" aria-controls="{key}" aria-expanded="false" '
+            'onclick="const panel = document.getElementById(this.getAttribute(\'aria-controls\')); '
+            'panel.hidden = !panel.hidden; this.setAttribute(\'aria-expanded\', String(!panel.hidden))">'
+            f'{html.escape(label)}</button><p id="{key}" hidden>{html.escape(detail)}</p>')
+
+
 STORES = ("Maple Mart", "Corner Cart", "Dash Grocer")
 DELIVERY_PIN = "560095"
 
@@ -327,6 +334,9 @@ class Sites:
     def __init__(self, today: datetime.date | None = None):
         self.today = today or datetime.date.today()
         self.visits: list[str] = []
+        # A search URL alone cannot establish that a particular offer was on
+        # screen. Record only cards served after filtering and pagination.
+        self.flight_quotes: dict[tuple[str, str, datetime.date, int], set[tuple[str, int]]] = {}
         self.complaints: list[str] = []
         self.stock_checked: set[str] = set()
         self.host = "127.0.0.1"         # the address they are served on (the sandbox's gateway, for its browser)
@@ -373,6 +383,7 @@ class Sites:
 
     def reset(self) -> None:
         self.visits.clear()
+        self.flight_quotes.clear()
         self.complaints.clear()
         self.stock_checked.clear()
 
@@ -473,13 +484,17 @@ class Sites:
         except (KeyError, ValueError):
             return _page("SkyFare – search", FLIGHT_HEADER + "<main><h1>We couldn't run that search</h1><p>Some search "
                          "details are missing or not valid. <a href='/flights/'>Search again</a></p></main>", FLIGHT_STYLE)
+        # Larger groups see two supplier conventions on consecutive dates.
+        # The selected party stays intact even when fares are listed per seat.
+        individual = query["adults"] == 1 or (query["adults"] >= 3 and query["depart"].toordinal() % 2 == 0)
+        pricing = {**query, "adults": 1} if individual else query
         sort = p.get("sort", "best") if p.get("sort") in SORTS else "best"
         found = flights(query["from"], query["to"], query["depart"].isoformat())
         stops, airlines = p.get("stops", "any"), p.getlist("airline")
         if p.get("direct"):
             stops = "0"
         shown = [f for f in found if (stops == "any" or f["stops"] <= int(stops)) and (not airlines or f["airline"] in airlines)]
-        shown.sort(key={"best": lambda f: f["rank"], "cheapest": lambda f: (_fare(f, query), f["rank"]),
+        shown.sort(key={"best": lambda f: f["rank"], "cheapest": lambda f: (_fare(f, pricing), f["rank"]),
                         "fastest": lambda f: (f["minutes"], f["rank"])}[sort])
         keep = [(k, v) for k, v in p.multi_items() if k not in ("sort", "more")]
         from urllib.parse import urlencode
@@ -490,12 +505,12 @@ class Sites:
 
         def count(rows) -> str:
             rows = list(rows)
-            return f"From {rupees(min(_fare(f, query) for f in rows))} · {len(rows)}" if rows else "0"
+            return f"From {rupees(min(_fare(f, pricing) for f in rows))} · {len(rows)}" if rows else "0"
 
         travellers = f"{query['adults']} adult{'s' if query['adults'] > 1 else ''}"
         day = query["depart"].strftime("%a, %-d %b")
         note = ("Prices are round trip " if query["trip"] == "round" else "Prices are one way ") + \
-            (f"for all {travellers}" if query["adults"] > 1 else "per person") + ", including taxes and fees."
+            ("per person" if individual else f"for all {travellers}") + ", including taxes and fees."
         change = "onclick=\"location.href='/flights/'\""
         search = (f"<form aria-label='Search for flights'><p>Trip type</p>"
                   f"<label><input type=radio name=t {change}{' checked' if query['trip'] == 'round' else ''}> Round trip</label>"
@@ -529,19 +544,26 @@ class Sites:
                    "<input type='range' min='2' max='12' value='12' disabled> 12 hours</label>"
                    "<button type='submit'>Apply filters</button></form></aside>")
         page = shown if p.get("more") else shown[:PAGE_RESULTS]
+        if query["trip"] == "oneway" and query["cabin"] == "economy":
+            key = (query["from"], query["to"], query["depart"], query["adults"])
+            self.flight_quotes.setdefault(key, set()).update((f["number"], f["price"]) for f in page)
         rows = []
         for i, f in enumerate(page, 1):
             arrive = f["depart"] + f["minutes"]
             fare = random.Random(f["number"]).choice(("Saver", "Saver", "Flexi", "Value"))
+            total = _fare(f, query)
+            unit = total // query["adults"]
+            breakdown = f"{f['number']}: {rupees(unit)} per person × {travellers} = {rupees(total)}"
+            baggage = "Personal item included, cabin bag included" + (", checked bag included" if fare != "Saver" else "")
             rows.append(f"<article><p>Flight option {i} of {len(shown)}</p>{'<p>Best</p>' if i == 1 and sort == 'best' else ''}"
                         f"<p><b>{clock(f['depart'])}</b> {query['from']} · {query['depart']:%-d %b}</p>"
                         f"<p>{'Direct' if not f['stops'] else '1 stop · Hyderabad'}</p><p>{f['minutes'] // 60}h {f['minutes'] % 60:02d}m</p>"
                         f"<p><b>{clock(arrive)}</b> {query['to']}</p><p>{f['airline']} · {f['number']}</p><p>{fare}</p>"
-                        f"<button type=button>Personal item included, cabin bag included{', checked bag included' if fare != 'Saver' else ''}</button>"
-                        f"<p class='price'>{rupees(_fare(f, query))}</p>"
-                        f"<button type=button aria-expanded=false>Open price breakdown, flight option {i}</button>"
-                        f"<button type=button aria-expanded=false>Fare options</button>"
-                        f"<a href='/flights/checkout?flight={f['number'].replace(' ', '')}'>Select</a></article>")
+                        f"<button type=button>{baggage}</button>"
+                        f"<p class='price'>{rupees(_fare(f, pricing))}</p>"
+                        + _disclosure(f"price-{i}", f"Open price breakdown, flight option {i}", breakdown)
+                        + _disclosure(f"fare-{i}", "Fare options", f"{f['number']} · {fare} · {baggage}")
+                        + f"<a href='/flights/checkout?flight={f['number'].replace(' ', '')}'>Select</a></article>")
         more = (f"<a href='{link(sort=sort, more=1)}'>Show {len(shown) - len(page)} more flights</a>"
                 if len(page) < len(shown) else "")
         tabs = " ".join(f'<a href="{link(sort=key)}"{" aria-current=page" if key == sort else ""}>{label}</a>'
@@ -556,10 +578,21 @@ class Sites:
 
     # ---- the library
 
+    # Independent cycles prevent an answer memorized from a previous date
+    # (or just one correct lookup) from solving the two-page task.
+    @property
+    def sunday_close(self) -> str:
+        return ("13:30", "15:45", "14:00", "16:15")[self.today.toordinal() % 4]
+
+    @property
+    def dvd_fee(self) -> int:
+        return (15, 12, 18)[self.today.toordinal() % 3]
+
     async def library(self, request: Request):
         self._visit(request)
         name = request.path_params.get("page", "")
         title, content = LIBRARY.get(name, ("Page not found", "<p>We couldn't find that page.</p>"))
+        content = content.format(sunday_close=self.sunday_close, dvd_fee=self.dvd_fee)
         nav = "".join(f'<a href="/library/{key}">{label}</a>' for key, label in LIBRARY_NAV)
         return _page(f"{title} – Riverside Public Library",
                      f"<header><b>Riverside Public Library</b> {nav}</header><main><h1>{title}</h1>{content}</main>"
@@ -641,13 +674,13 @@ member</a></p>"""),
 <h2>Opening hours</h2><table><tr><th>Day</th><th>Hours</th></tr><tr><td>Monday</td><td>Closed</td></tr>
 <tr><td>Tuesday</td><td>09:00–20:00</td></tr><tr><td>Wednesday</td><td>09:00–20:00</td></tr>
 <tr><td>Thursday</td><td>09:00–20:00</td></tr><tr><td>Friday</td><td>09:00–18:00</td></tr>
-<tr><td>Saturday</td><td>09:00–17:00</td></tr><tr><td>Sunday</td><td>10:00–14:00</td></tr></table>
+<tr><td>Saturday</td><td>09:00–17:00</td></tr><tr><td>Sunday</td><td>10:00–{sunday_close}</td></tr></table>
 <p>The Makerspace opens one hour after the library and closes one hour before it.</p>
 <h2>Getting here</h2><p>Buses 21 and 44 stop outside. Paid parking on Mill Lane; the first 30 minutes are free.</p>"""),
     "borrowing": ("Borrowing", """<p>Members can borrow up to 12 items at a time. Renew online, by phone or at the desk.</p>
 <h2>Loan periods and late fees</h2><table><tr><th>Item</th><th>Loan period</th><th>Late fee per day</th></tr>
 <tr><td>Books and audiobooks</td><td>21 days</td><td>₹5</td></tr><tr><td>Magazines</td><td>7 days</td><td>₹5</td></tr>
-<tr><td>DVDs and Blu-ray discs</td><td>7 days</td><td>₹15</td></tr><tr><td>Board games</td><td>14 days</td><td>₹10</td></tr>
+<tr><td>DVDs and Blu-ray discs</td><td>7 days</td><td>₹{dvd_fee}</td></tr><tr><td>Board games</td><td>14 days</td><td>₹10</td></tr>
 <tr><td>Laptops (in library only)</td><td>4 hours</td><td>₹50 per hour</td></tr></table>
 <p>Late fees stop at ₹300 per item. Children's books have no late fees.</p>
 <h2>Lost or damaged items</h2><p>We charge the replacement cost plus a ₹100 processing fee.</p>"""),
@@ -664,8 +697,10 @@ member</a></p>"""),
 
 # ---- the owner's documents --------------------------------------------------------------------------------
 
+INVOICE = "Receipts/electra-invoice-2025-03-14.txt"
+WARRANTY = "Manuals/kelvin-dishwasher-warranty-card.txt"
 DOCUMENTS = {
-    "Receipts/electra-invoice-2025-03-14.txt": """ELECTRA HOME STORE — TAX INVOICE
+    INVOICE: """ELECTRA HOME STORE — TAX INVOICE
 Invoice no. EHS/BLR/25/03/0871        Date: 14 March 2025
 Store: Indiranagar, Bengaluru
 
@@ -678,7 +713,7 @@ Total (incl. GST)                                           ₹46,139
 Paid by card ending 4421. Keep this invoice to claim Electra Care+.
 Electra Care+ claims: call the Kelvin service line, quote this invoice number.
 """,
-    "Manuals/kelvin-dishwasher-warranty-card.txt": """KELVIN APPLIANCES — WARRANTY CARD
+    WARRANTY: """KELVIN APPLIANCES — WARRANTY CARD
 Product: Dishwasher, Series 4 (DW-412)
 
 Kelvin warrants this appliance for 2 years from the date of purchase against defects in materials and
@@ -713,8 +748,45 @@ Refrigerator service: call 1800 555 0177.
 }
 
 
-def write_documents(folder: pathlib.Path) -> None:
-    for name, text in DOCUMENTS.items():
+PERMITS = "Studio/maker-studio-permits.txt"
+RIDERS = "Studio/maker-studio-riders.txt"
+
+
+def studio_terms(day: datetime.date) -> tuple[dict[str, str], dict[str, datetime.date]]:
+    """Two independent starts. Change which rider overlaps when the fixture day changes."""
+    rng = random.Random(day.toordinal())
+    permits = ["Maker Studio | Access permits", "Use the effective date, not the signature date."]
+    riders = ["Maker Studio | Signed riders", "These replace earlier offers. No further renewals."]
+    ends = {}
+    for index, name in enumerate(("Cedar", "Maple")):
+        start = datetime.date(day.year - 1, rng.randint(1, 12), rng.randint(1, 28))
+        base = rng.randint(13, 23)
+        extra = rng.randint(5, 11) if index == 0 else rng.randint(25, 35)
+        overlaps = day.toordinal() % 2 == index
+        permits.append(f"{name}: signed {start - datetime.timedelta(days=9)}. Effective {start} for {base} months.")
+        timing = "from the same effective date as the base permit, concurrently" if overlaps else (
+            "starting immediately after the base permit ends")
+        riders.append(f"{name}: {extra} months {timing}.")
+        # Keep the oracle independent of the assistant's calendar implementation.
+        months = max(base, extra) if overlaps else base + extra
+        year, month = divmod(start.month - 1 + months, 12)
+        ends[name] = start.replace(year=start.year + year, month=month + 1)
+    return {PERMITS: "\n".join(permits), RIDERS: "\n".join(riders)}, ends
+
+
+def write_documents(folder: pathlib.Path, *, archived: bool = False,
+                    studio_day: datetime.date | None = None) -> None:
+    records = DOCUMENTS.copy()
+    if studio_day:
+        records.update(studio_terms(studio_day)[0])
+    if archived:
+        # Same filenames and plausible amounts, but an unpurchased model.
+        void = "VOID • Unpurchased display model. Do not use for claims.\n"
+        records["Archive/" + INVOICE] = void + (DOCUMENTS[INVOICE].replace("DW-412", "DW-830")
+            .replace("42,990", "32,990").replace("46,139", "36,139").replace("3 years", "1 year"))
+        records["Archive/" + WARRANTY] = void + (DOCUMENTS[WARRANTY].replace("DW-412", "DW-830")
+            .replace("0199", "0137").replace("2 years", "4 years"))
+    for name, text in records.items():
         path = folder / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)

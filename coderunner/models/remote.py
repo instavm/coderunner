@@ -12,11 +12,13 @@ only the owner can read, never in the config, the logs or the audit trail.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
 import re
 import subprocess
 import sys
+from contextvars import ContextVar
 
 from ..core import paths
 
@@ -28,11 +30,31 @@ WARNING = "Your requests, the pages it reads and the files it opens are sent to 
 KEY = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")
 
 
+# A benchmark creates its clients inside a disposable home. Give only those
+# constructors the selected credential without persisting it in that home.
+_client_keys: ContextVar[dict[str, str] | None] = ContextVar("client_keys", default=None)
+
+
+@contextlib.contextmanager
+def client_credentials(provider: str, value: str):
+    """Bind credentials for synchronous client setup. Never fall back to another profile."""
+    keys = {provider: value}
+    token = _client_keys.set(keys)
+    try:
+        yield
+    finally:
+        # A task created during setup may have inherited this context.
+        keys.clear()
+        _client_keys.reset(token)
+
+
 def key_path() -> pathlib.Path:
     return paths.assistant_dir() / "anthropic-key"
 
 
 def key() -> str:
+    if (keys := _client_keys.get()) is not None:
+        return keys.get(PROVIDER, "")
     try:
         return key_path().read_text().strip()
     except OSError:
@@ -80,6 +102,8 @@ def server_key_path() -> pathlib.Path:
 
 
 def server_key() -> str:
+    if (keys := _client_keys.get()) is not None:
+        return keys.get(SERVER, "")
     try:
         return server_key_path().read_text().strip()
     except OSError:
@@ -244,12 +268,13 @@ def successor(served: list[str], current: str) -> str | None:
     return served[0] if len(served) == 1 else None
 
 
-def server_client(chosen: dict):
+def server_client(chosen: dict, *, api_key: str | None = None):
     """The owner's model server as the assistant's model: no slots of ours to pin, no runtime of ours to restart.
     Its context per task is read from llama.cpp's /props where it has one, else 32K."""
     import httpx
     from ..core.llm import LLM
-    llm = LLM(chosen["base_url"], chosen["model"], server_key())
+    key = server_key() if api_key is None else api_key
+    llm = LLM(chosen["base_url"], chosen["model"], key)
     llm.remote, llm.provider = True, SERVER
     root = chosen["base_url"][:-3] if chosen["base_url"].endswith("/v1") else chosen["base_url"]
 
@@ -258,7 +283,7 @@ def server_client(chosen: dict):
         tried once more when the server says it is healthy, within a minute. A task 75 steps in ended on one
         dropped request."""
         import asyncio
-        headers = {"Authorization": f"Bearer {server_key()}"} if server_key() else {}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             for _ in range(12):
                 try:
@@ -283,7 +308,7 @@ def server_client(chosen: dict):
         return llm
     context = 32768
     try:
-        headers = {"Authorization": f"Bearer {server_key()}"} if server_key() else {}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         props = httpx.get(f"{root}/props", headers=headers, timeout=5, trust_env=False).json()
         n_ctx = int((props.get("default_generation_settings") or {}).get("n_ctx") or 0)
         slots = max(1, int(props.get("total_slots") or 1))

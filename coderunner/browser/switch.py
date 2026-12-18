@@ -114,10 +114,10 @@ class BrowserSwitch:
     async def navigate(self, url: str, tab: str | None = None, tainted: bool = False) -> dict:
         return await self._opening("navigate", url, tainted, tab=tab)
 
-    async def open(self, url: str, tainted: bool = False) -> dict:
-        return await self._opening("open", url, tainted)
+    async def open(self, url: str, tainted: bool = False, *, fresh: bool = False) -> dict:
+        return await self._opening("open", url, tainted, fresh=fresh)
 
-    async def _opening(self, how: str, url: str, tainted: bool, **extra: Any) -> dict:
+    async def _opening(self, how: str, url: str, tainted: bool, *, fresh: bool = False, **extra: Any) -> dict:
         """An address the model opens goes to the Mac browser when its site is let through there, and back to the
         sandbox's when it is not: the switch is for that site, not for the rest of the task."""
         scope = self._scope()
@@ -131,13 +131,11 @@ class BrowserSwitch:
         else:
             self._lanes.pop(scope, None)
             broker = self.primary
+        result = await (broker.open(url, tainted=tainted, fresh=fresh) if how == "open" else
+                        broker.navigate(url, tainted=tainted, **extra))
         if broker is self.mac:
-            result = await (self.mac.open(url, tainted=tainted) if how == "open" else
-                            self.mac.navigate(url, tainted=tainted, **extra))
             return self._on_mac(result)
-        call = self.primary.open(url, tainted=tainted) if how == "open" else \
-            self.primary.navigate(url, tainted=tainted, **extra)
-        return await self._after(await call, tainted)
+        return await self._after(result, tainted, fresh=fresh)
 
     def _watched(self, action):
         async def watched(*args, **kwargs):
@@ -156,7 +154,7 @@ class BrowserSwitch:
 
     # ---- the owner's OK ---------------------------------------------------------------------
 
-    async def _after(self, result: Any, tainted: bool) -> Any:
+    async def _after(self, result: Any, tainted: bool, *, fresh: bool = False) -> Any:
         """A step in the sandbox's browser that ended on a bot wall: the owner is asked whether the site may go on
         on the Mac; on yes it does, on no they clear the check in the sandbox (hand-off)."""
         if not (isinstance(result, dict) and result.get("ok") is not False and result.get("wall")):
@@ -173,7 +171,7 @@ class BrowserSwitch:
             return await self._hand_off(result, name, wall, tainted)
         answer = await self._ask(name, url, wall, tainted)
         if answer == "approved":
-            moved = await self._move(name, url, tainted)
+            moved = await self._move(name, url, tainted, fresh=fresh)
             if moved is not None:
                 return moved
             return await self._hand_off(result, name, wall, tainted)
@@ -214,12 +212,12 @@ class BrowserSwitch:
         status = getattr(self.policy.get(approval.id), "status", "expired")
         return status if status in ("approved", "denied") else "expired"
 
-    async def _move(self, name: str, url: str, tainted: bool) -> dict | None:
+    async def _move(self, name: str, url: str, tainted: bool, *, fresh: bool = False) -> dict | None:
         """Open the page in a new tab of the Mac browser and put the task there. None when it cannot."""
         from . import app
         scope = self._scope()
         self._sites.setdefault(scope, set()).add(name)
-        result = await self.mac.open(url, tainted=tainted)
+        result = await self.mac.open(url, tainted=tainted, fresh=fresh)
         if not isinstance(result, dict) or result.get("ok") is False:
             self._sites[scope].discard(name)
             self.audit.write("browser.switch_failed", site=name, error=str((result or {}).get("error"))[:200])

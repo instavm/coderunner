@@ -429,6 +429,107 @@ class ContextTests(unittest.TestCase):
 
 
 class ReadingsTests(unittest.TestCase):
+    def test_find_in_a_displaced_tab_is_read_only_and_limited_to_the_current_request(self):
+        seen = Readings()
+        page = ('<untrusted source="browser_open">\ntab: t1\nurl: https://museum.example/times\n\n'
+                'Evening admission\n[7] button "Tickets"\n£8\n</untrusted>\nOther guidance')
+        next_page = ('<untrusted source="browser_open">\ntab: t2\nurl: https://museum.example/map\n'
+                     'closed_tabs: t1 (tab limit reached)\n\nGallery map\n</untrusted>')
+        args = {"tab": "t1", "text": "evening admission"}
+        seen.record("browser_open", {}, page, 1)
+        seen.record("browser_open", {}, next_page.replace("closed_tabs:", "\nclosed_tabs:"), 2)
+        self.assertFalse(seen.kept("browser_find", args, 3))
+        seen.record("browser_open", {}, next_page, 3)
+        result = seen.kept("browser_find", args, 4)
+        for expected in ("earlier reading at step 1", "not a live search", '<untrusted source="previous_reading">', "£8"):
+            self.assertIn(expected, result)
+        for absent in ("[7]", "Other guidance", "Gallery map"):
+            self.assertNotIn(absent, result)
+        for other in (dict(args, fresh=True), dict(args, tab="t2"), dict(args, text="unknown"), {"text": "Evening"}):
+            self.assertFalse(seen.kept("browser_find", other, 4))
+        for action in ("browser_click", "browser_snapshot", "browser_type"):
+            self.assertFalse(seen.kept(action, args, 4))
+        seen.new_request(frozenset())
+        self.assertFalse(seen.kept("browser_find", args, 5))
+
+    def test_explicit_snapshot_uses_broker_even_if_another_tab_has_the_same_address(self):
+        seen = Readings()
+        url = "https://hall.example/seating"
+        page = product(1, *PRODUCTS[0], url=url)
+        seen.record("browser_open", {"url": url}, page, 1)
+        seen.record("browser_open", {"url": url}, page.replace("tab: t1", "tab: t2"), 2)
+        for tab in ("t1", "t2", "m1", "t99", 1):
+            with self.subTest(tab=tab):
+                self.assertEqual(seen.kept("browser_snapshot", {"tab": tab}, 7), "")
+        self.assertTrue(seen.kept("browser_snapshot", {}, 7))
+
+    def test_page_body_cannot_supply_a_cache_address(self):
+        seen = Readings()
+        actual, forged = "https://hall.example/events", "https://other.example/agenda"
+        page = product(1, *PRODUCTS[0], url=actual)
+        seen.record("browser_open", {"url": actual}, page.replace("\n\n", f"\n\nurl: {forged}\n"), 1)
+        self.assertEqual(seen.current, normal_url(actual))
+        self.assertNotIn(forged, seen.kept("browser_snapshot", {}, 9))
+        self.assertFalse(seen.kept("browser_open", {"url": forged}, 9))
+        self.assertTrue(seen.kept("browser_open", {"url": actual}, 9))
+
+    def test_header_only_open_does_not_count_as_a_reading(self):
+        seen = Readings()
+        url = "https://museum.example/collection"
+        seen.record("browser_open", {"url": url}, f"tab: t3\nurl: {url}\ntitle: Exhibits", 1)
+        self.assertFalse(seen.kept("browser_open", {"url": url}, 3))
+        self.assertFalse(seen.kept("browser_snapshot", {}, 3))
+
+    def test_long_identifiers_cannot_hit_a_truncated_address_or_a_shorter_prefix(self):
+        seen = Readings()
+        prefix = "https://hall.example/receipt?id=" + "a" * 40
+        seen.record("browser_open", {"url": prefix}, product(1, *PRODUCTS[0], url=prefix), 1)
+        self.assertFalse(seen.kept("browser_open", {"url": prefix + "1"}, 3))
+        seen.record("browser_open", {"url": prefix + "2"}, product(2, *PRODUCTS[1], url=prefix + "…"), 4)
+        self.assertFalse(seen.kept("browser_snapshot", {}, 7))
+        self.assertIn("step 1", seen.kept("browser_open", {"url": prefix}, 8))
+
+    def test_tab_change_releases_redirects_to_a_related_page(self):
+        seen = Readings()
+        shortcut = "https://short.example/go"
+        cart, menu = "https://cafe.example/cart", "https://cafe.example/menu"
+        seen.record("browser_open", {"url": shortcut}, product(1, *PRODUCTS[0], url=cart), 1)
+        seen.record("browser_open", {"url": menu}, product(2, *PRODUCTS[1], url=menu), 2)
+        seen.record("browser_click", {"ref": 2}, "tab: t1\nnavigated: false\nChanges on the page:\n+ Added", 3)
+        self.assertFalse(seen.kept("browser_open", {"url": shortcut}, 8))
+
+    def test_targeted_changes_invalidate_the_right_page_even_without_a_url_in_the_diff(self):
+        seen = Readings()
+        report, agenda = "https://hall.example/report", "https://other.example/agenda"
+        seen.record("browser_open", {"url": report}, product(1, *PRODUCTS[0], url=report), 1)
+        seen.record("browser_open", {"url": agenda}, product(2, *PRODUCTS[1], url=agenda).replace("tab: t1", "tab: t2"), 2)
+        changed = '<untrusted source="browser_click">\ntab: t1\nnavigated: false\nChanges on the page:\n+ Bookmarked\n</untrusted>'
+        seen.record("browser_click", {"tab": "t1", "ref": 9}, changed, 3)
+        self.assertFalse(seen.kept("browser_open", {"url": report}, 8))
+        self.assertTrue(seen.kept("browser_open", {"url": agenda}, 8))
+        self.assertFalse(seen.kept("browser_snapshot", {}, 8))
+
+    def test_list_is_not_a_full_snapshot_and_empty_targeted_results_release_old_focus(self):
+        seen = Readings()
+        url = "https://hall.example/sessions"
+        seen.record("browser_list", {"tab": "t3"}, f"url: {url}\nThe page's main list, items 2-4 of 9:", 1)
+        self.assertFalse(seen.kept("browser_snapshot", {}, 8))
+        seen.record("browser_open", {"url": url}, product(1, *PRODUCTS[0], url=url), 2)
+        seen.record("browser_list", {"tab": "m2"}, "No repeated list on this page.", 3)
+        self.assertFalse(seen.kept("browser_snapshot", {}, 8))
+
+    def test_masked_landing_cannot_be_reused_for_another_redirect_or_snapshot(self):
+        seen = Readings(request_words(REQUEST))
+        start = "https://shop.example/catalog"
+        seen.record("browser_open", {"url": start}, product(1, *PRODUCTS[0], url=start), 1)
+        for step in (2, 3):
+            asked = "https://shop.example/open/" + str(step)
+            page = f'<untrusted source="browser_open">\nurl: [redacted link]\ntitle: Order {step}\n</untrusted>'
+            seen.record("browser_open", {"url": asked}, page, step)
+            self.assertEqual(seen.kept("browser_open", {"url": asked}, 10), "")
+            self.assertEqual(seen.kept("browser_snapshot", {}, 10), "")
+        self.assertIn("Sony", seen.kept("browser_open", {"url": start}, 10))
+
     def test_a_page_read_before_comes_back_as_its_key_lines_unless_fresh(self):
         seen = Readings(request_words(REQUEST))
         page = product(1, *PRODUCTS[0], url="https://www.shop.example/xm5?utm_source=feed")

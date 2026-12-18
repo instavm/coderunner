@@ -166,8 +166,15 @@ def summary_message(text: str) -> dict:
     return {"role": "user", "content": SUMMARY_HEADER + "\n" + text.strip()}
 
 
+def truncated(reply: dict) -> bool:
+    """Both provider stop reasons can leave a convincing but incomplete prefix."""
+    return reply.get("finish_reason") in ("length", "max_tokens")
+
+
 def usable(reply: dict) -> tuple[str, str]:
     """The summary in a reply, and "" when it is usable; else ("", why not)."""
+    if truncated(reply):
+        return "", "truncated"
     if reply.get("tool_calls"):
         return "", "junk"
     text = re.sub(r"<think>.*?</think>", "", str(reply.get("content") or ""), flags=re.S).strip()

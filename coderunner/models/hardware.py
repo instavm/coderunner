@@ -346,7 +346,13 @@ def parallel_tasks(config=None, hw: Hardware | None = None) -> int:
     if hw is None and config is not None:
         hw = detect(config=config)
     if hw is not None and getattr(hw, "gpu", "") == "apple" and getattr(hw, "ram_gb", 0):
-        return int(ram_tier(hw.ram_gb)["parallel_tasks"])
+        slots = int(ram_tier(hw.ram_gb)["parallel_tasks"])
+        # The shared KV cache must hold each slot's instructions and tool schemas (~9K measured),
+        # space for results, and the step judge. At 12K a second warm slot precluded even the first turn.
+        context = int(config.get("models.context") or 0) if config is not None else 0
+        if context:
+            slots = min(slots, max(1, (context - 3000) // 12000))
+        return slots
     return 2
 
 

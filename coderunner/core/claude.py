@@ -17,6 +17,9 @@ import json
 import logging
 import statistics
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from .llm import LLMError
@@ -27,6 +30,44 @@ MODEL = "claude-haiku-5-5"
 EFFORT = "medium"
 MAX_TOKENS = 16000          # an answer or a step; the SDK's non-streaming timeout allows this much
 CACHE = {"type": "ephemeral"}
+
+
+@dataclass
+class RequestBudget:
+    limit: int
+    used: int = 0
+    blocked: bool = False
+
+    def reserve(self) -> None:
+        if self.used >= self.limit:
+            self.blocked = True
+            raise LLMError("Anthropic request limit reached. No further requests were sent.")
+        self.used += 1
+
+
+# A benchmark can construct several clients and child tasks. All share the same allowance
+# without changing the daemon's normal retry policy or charging other concurrent work.
+_budget: ContextVar[RequestBudget | None] = ContextVar("anthropic_request_budget", default=None)
+
+
+@contextmanager
+def request_budget(limit: int | None):
+    if limit is None:
+        yield None
+        return
+    if limit < 1:
+        raise ValueError("The request limit must be positive.")
+    budget = RequestBudget(limit)
+    token = _budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _budget.reset(token)
+
+
+def budget_blocked() -> bool:
+    budget = _budget.get()
+    return bool(budget and budget.blocked)
 
 
 def _image(url: str) -> dict | None:
@@ -128,7 +169,8 @@ class Claude:
                       "cache_creation_input_tokens": 0, "output_tokens": 0}
         self.last: dict = {}                # the model and request id of the latest answer, as the API gave them
         self._seconds: list[float] = []     # how long the latest steps took
-        self._client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout, max_retries=2,
+        self._client = anthropic.AsyncAnthropic(api_key=api_key, base_url=self.base_url,
+                                                timeout=timeout, max_retries=2,
                                                 **({"http_client": http_client} if http_client else {}))
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None,
@@ -179,7 +221,12 @@ class Claude:
     async def _create(self, request: dict):
         sdk = self._sdk
         try:
-            reply = await self._client.messages.create(**clean(request))     # see core/text.py
+            client = self._client
+            if budget := _budget.get():
+                budget.reserve()
+                # Each reservation permits exactly one HTTP attempt, including failed attempts.
+                client = client.with_options(max_retries=0)
+            reply = await client.messages.create(**clean(request))     # see core/text.py
             usage = reply.usage
             self.last = {"model": reply.model, "request_id": getattr(reply, "_request_id", None)}
             # What answered and what it cost, never what was said.

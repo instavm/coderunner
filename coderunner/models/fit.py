@@ -129,13 +129,22 @@ def _can_offload(entry: dict, hw: Hardware, runtime: str | None) -> bool:
             and active < 0.35 * params and hw.ram_gb > hw.vram_gb)
 
 
+def _context_ceiling(entry: dict, target: int) -> int:
+    # Some model manifests omit a limit or explicitly publish null / zero.
+    # Never let an unknown target produce an empty list of fit estimates.
+    limit = entry.get("ctx_max")
+    target = target if target > 0 else min(CONTEXTS)
+    return min(target, limit) if type(limit) is int and limit > 0 else target
+
+
 def best_context(entry: dict, hw: Hardware, target: int = 32768, runtime: str | None = None,
                  role: str = "chat") -> dict:
     """Largest context that fits well, else the largest that fits at all."""
     if role != "chat":
-        return estimate(entry, hw, min(EMBED_CTX, entry.get("ctx_max", EMBED_CTX)), runtime)
-    contexts = [c for c in dict.fromkeys((target, *CONTEXTS)) if c <= min(target, entry.get("ctx_max", c))]
-    estimates = [estimate(entry, hw, c, runtime) for c in contexts or [8192]]
+        return estimate(entry, hw, _context_ceiling(entry, EMBED_CTX), runtime)
+    ceiling = _context_ceiling(entry, target)
+    contexts = [c for c in dict.fromkeys((ceiling, *CONTEXTS)) if 0 < c <= ceiling]
+    estimates = [estimate(entry, hw, c, runtime) for c in contexts]
     for wanted in ("good", "tight"):
         for est in estimates:
             if est["fit"] == wanted:
@@ -155,10 +164,17 @@ def _tier_target(entry: dict, hw: Hardware, role: str, runtime: str | None) -> i
     return int(tier["target_ctx"])
 
 
+def context_target(hw: Hardware, config, runtime: str | None) -> int:
+    """A planning ceiling. The model limit and KV/weight estimate still apply."""
+    if runtime == "llama.cpp" and hw.gpu == "apple" and hw.ram_gb > 0 and config.get("models.auto_context"):
+        return int(hardware.ram_tier(hw.ram_gb)["target_ctx"])
+    return int(config.get("models.context") or 32768)
+
+
 def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: str | None = None) -> dict:
-    est = best_context(entry, hw, int(config.get("models.context") or 32768), runtime, role)
-    target = min(_tier_target(entry, hw, role, runtime), int(config.get("models.context") or 32768),
-                 entry.get("ctx_max", 1 << 30))
+    ceiling = context_target(hw, config, runtime)
+    est = best_context(entry, hw, ceiling, runtime, role)
+    target = min(_tier_target(entry, hw, role, runtime), _context_ceiling(entry, ceiling))
     if est["ctx"] < target:
         at_target = estimate(entry, hw, target, runtime)
         if at_target["fit"] != "no":
@@ -170,7 +186,7 @@ def candidate(entry: dict, hw: Hardware, config, role: str = "chat", runtime: st
     if est["fit"] == "no" and vision:
         # Without its vision projector the model may still fit (8 GB machines): text only, but usable.
         text = best_context({**entry, "roles": [r for r in entry["roles"] if r != "vision"]}, hw,
-                            int(config.get("models.context") or 32768), runtime, role)
+                            ceiling, runtime, role)
         if text["fit"] != "no":
             est, vision = text, False
             reasons.append("text only: the vision projector does not fit")
@@ -253,9 +269,12 @@ def presets(hw: Hardware, ranked: list[dict]) -> list[dict]:
                  or [c for c in faster if c.get("ability") is None or c["ability"] >= top_ability - 0.55]
                  or good_ctx or viable)
     fast = min(fast_pool, key=lambda c: (round(c.get("step_s", math.inf)), -utility(c)), default=balanced)
-    # Smartest allows slower steps and prioritizes highest published capability.
-    smartest = max((c for c in viable if c.get("step_s", math.inf) <= MAX_STEP_S),
-                   key=lambda c: (c.get("ability") if c.get("ability") is not None else UNKNOWN_ABILITY,
+    # Prefer demonstrated task accuracy when comparing measured builds. Keep the estimate as a fallback.
+    capable = [c for c in viable if c.get("step_s", math.inf) <= MAX_STEP_S and c.get("ctx", 0) >= MIN_AGENT_CTX]
+    measured = [c for c in capable if c.get("tasks") and c.get("fit") == "good"]
+    smartest = max(measured if len(measured) >= 2 else capable,
+                   key=lambda c: (passed_share(c) if len(measured) >= 2 else 0,
+                                  c.get("ability") if c.get("ability") is not None else UNKNOWN_ABILITY,
                                   -c.get("step_s", math.inf)), default=balanced)
     return [
         {"key": "fast", "label": "Fast", "summary": "Quickest replies, leaves extra memory for your other apps",
@@ -263,7 +282,7 @@ def presets(hw: Hardware, ranked: list[dict]) -> list[dict]:
         {"key": "balanced", "label": "Balanced",
          "summary": f"Recommended balance of accuracy and speed for {'this Mac' if hw.os == 'darwin' else 'this computer'}",
          "model": balanced["id"], "step_s": balanced.get("step_s"), "need_gb": balanced.get("need_gb"), "vision": balanced.get("vision")},
-        {"key": "smartest", "label": "Smartest", "summary": "Highest accuracy for complex tasks; steps may take longer",
+        {"key": "smartest", "label": "Smartest", "summary": "Prioritizes task accuracy. Steps may take longer",
          "model": smartest["id"], "step_s": smartest.get("step_s"), "need_gb": smartest.get("need_gb"), "vision": smartest.get("vision")},
     ]
 

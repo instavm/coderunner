@@ -21,10 +21,20 @@ from .text import clean
 THINK = re.compile(r"<think>.*?</think>\s*", re.S)
 MARK = "QZX7"                               # where the probe's request sits in a rendered prompt
 EFFORTS = ("medium", "high", "low")         # reasoning efforts tried for one that renders like reasoning off
+TOOL_TEMPERATURE = 0.2
 # A server's answer to a request for a model it does not serve (llama.cpp's router, llama-swap, vLLM, Ollama).
 MODEL_MISSING = re.compile(r"model\b.{0,60}\b(not found|does not exist|not exist|unknown|no such|not available|"
                            r"not loaded|not served|invalid)|\b(unknown|invalid|no such) model", re.I | re.S)
 TOOL_CALL_TAG = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+def visible_reply(text: str) -> str:
+    """Some templates prefill the opening reasoning tag and only return the closing one."""
+    text = THINK.sub("", text)
+    before, end, after = text.partition("</think>")
+    if end and "`" not in before and "<think>" not in before:
+        return after.strip()
+    return text.strip()
 
 
 def _loads(text: str) -> Any:
@@ -186,6 +196,10 @@ def hosted_payload(payload: dict) -> dict:
 class LLM:
     hosted = False              # a hosted API (OpenAI's), not llama.cpp: see hosted_payload
 
+    @property
+    def read_timeout(self) -> float | None:
+        return self._client.timeout.read
+
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 600):
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -286,7 +300,11 @@ class LLM:
             payload["chat_template_kwargs"] = dict(self.think_kwargs)
         if tools:
             payload["tools"] = tools
-            payload["parallel_tool_calls"] = True        # several steps in one reply: llama.cpp parses only one without
+            payload.setdefault("parallel_tool_calls", True)  # Allow single-action callers to opt out.
+            # Keep structured actions independent of a server's creative-writing
+            # defaults. Preserve caller overrides and hosted provider constraints.
+            if not self.hosted and tool_choice != "none":
+                payload.setdefault("temperature", TOOL_TEMPERATURE)
             if tool_choice:
                 payload["tool_choice"] = tool_choice
         response = await self._post(payload)
@@ -308,12 +326,16 @@ class LLM:
         content = message.get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        content = THINK.sub("", content)
+        content = visible_reply(content)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls and tools:
             names = {t["function"]["name"] for t in tools}
             content, tool_calls = parse_text_tool_calls(content, names)
+        # Some compatible servers ignore the thinking switch. Keep only the
+        # fact of reasoning, never the private text, for a bounded length retry.
+        reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
         return {"content": content.strip(), "tool_calls": tool_calls, "usage": data.get("usage", {}),
+                **({"reasoning_used": True} if reasoning else {}),
                 "timings": data.get("timings", {}), "finish_reason": choice.get("finish_reason")}
 
     async def ask(self, system: str, turns: list[dict], max_tokens: int = 16, slot: int | None = None,
@@ -336,7 +358,7 @@ class LLM:
         content = message.get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        return THINK.sub("", content).strip()
+        return visible_reply(content)
 
     async def _post(self, payload: dict) -> httpx.Response:
         """One request; when the runtime is down or failing, it is restarted once and the request retried, so

@@ -75,12 +75,13 @@ def hub():
     })
 
 
-def sample_tasks(model_id, hw, runtime, passed=6, total=6):
+def sample_tasks(model_id, hw, runtime, passed=len(tasks.TASKS), total=len(tasks.TASKS)):
     """Sample-task results for a model on this kind of machine, as `coderunner models bench --tasks` saves them."""
     tasks.save({"suite": tasks.SUITE, "date": "2026-11-29", "machine": bench.fingerprint(hw), "model": model_id,
                 "runtime": runtime, "runtime_version": "", "build": model_id, "passed": passed, "total": total,
                 "seconds": 600.0, "median_request_s": 5.0, "slowed": False,
-                "tasks": [{"name": t.name, "passed": True, "seconds": 100.0} for t in tasks.TASKS]})
+                "tasks": [{"name": t.name, "passed": i < passed, "seconds": 100.0, "requests": 1}
+                          for i, t in enumerate(tasks.TASKS[:total])]})
 
 
 class DiscoveryTests(unittest.TestCase):

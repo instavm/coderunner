@@ -90,6 +90,8 @@ class Model:
             text = self.summary(messages, number)
             if asyncio.iscoroutine(text):
                 text = await text
+            if isinstance(text, dict):
+                return text
             return {"content": text, "tool_calls": [], "finish_reason": "stop",
                     "usage": {"prompt_tokens": tokens, "completion_tokens": len(text) // 4}}
         item = self.script.pop(0) if self.script else {"content": "K0 is the cheapest.", "tool_calls": []}
@@ -172,6 +174,11 @@ class CutPointTests(unittest.TestCase):
                      "This model's maximum context length is 32768 tokens", "prompt is too long: 210000 tokens"):
             self.assertTrue(compaction.OVERFLOW.search(said), said)
         self.assertFalse(compaction.OVERFLOW.search("Model runtime returned 500: Compute error."))
+
+    def test_structured_summary_cut_before_the_last_constraint_is_unusable(self):
+        for reason in ("max_tokens", "length"):
+            reply = {"content": faithful([], 1) + "Do not ship until", "finish_reason": reason}
+            self.assertEqual(compaction.usable(reply), ("", "truncated"))
 
     def test_a_summary_must_have_its_sections_and_some_length(self):
         self.assertEqual(compaction.usable({"content": faithful([], 1)})[1], "")
@@ -308,6 +315,8 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(keys[0].count("Total 187.42 EUR"), 1)
         self.assertTrue(paired(messages))
         self.assertLess(known[1], 32768)
+        self.assertGreater(agent._size([dict(role="assistant", content="", tool_calls=[
+            dict(function=dict(name="run_python", arguments="x" * 7000))])], [0, 0]), 1900)
 
     async def test_the_summarized_pages_keep_their_key_lines_beside_a_summary_that_forgets(self):
         # On Bonsai the summaries gave two products the same link and a 90 g jar as 100 g; the pages' own key lines
@@ -365,6 +374,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(loop_module.PLAN_REMINDER + loop_module.render_plan(ctx.plan), contents)
             summary = next(i for i, m in enumerate(messages) if compaction.is_summary(m))
             self.assertLess(contents.index(REQUEST), summary)
+
+    async def test_reasoning_that_consumes_the_summary_cap_is_not_retried_on_every_trim(self):
+        for used, count in ((compaction.SUMMARY_TOKENS, 1), (80, compaction.SUMMARY_FAILS)):
+            def cut(messages, number):
+                return dict(content="discarded summary", tool_calls=[], finish_reason="length",
+                            reasoning_used=True, usage={"completion_tokens": used})
+            model = Model(16384, [opened(n) for n in range(30)], summary=cut)
+            agent, svc = agent_for(model)
+            reply = await agent.run(RunContext(conversation="truncated-summary"), REQUEST)
+            self.assertEqual(reply, "K0 is the cheapest.")
+            self.assertEqual(len(model.summaries()), count)
+            self.assertEqual(compacted(svc)[0]["fallback"], "reasoning_limit" if count == 1 else "truncated")
+            self.assertNotIn("discarded summary", str(model.steps()))
 
     async def test_a_failed_summary_falls_back_to_the_trim_in_one_go_and_stops_asking_after_two(self):
         def broken(messages, number):

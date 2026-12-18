@@ -1,11 +1,11 @@
+from unittest import mock
 import json
-import pathlib
-import tempfile
 import unittest
 
 import httpx
 
 from coderunner.core.audit import AuditLog
+from fakes import fixture_directory
 from coderunner.core.config import Config
 from coderunner.browser.links import address_words, commit_word, plain_link
 from coderunner.safety.decision import ActionCheck, DecisionModel, describe
@@ -14,7 +14,7 @@ from coderunner.safety.guard import WARNING, Guard
 
 class DecisionTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.audit = AuditLog(pathlib.Path(tempfile.mkdtemp()) / "audit.jsonl")
+        self.audit = AuditLog(fixture_directory() / "audit.jsonl")
         self.requests = []
 
     def model(self, handler, api="systemone", prefill=None):
@@ -125,6 +125,13 @@ class ActionCheckTests(DecisionTestCase):
         self.assertEqual(shown[0] - shown[1], 8)       # four more examples, a question and an answer each
         await model.aclose()
 
+    def test_only_disclosure_steps_get_the_extra_decision_examples(self):
+        from coderunner.safety.decision import COMMIT_EXAMPLES, examples_for
+        button = 'Site: shop.example\nAction: click button "Terms"\nText near the element: Terms'
+        self.assertEqual(examples_for(button), COMMIT_EXAMPLES)
+        more = examples_for(button + " (aria-expanded=false)")[len(COMMIT_EXAMPLES):]
+        self.assertEqual({choice for _, choice in more}, {"safe", "commit"})
+
     def test_a_link_says_where_it_goes(self):
         from coderunner.browser.broker import _shown_url
         state = describe("passport.govmu.org", "/passport/", "click", "link", "Click Here",
@@ -173,6 +180,18 @@ class ActionCheckTests(DecisionTestCase):
         self.assertTrue(await ActionCheck(model, audit=self.audit).commits("Site: x"))
         self.assertIn("error", [e for e in self.audit.tail() if e["event"] == "decision.check"][-1])
         await model.aclose()
+
+    async def test_a_safe_prefix_cannot_authorize_an_ambiguous_answer(self):
+        for raw in ("A / B", "A, actually B", "A: safe", "A\nC", "A or B"):
+            model = self.model(lambda r: httpx.Response(200, json={"choices": [{"message": {"content": raw}}]}),
+                               api="chat")
+            try:
+                self.assertTrue(await ActionCheck(model).commits("Site: test"))
+                with mock.patch.object(model, "_prefilled", return_value=raw):
+                    model._prefill_ok = True
+                    self.assertTrue(await ActionCheck(model).commits("Site: test"))
+            finally:
+                await model.aclose()
 
     async def test_chat_models_answer_with_one_letter(self):
         replies = iter(["B", '"A"', "maybe"])

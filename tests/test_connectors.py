@@ -296,6 +296,16 @@ class ScriptSyntaxTests(unittest.TestCase):
 
 
 class RedactTests(unittest.TestCase):
+    def test_browser_links_keep_search_filters_and_mask_credentials(self):
+        from coderunner.connectors.redact import redact_browser_links
+        safe = "https://example.org/report?postcode=12345&room=21&date=2029-04-22"
+        for link in ("/file?sig=fixture", "?sessionId=fixture", "//example.org/path?api-key=fixture",
+                     "https://example.org/callback#access_token=fixture", "https://example.org/?a=1&amp;AUTH=fixture",
+                     "https://example.org/return?next=%2Freport%3Ftoken%3Dfixture"):
+            with self.subTest(link=link):
+                self.assertEqual(redact_browser_links(f"See {link}. Next {safe}"), f"See [redacted link]. Next {safe}")
+        self.assertEqual(redact_browser_links("Hours 08:00–17:30. Room 4021."), "Hours 08:00–17:30. Room 4021.")
+
     def test_masks_codes_links_and_tokens(self):
         cases = {
             "Your verification code is 482913.": "Your verification code is [redacted code].",
