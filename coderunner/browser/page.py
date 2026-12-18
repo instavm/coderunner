@@ -236,12 +236,12 @@ def cut_address(url: str, limit: int) -> str:
     return path + "?…" if "?" in url and len(path) < limit else url[:limit - 1] + "…"
 
 
-def short_url(url: str, page_url: str) -> str:
+def short_url(url: str, page_url: str, link_chars: int = LINK_CHARS) -> str:
     """A link's address as shown: where it leads (link_target), on the same site as the page its path. A search
     result's address keeps its whole path up to RESULT_LINK_CHARS, so the model can open it again; other links
-    are cut to LINK_CHARS."""
+    are cut to the calling browser’s link budget."""
     target_url = link_target(url)
-    limit = RESULT_LINK_CHARS if target_url != url else LINK_CHARS
+    limit = RESULT_LINK_CHARS if target_url != url else link_chars
     url = target_url
     target, page = urllib.parse.urlsplit(url), urllib.parse.urlsplit(page_url)
     if target.scheme in ("http", "https") and (target.scheme, target.netloc) == (page.scheme, page.netloc):
@@ -249,7 +249,8 @@ def short_url(url: str, page_url: str) -> str:
     return cut_address(url, limit)
 
 
-def _element_line(ref: int, role: str, name: str, node: dict, props: dict, page_url: str, secret: bool) -> str:
+def _element_line(ref: int, role: str, name: str, node: dict, props: dict, page_url: str, secret: bool,
+                  link_chars: int) -> str:
     line = f"[{ref}] {role}"
     if name:
         line += " " + json.dumps(name[:200], ensure_ascii=False)
@@ -261,13 +262,17 @@ def _element_line(ref: int, role: str, name: str, node: dict, props: dict, page_
     checked = props.get("checked")
     if role in CHECKABLE and checked is not None:
         line += {"true": " checked", "mixed": " mixed"}.get(str(checked).lower(), " unchecked")
+    if role in ("radio", "menuitemradio") and str(checked).lower() == "true":
+        line += " (current choice)"
     if props.get("expanded") is not None:
         line += " expanded" if props["expanded"] in (True, "true") else " collapsed"
+    if props.get("pressed") is not None:
+        line += {"true": " pressed", "mixed": " mixed"}.get(str(props["pressed"]).lower(), " unpressed")
     for flag in ("selected", "disabled"):
         if props.get(flag) in (True, "true"):
             line += f" {flag}"
     if role == "link" and props.get("url"):
-        line += " -> " + short_url(str(props["url"]), page_url)
+        line += " -> " + short_url(str(props["url"]), page_url, link_chars)
     return line
 
 
@@ -349,7 +354,7 @@ def _drawn_control(by_id: dict, node: dict, props: dict, clickable: frozenset | 
 
 def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = frozenset(),
               numbers: dict | None = None, whole: bool = False, marks: dict | None = None,
-              clickable: frozenset | set = frozenset()) -> tuple[str, dict]:
+              clickable: frozenset | set = frozenset(), link_chars: int = LINK_CHARS) -> tuple[str, dict]:
     """Compact text for an Accessibility.getFullAXTree result.
 
     Headings become "# name", interactive elements "[N] role "name" ...", images
@@ -452,9 +457,25 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
             props = {p.get("name"): ax_value(p.get("value")) for p in node.get("properties", [])}
             role = PICKERS.get(role, role)
             ref = number(node["backendDOMNodeId"], role, name)
+            # Keep focus evidence local to the broker. Moving focus alone must
+            # not make a fresh snapshot look like new page content.
+            if (role in {"textbox", "searchbox", "combobox"} and node["backendDOMNodeId"] not in secret
+                    and props.get("editable") in ("plaintext", "richtext")
+                    and not props.get("disabled") and not props.get("readonly")):
+                refs[ref]["text_focus"] = props.get("focused") is True
+            for key in ("checked", "expanded", "selected", "pressed"):
+                if props.get(key) in (True, False, "true", "false"):
+                    refs[ref][key] = props[key] in (True, "true")
             if role == "link" and props.get("url"):
                 refs[ref]["url"] = str(props["url"])
-            emit(_element_line(ref, role, name, node, props, page_url, node["backendDOMNodeId"] in secret), name)
+            line = _element_line(ref, role, name, node, props, page_url,
+                                 node["backendDOMNodeId"] in secret, link_chars)
+            # Chromium exposes native selects and editable autocomplete fields
+            # as comboboxes. Only the former own a native MenuListPopup.
+            if role == "combobox" and any(ax_value(by_id.get(child, {}).get("role")) == "MenuListPopup"
+                                           for child in node.get("childIds", [])):
+                line += " (select only to change, never click)"
+            emit(line, name)
             if role not in ("textbox", "searchbox", *PICKERS.values()) and not props.get("editable"):
                 descend(node_id, name)      # the value is already shown; skip editor internals
         elif node.get("backendDOMNodeId") and role not in ("StaticText", "InlineTextBox", "RootWebArea") and \
@@ -465,14 +486,14 @@ def render_ax(nodes: list[dict], page_url: str = "", secret: frozenset | set = f
             text = text[:DRAWN_NAME]
             ref = number(node["backendDOMNodeId"], drawn, text)
             refs[ref]["drawn"] = True
-            emit(_element_line(ref, drawn, text, node, {}, page_url, False), text)   # its text is its name
+            emit(_element_line(ref, drawn, text, node, {}, page_url, False, link_chars), text)   # its text is its name
         elif role == "gridcell" and node.get("backendDOMNodeId") and _picked_cell(by_id, node) and \
                 (text := name or _subtree_text(by_id, node_id, DRAWN_TEXT)):
             flush()
             props = {p.get("name"): ax_value(p.get("value")) for p in node.get("properties", [])}
             text = text[:DRAWN_NAME * 2]
             ref = number(node["backendDOMNodeId"], role, text)
-            emit(_element_line(ref, role, text, node, props, page_url, False), text)
+            emit(_element_line(ref, role, text, node, props, page_url, False, link_chars), text)
             descend(node_id, text)
         elif role == "row" and (cells := _row_cells(by_id, node_id, clickable)) is not None:
             flush()
@@ -536,3 +557,13 @@ def page_changes(before: list[str], after: list[str]) -> str | None:
         out += ["+ " + line for line in after[j1:j2]]
     changes, page = "\n".join(out), "\n".join(after)
     return None if len(page) > SMALL_PAGE and len(changes) > CHANGES_SHARE * len(page) else changes
+
+
+def continuation(page: str) -> tuple[str, int] | None:
+    """Return one unambiguous expansion control without repeating page text."""
+    controls = re.findall(r'^\[(\d{1,8})\] (?:link|button) "(?:show|load|view) ([1-9]\d{0,5}) more [\w-]+"(?: -> .*)?$',
+                          page, re.I | re.M)
+    if len(controls) == 1:
+        ref, remaining = controls[0]
+        return ref, int(remaining)
+    return None

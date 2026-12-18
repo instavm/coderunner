@@ -25,8 +25,10 @@ BROWSER_MOVED = ("[Not a new request] The assistant restarted while you worked o
 # The run's own state kept with its conversation: sets as lists, the long lists cut to their latest entries.
 CTX_FIELDS = {"tainted": None, "content_tainted": None, "private_sources": set, "shared": set, "plan": None,
               "shown": None, "told": None, "found": None, "said": 60, "read": 40, "unanswered": None, "known": set,
-              "found_files": 100, "interim": None, "trail": 100, "sites_noted": set, "heard": None, "ledger": None,
-              "expired": None}
+              "documents_read": set, "document_versions": None, "denied_documents": set, "staged_inputs": set,
+              "found_files": 100, "interim": None, "trail": 100,
+              "sites_noted": set, "heard": None, "ledger": None,
+              "uncertain_sandbox_actions": set, "dispatched_writes": set, "batch_superseded": None, "expired": None}
 
 
 def ctx_state(ctx) -> dict:

@@ -533,6 +533,8 @@ class ConnectorTool:
         argv = self.build(args)
         result = await run_jxa(self.script, argv, app=APPS[self.connector], timeout=self.timeout,
                                runner=self.runner)
+        if self.script == SETTINGS_SET:
+            _verify_setting(*argv, result)
         return self.post(result) if self.post else result
 
 
@@ -624,6 +626,21 @@ def _setting(args: dict) -> list[str]:
     elif value not in SETTINGS[name]:
         raise ValueError(f"{name} is one of: {', '.join(SETTINGS[name])}.")
     return [name, value]
+
+
+def _verify_setting(name: str, value: str, result: Any) -> None:
+    """Check the existing readback. Never replay a potentially successful write."""
+    expected = int(value) if name == "volume" else value == "true" if name == "muted" else value
+    now = result.get("now") if isinstance(result, dict) else None
+    actual = now.get(name) if isinstance(now, dict) else None
+    valid = type(actual) is type(expected) and (
+        (name == "muted") or (actual in SETTINGS[name])
+    )
+    if valid and actual == expected and result.get("changed") == name:
+        return
+    detail = f" It reported {name} as {actual}." if valid else ""
+    raise ConnectorError(f"The Mac did not confirm the requested {name} change.{detail} "
+                         "Do not repeat the change. You can check the current setting.")
 
 
 def _describe_setting(args: dict) -> str:
@@ -718,8 +735,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              lambda a: [_message_id(a), _text(a, "mailbox") or "inbox"],
              untrusted=True, post=_redact_message),
         tool("mail_draft", "mail",
-             "Save an email as a draft in Mail for the owner to review and send. Never sends. Needs the owner's "
-             "approval. to/cc are comma-separated plain email addresses.",
+             "Save an unsent draft in Mail for the owner to review. Never sends. "
+             "to/cc are comma-separated plain email addresses.",
              _params({"to": STR, "subject": STR, "body": STR, "cc": STR}, ["to", "subject", "body"]), MAIL_DRAFT,
              _mail_draft, write=True, summary=_describe_mail_draft),
         tool("contacts_find", "contacts", "Find contacts by name. Returns names, phone numbers and emails.",

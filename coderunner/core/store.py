@@ -44,6 +44,7 @@ SCHEMA = [
         conversation TEXT PRIMARY KEY, title TEXT, source TEXT, created REAL)""",
     """CREATE TABLE IF NOT EXISTS task_events (
         seq INTEGER PRIMARY KEY, task TEXT, conversation TEXT, ts REAL, data TEXT)""",
+    "CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task, seq)",
     "CREATE INDEX IF NOT EXISTS task_events_conversation ON task_events(conversation, seq)",
     # A task's journal (agent/journal.py), so it goes on after the daemon restarts: what it was started with, its
     # conversation as the model last saw it (one row, replaced each step), and each tool call of its latest step,
@@ -99,6 +100,7 @@ MIGRATIONS = [
     "ALTER TABLE files ADD COLUMN digest BLOB",            # the contents' fingerprint: a copy takes its twin's pieces
     "ALTER TABLE files ADD COLUMN device INTEGER",         # identity on its volume: a moved file keeps its pieces
     "ALTER TABLE files ADD COLUMN inode INTEGER",
+    "ALTER TABLE files ADD COLUMN ctime_ns INTEGER",       # detect rewrites that preserve size and mtime
     "ALTER TABLE files ADD COLUMN profile TEXT DEFAULT ''",  # what the pieces depend on (a folder: the kinds in it)
     "ALTER TABLE files ADD COLUMN holds TEXT DEFAULT ''",    # a folder: the kinds of file directly in it
 ]

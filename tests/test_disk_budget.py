@@ -202,8 +202,10 @@ class ShownTests(unittest.TestCase):
         fake.svc.computer = None
         self.assertEqual(Daemon._disk_status(fake), {"disk_gb": None, "disk_budget_gb": None})
         app = (ROOT / "coderunner/server/web/app/app.js").read_text()
-        self.assertIn('["Computer disk", diskLine(status.sandbox)]', app)
-        self.assertIn("`${used} GB of ${budget} GB`", app)
+        settings = (ROOT / "coderunner/server/web/app/settings.js").read_text()
+        self.assertIn("diskLine(status?.sandbox)", settings)
+        self.assertIn('appRows.push(row("Sandbox storage", disk))', settings)
+        self.assertIn("`${used} GB of ${budget} GB`", settings)
         self.assertIn("if (info.note) noteOnce(info.note);", app)
         gateway = (ROOT / "coderunner/server/gateway.py").read_text()
         self.assertIn('shown["note"] = note', gateway)

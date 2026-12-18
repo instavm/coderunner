@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import pathlib
@@ -236,7 +237,9 @@ def run(args) -> dict:
         plan = manager.plan(config)
         report["plan_s"] = round(time.monotonic() - start, 1)
         report["plan_requests"] = hub_module.Hub.calls - calls
-        hw = hardware.Hardware(**{k: v for k, v in plan["hardware"].items()})
+        # Plans also contain derived display data (e.g. memory tier).
+        fields = {f.name for f in dataclasses.fields(hardware.Hardware) if f.init}
+        hw = hardware.Hardware(**{k: v for k, v in plan["hardware"].items() if k in fields})
         report["hardware"] = bench.fingerprint(hw)
         report["plan"] = {"runtime": (plan["runtime"] or {}).get("name"), "notes": plan["notes"],
                           "model": plan["model"] and {k: plan["model"][k] for k in
@@ -331,7 +334,7 @@ def main() -> int:
     show(report)
     if args.json:
         pathlib.Path(args.json).write_text(json.dumps(report, indent=1))
-    return 0
+    return int(report["outcome"].startswith("failed:"))
 
 
 if __name__ == "__main__":

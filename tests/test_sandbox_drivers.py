@@ -32,7 +32,35 @@ class FakeContainerCLI:
         return subprocess.CompletedProcess(args, rc, out, "")
 
 
+class DockerStatusTests(unittest.TestCase):
+    def test_startup_status_has_a_short_deadline_and_preserves_unknown_state(self):
+        driver = drivers.DockerDriver(Config({}))
+        with mock.patch.object(drivers, "_run", side_effect=subprocess.TimeoutExpired("docker", 3)) as run:
+            self.assertEqual(driver.status(), "unknown")
+            self.assertEqual(run.call_args.kwargs["timeout"], 3)
+
+
 class AppleDriverTests(unittest.TestCase):
+    def test_startup_inspect_timeout_is_not_a_missing_vm(self):
+        driver = drivers.AppleDriver(Config({}))
+        with mock.patch.object(drivers, "_run", side_effect=subprocess.TimeoutExpired("inspect", 3)) as run:
+            self.assertEqual(driver.status(), "unknown")
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["timeout"], 3)
+
+    def test_service_probe_uses_only_the_time_left_after_inspect(self):
+        driver = drivers.AppleDriver(Config({}))
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        for elapsed in (2.5, 3.1):
+            with self.subTest(elapsed=elapsed), mock.patch.object(drivers.time, "monotonic", side_effect=[0, elapsed]), \
+                    mock.patch.object(drivers, "_run", side_effect=[failed, subprocess.TimeoutExpired("status", .5)]) as run:
+                self.assertEqual(driver.status(), "unknown")
+                if elapsed < 3:
+                    self.assertEqual(run.call_args.args[0], ["container", "system", "status"])
+                    self.assertEqual(run.call_args.kwargs["timeout"], .5)
+                else:
+                    self.assertEqual(run.call_count, 1)
+
     def test_a_stopped_service_is_started_with_the_sandbox(self):
         cli = FakeContainerCLI(service=False)
         driver = drivers.AppleDriver(Config({}))

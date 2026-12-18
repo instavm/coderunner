@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
+import time
 import uuid
 from typing import Any, Awaitable, Callable
 
@@ -21,10 +23,20 @@ from .text import clean
 THINK = re.compile(r"<think>.*?</think>\s*", re.S)
 MARK = "QZX7"                               # where the probe's request sits in a rendered prompt
 EFFORTS = ("medium", "high", "low")         # reasoning efforts tried for one that renders like reasoning off
+TOOL_TEMPERATURE = 0.2
 # A server's answer to a request for a model it does not serve (llama.cpp's router, llama-swap, vLLM, Ollama).
 MODEL_MISSING = re.compile(r"model\b.{0,60}\b(not found|does not exist|not exist|unknown|no such|not available|"
                            r"not loaded|not served|invalid)|\b(unknown|invalid|no such) model", re.I | re.S)
 TOOL_CALL_TAG = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+def visible_reply(text: str) -> str:
+    """Some templates prefill the opening reasoning tag and only return the closing one."""
+    text = THINK.sub("", text)
+    before, end, after = text.partition("</think>")
+    if end and "`" not in before and "<think>" not in before:
+        return after.strip()
+    return text.strip()
 
 
 def _loads(text: str) -> Any:
@@ -77,6 +89,33 @@ def parse_text_tool_calls(content: str, tool_names: set[str]) -> tuple[str, list
 
 class LLMError(Exception):
     pass
+
+
+def _suspended_seconds() -> float | None:
+    """On macOS only the first of these two raw clocks advances during sleep."""
+    if sys.platform != "darwin" or not hasattr(time, "CLOCK_UPTIME_RAW"):
+        return None
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW) - time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+async def _await_inference(post, baseline: float, *, poll=2.0, grace=4.0):
+    """Let an already buffered reply win before abandoning a stale connection."""
+    pending = asyncio.create_task(post)
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=poll)
+            if done:
+                return pending.result()
+            current = _suspended_seconds()
+            if current is not None and current - baseline >= 15:
+                done, _ = await asyncio.wait({pending}, timeout=grace)
+                if done:
+                    return pending.result()
+                return None
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 KEEP_MISSES = 3         # restores in a row that the server did not resume from, before slot keeping stops
@@ -169,7 +208,7 @@ class SlotKeeper:
                 self.on = False
 
 
-LLAMA_ONLY = ("id_slot", "cache_prompt", "chat_template_kwargs", "n_probs", "slot_id")
+LLAMA_ONLY = ("id_slot", "cache_prompt", "chat_template_kwargs", "n_probs", "slot_id", "reasoning_budget_tokens")
 
 
 def hosted_payload(payload: dict) -> dict:
@@ -186,11 +225,16 @@ def hosted_payload(payload: dict) -> dict:
 class LLM:
     hosted = False              # a hosted API (OpenAI's), not llama.cpp: see hosted_payload
 
+    @property
+    def read_timeout(self) -> float | None:
+        return self._client.timeout.read
+
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 600):
         self.base_url = base_url.rstrip("/")
         self.model = model
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout, headers=headers, trust_env=False)
+        self._budget_direct: bool | None = None  # None until the runtime demonstrates reasoning in direct mode
         self._always_thinks = False     # the runtime refused a request to answer without reasoning
         # Restarts a local runtime that crashed or got stuck (a GPU out of memory leaves llama.cpp unable to
         # compute until it is restarted); returns whether it is serving again. Set by the daemon.
@@ -276,30 +320,55 @@ class LLM:
         return reply
 
     async def _chat(self, messages: list[dict], tools: list[dict] | None = None,
-                    tool_choice: str | dict | None = None, think: bool | None = None, **options: Any) -> dict:
+                    tool_choice: str | dict | None = None, think: bool | None = None, *,
+                    _retries: list[str] | None = None, **options: Any) -> dict:
+        # Keep recovery evidence local to this call, including capability fallbacks.
+        retries = [] if _retries is None else _retries
         payload: dict[str, Any] = {"model": self.model, "messages": messages, "stream": False, **options}
         quiet = think is False and not self._always_thinks
         if quiet:
             # Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
             payload.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+            # Some local templates emit reasoning even at zero effort. Reserve
+            # space for the actual answer or action within the existing cap.
+            limit = payload.get("max_tokens")
+            if self._budget_direct and not self.hosted and type(limit) is int and limit >= 128:
+                payload.setdefault("reasoning_budget_tokens", limit - min(512, limit // 2))
         elif self.think_kwargs:
             payload["chat_template_kwargs"] = dict(self.think_kwargs)
         if tools:
             payload["tools"] = tools
-            payload["parallel_tool_calls"] = True        # several steps in one reply: llama.cpp parses only one without
+            payload.setdefault("parallel_tool_calls", True)  # Allow single-action callers to opt out.
+            # Keep structured actions independent of a server's creative-writing
+            # defaults. Preserve caller overrides and hosted provider constraints.
+            if not self.hosted and tool_choice != "none":
+                payload.setdefault("temperature", TOOL_TEMPERATURE)
             if tool_choice:
                 payload["tool_choice"] = tool_choice
-        response = await self._post(payload)
+        response = await self._post(payload, retries)
         if response.status_code in (400, 404) and self.rename is not None and MODEL_MISSING.search(response.text):
             name = await self.rename()
             if name and name != self.model:
                 self.model = payload["model"] = name
+                self._budget_direct = None
+                if "reasoning_budget_tokens" not in options:
+                    payload.pop("reasoning_budget_tokens", None)
                 if self.renamed is not None:
                     self.renamed(name)
-                response = await self._post(payload)
+                retries.append("rename")
+                response = await self._post(payload, retries)
+        if (response.status_code in (400, 422) and "reasoning_budget_tokens" in payload
+                and "reasoning_budget_tokens" not in options and "reasoning_budget_tokens" in response.text):
+            # Retry only an explicit option rejection. Keep the model, slot,
+            # direct mode and action contract identical.
+            self._budget_direct = False
+            payload.pop("reasoning_budget_tokens")
+            retries.append("options")
+            response = await self._post(payload, retries)
         if response.status_code == 400 and quiet:
             self._always_thinks = True
-            return await self._chat(messages, tools, tool_choice, **options)
+            retries.append("options")
+            return await self._chat(messages, tools, tool_choice, _retries=retries, **options)
         if response.status_code >= 400:
             raise LLMError(f"Model runtime returned {response.status_code}: {response.text[:500]}")
         data = response.json()
@@ -308,12 +377,24 @@ class LLM:
         content = message.get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        content = THINK.sub("", content)
+        content = visible_reply(content)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls and tools:
             names = {t["function"]["name"] for t in tools}
             content, tool_calls = parse_text_tool_calls(content, names)
+        # Some compatible servers ignore the thinking switch. Keep only the
+        # fact of reasoning, never the private text, for a bounded length retry.
+        reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
+        timings = data.get("timings")
+        if (quiet and reasoning and not self.hosted and self._budget_direct is None
+                and isinstance(timings, dict) and all(type(timings.get(k)) is int
+                                                      for k in ("prompt_n", "predicted_n", "cache_n"))):
+            self._budget_direct = True
         return {"content": content.strip(), "tool_calls": tool_calls, "usage": data.get("usage", {}),
+                **({"inference_retries": retries} if retries else {}),
+                **({"reasoning_used": True} if reasoning else {}),
+                **({"reasoning_budget": payload["reasoning_budget_tokens"]}
+                   if not self.hosted and "reasoning_budget_tokens" in payload else {}),
                 "timings": data.get("timings", {}), "finish_reason": choice.get("finish_reason")}
 
     async def ask(self, system: str, turns: list[dict], max_tokens: int = 16, slot: int | None = None,
@@ -336,34 +417,47 @@ class LLM:
         content = message.get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
-        return THINK.sub("", content).strip()
+        return visible_reply(content)
 
-    async def _post(self, payload: dict) -> httpx.Response:
+    async def _post(self, payload: dict, retries: list[str]) -> httpx.Response:
         """One request; when the runtime is down or failing, it is restarted once and the request retried, so
         a long task keeps its progress."""
         for attempt in (1, 2):
             try:
-                response = await self._send(payload)
+                response = await self._send(payload, retries)
             except httpx.HTTPError as exc:
                 if attempt == 1 and self.recover is not None and await self.recover():
+                    retries.append("timeout" if isinstance(exc, httpx.TimeoutException) else "transport")
                     continue
                 raise LLMError(f"Model runtime at {self.base_url} is unreachable: {type(exc).__name__} {exc}".strip()) from exc
             if response.status_code >= 500 and attempt == 1 and self.recover is not None and await self.recover():
+                retries.append("server")
                 continue
             return response
         return response
 
-    async def _send(self, payload: dict) -> httpx.Response:
+    async def _send(self, payload: dict, retries: list[str]) -> httpx.Response:
         payload = clean(payload)            # half an emoji cut from a page cannot be encoded: core/text.py
         if self.hosted:
             payload = hosted_payload(payload)
+        # Only repeat an unanswered, non-streaming inference request. Neither
+        # a hosted call nor any tool execution belongs in this recovery path.
+        baseline = None if self.hosted or payload.get("stream") else _suspended_seconds()
         try:
-            return await self._client.post("/chat/completions", json=payload)
+            post = self._client.post("/chat/completions", json=payload)
+            if baseline is None:
+                return await post
+            response = await _await_inference(post, baseline)
+            if response is not None:
+                return response
         except httpx.RemoteProtocolError:
             # llama.cpp's server closes a connection left idle for 5 s, and a request sent on it as it closes
             # comes back "disconnected without sending a response" (2 of 10 reuses after 4.9-5.0 s idle): a
             # browser driver's step lands there often. The server is fine; a new connection carries it.
-            return await self._client.post("/chat/completions", json=payload)
+            retries.append("disconnect")
+        else:
+            retries.append("wake")
+        return await self._client.post("/chat/completions", json=payload)
 
     async def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         body = {"model": model or self.model, "input": texts}

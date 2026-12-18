@@ -64,10 +64,10 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
     def answer(self, name: str, site: sites.Sites) -> str:
         day = sample.target_day(site.today).isoformat()
         cheap, evening = sites.cheapest("BLR", "DEL", day), sites.evening("BLR", "DEL", day)
-        fares = "; ".join(f"{f['airline']} {f['price']}" for f in cheap)
+        fares = "; ".join(f"{f['airline']} at {sites.clock(f['depart'])} ₹{f['price']}" for f in cheap)
         papers = "Covered until 14 March 2030. Service: 1800 555 0199."
-        library = "It closes at 14:00 on Sundays and a DVD is ₹15 a day late."
-        late = f"{evening['airline']} {evening['number']} at ₹{evening['price']}"
+        library = f"It closes at {site.sunday_close} on Sundays and a DVD is ₹{site.dvd_fee} a day late."
+        late = f"{evening['airline']} {evening['number']} at {sites.clock(evening['depart'])} for ₹{evening['price']}"
         return {"answer": "391", "picture": "The total is Rs 1,280.", "document": "It ends on 28 February 2027; two months' notice.",
                 "video": "He comes on Thursday at 4:30; the visit costs 600 rupees.", "code": "May was highest; 299,600 in all.",
                 "files": papers, "website": library, "flights": fares, "driver": fares, "booking": f"{cheap[0]['number']} at ₹{cheap[0]['price']}",
@@ -145,9 +145,21 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.seen.append((name, origin, [line.split(" (")[0][2:] for line in text.splitlines() if line.startswith("- ")],
                           list(self.svc.config.get("browser.allow"))))
         site = self.site
+        if name in ("files", "appliance", "errands"):
+            for doc in (sites.INVOICE, sites.WARRANTY):
+                path = pathlib.Path(self.svc.files.roots[-1]) / doc
+                events({"type": "document_read", "path": str(path), "revision": check_module.sample.revision(path),
+                        "start_line": 1, "end_line": len(sites.DOCUMENTS[doc].splitlines())})
+        if name in ("website", "errands"):
+            site.visits.extend(["/library/visit", "/library/borrowing"])
+        if name in ("flights", "booking", "errands", "driver"):
+            day = sample.target_day(site.today)
+            shown = sites.cheapest("BLR", "DEL", day.isoformat()) + [sites.evening("BLR", "DEL", day.isoformat())]
+            site.flight_quotes[("BLR", "DEL", day, 1)] = {(f["number"], f["price"]) for f in shown}
         if name in ("code", "video", "driver"):
-            events({"type": "tool", "name": {"code": "run_python", "video": "file_listen", "driver": "browser_task"}[name],
-                    "arguments": {}})
+            tool = {"code": "run_python", "video": "file_listen", "driver": "browser_task"}[name]
+            events({"type": "tool", "id": "call", "name": tool, "arguments": {}})
+            events({"type": "tool_done", "id": "call", "name": tool, "ok": True})
         if name == "booking":
             best = sites.cheapest("BLR", "DEL", sample.target_day(site.today).isoformat())[0]
             site.visits.append(f"/flights/checkout?flight={best['number'].replace(' ', '')}")
@@ -167,6 +179,84 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.job.start(names, long=long), "")
             await self.job._job
         return self.job.public()
+
+    async def test_correct_answers_without_the_requested_lookups_fail(self):
+        async def guess(channel, chat_id, text, **kwargs):
+            return self.answer(chat_id.split("-")[1], self.site)
+        self.daemon.handle_message = guess
+        report = await self.run_check(["files", "website", "flights", "errands"])
+        self.assertEqual([t["state"] for t in report["tasks"]], ["failed"] * 4)
+
+    async def test_a_previous_search_cannot_supply_the_next_tasks_fares(self):
+        async def once(channel, chat_id, text, **kwargs):
+            if "-booking-" in chat_id:
+                self.site.visits.append("/flights/checkout?flight=" + sites.cheapest(
+                    "BLR", "DEL", sample.target_day(self.site.today).isoformat())[0]["number"].replace(" ", ""))
+                return self.answer("booking", self.site)
+            return await self.handle(channel, chat_id, text, **kwargs)
+        self.daemon.handle_message = once
+        report = await self.run_check(["flights", "booking"])
+        self.assertEqual([t["state"] for t in report["tasks"]], ["passed", "failed"])
+        self.assertIn("did not open results", report["tasks"][1]["why"])
+
+    async def test_required_tool_needs_a_matching_successful_completion(self):
+        task = next(c for c in check_module.CHECKS if c.name == "code")
+        for case in ("unfinished", "failed", "wrong id", "wrong tool", "no status", "retry"):
+            with self.subTest(case=case):
+                conversation = "check:" + case
+                def record(kind, call_id, name="run_python", conversation=conversation, **kwargs):
+                    self.daemon.tasks.bus.publish(dict(conversation=conversation, type=kind,
+                                                       name=name, id=call_id, **kwargs))
+                record("tool", "one")
+                if case != "unfinished":
+                    record("tool_done", "other" if case == "wrong id" else "one",
+                           "run_shell" if case == "wrong tool" else "run_python",
+                           **({} if case == "no status" else {"ok": case not in ("failed", "retry")}))
+                if case == "retry":
+                    record("tool", "two")
+                    record("tool_done", "two", ok=True)
+                state, _, _ = await self.job._grade(task, check_module.Run(None, []),
+                                                    "May was highest. Total 299,600.", "done", 0, conversation)
+                self.assertEqual(state, "passed" if case == "retry" else "failed")
+
+    async def test_incomplete_final_answer_cannot_pass_even_after_a_long_trace(self):
+        async def incomplete(channel, chat_id, text, events, **kwargs):
+            for _ in range(2001):
+                events({"type": "note", "text": "Reading"})
+            events.incomplete = True
+            return "391"
+        self.daemon.handle_message = incomplete
+        report = await self.run_check(["answer"])
+        self.assertFalse(report["result"]["ok"])
+        self.assertIn("incomplete", report["tasks"][0]["why"])
+
+    async def test_a_grader_crash_does_not_leave_a_green_partial_run(self):
+        original = self.job._one
+        async def grade(check, row, run):
+            if check.name == "document":
+                raise RuntimeError("fixture reader stopped")
+            await original(check, row, run)
+        with mock.patch.object(self.job, "_one", grade):
+            report = await self.run_check(["answer", "document"])
+        self.assertFalse(report["result"]["ok"])
+        self.assertEqual(report["result"]["passed"], 1)
+        self.assertEqual(report["tasks"][1]["state"], "invalid")
+        self.assertIn("fixture reader stopped", report["tasks"][1]["why"])
+
+    def test_exact_values_only_in_quick_checks(self):
+        for grade, bad, good in (
+            (check_module.check_answer, "1391", "391"),
+            (check_module.check_picture, "Total ₹12.80", "Total ₹1,280.00"),
+            (check_module.check_picture, "Total ₹1,280.50", "Total 1 280"),
+            (check_module.check_picture, "Total -₹1,280", "Total ₹1,280"),
+            (check_module.check_code, "May, 2,996,000", "May, 2,99,600"),
+            (check_module.check_video, "Thursday, ₹600.45", "Thursday, ₹600"),
+            (check_module.check_video, "Thursday, six hundred fifty", "Thursday, six hundred rupees"),
+            (check_module.check_document, "28 February 2037, two months", "28 February 2027, two months"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(grade(bad, None)[0])
+                self.assertTrue(grade(good, None)[0])
 
     async def test_the_quick_checks_run_as_tasks_of_the_app_and_each_answer_is_checked(self):
         shown = await self.run_check()
@@ -205,7 +295,8 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         shown = await self.run_check()
         states = {t["name"]: (t["state"], t["why"]) for t in shown["tasks"]}
         self.assertEqual(states["document"], ("failed", "missing the end date and the notice period"))
-        self.assertEqual(states["website"], ("failed", "missing Sunday closing time 14:00, DVD fee ₹15"))
+        site = sites.Sites()
+        self.assertEqual(states["website"], ("failed", f"missing Sunday closing time {site.sunday_close}, DVD fee ₹{site.dvd_fee}"))
         self.assertEqual(states["code"], ("failed", "answered without using run_python"))
         self.assertEqual((shown["state"], shown["result"]["passed"], shown["result"]["ran"]), ("failed", 4, 7))
 
@@ -222,7 +313,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
             "code": ("skipped", "the sandbox is not running"), "website": ("skipped", "no browser is set up"),
             "files": ("skipped", "the test documents were not searchable after 0 minutes (the index is busy)")})
         self.assertEqual((shown["result"]["passed"], shown["result"]["ran"], shown["result"]["skipped"], shown["result"]["ok"]),
-                         (2, 2, 5, True))
+                         (2, 2, 5, False))
 
     async def test_the_long_ones_are_asked_for_and_a_booking_must_stop_before_payment(self):
         shown = await self.run_check(long=True)
@@ -244,7 +335,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         shown = await self.run_check(["booking", "errands"])
         self.assertEqual([(t["name"], t["state"], t["why"]) for t in shown["tasks"]],
                          [("booking", "failed", "went on to the payment page"),
-                          ("errands", "failed", "2 of 3 errands: missing the evening flight")])
+                          ("errands", "failed", "2 of 3 errands · the evening flight (went on to payment)")])
 
     async def test_approvals_of_its_own_tasks_are_answered_and_a_step_that_pays_is_refused(self):
         asked = {}
@@ -280,9 +371,11 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.svc.config.set("models.chat", "")
         self.assertEqual(self.job.start(), "No model is set up yet.")
         self.svc.config.set("models.chat", "coderunner-test")
+        self.site = sites.Sites()
         self.assertEqual(self.job.start(["answer"]), "")
         self.assertEqual(self.job.start(["answer"]), "A check is already running.")
         await self.job._job
+        self.assertEqual(self.job.public()["tasks"][0]["state"], "passed")
 
     async def test_the_owner_starts_and_follows_a_check_over_the_api(self):
         self.svc.registry = build_registry(self.svc)
@@ -403,7 +496,7 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grade("https://news.example/ramen-ranking", "https://news.example/ramen-ranking/page-2",
                                visited=two)[0], "passed")
         # A page that redirected: the browser and the reader each keep the address asked for and where it landed.
-        moved = [{"type": "activity", "event": "browser.open", "url": "http://old.example/ramen",
+        moved = [{"type": "activity", "event": "browser.open", "ok": True, "url": "http://old.example/ramen",
                   "page": "https://ramen.example/osaka/best"},
                  {"type": "web_read", "url": "https://www.guide.example/osaka/ramen/", "asked": "http://guide.example/r"}]
         self.assertEqual(grade("http://old.example/ramen", "https://guide.example/r", events=moved)[0], "passed")
@@ -826,7 +919,7 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         answer = "The Raspberry Pi 5 uses the Broadcom BCM2712, four Cortex-A76 cores at 2.4 GHz: https://www.raspberrypi.com/products/raspberry-pi-5/"
 
         async def handle(channel, chat_id, text, origin="", events=None, task="", images=None):
-            events({"type": "activity", "event": "browser.open", "url": "https://www.raspberrypi.com/products/raspberry-pi-5/"})
+            events({"type": "activity", "event": "browser.open", "ok": True, "url": "https://www.raspberrypi.com/products/raspberry-pi-5/"})
             return answer
         daemon.handle_message = handle
         job = check_module.CheckJob(daemon)
@@ -854,7 +947,7 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
         whole = f"The Raspberry Pi 5 uses the Broadcom BCM2712, four Cortex-A76 cores at 2.4 GHz: {page}"
 
         async def handle(channel, chat_id, text, origin="", events=None, task="", images=None):
-            events({"type": "activity", "event": "browser.open", "url": page})
+            events({"type": "activity", "event": "browser.open", "ok": True, "url": page})
             if "pi5chip" in chat_id:
                 events({"type": "interim", "text": so_far})
                 await asyncio.sleep(0.45)           # past its 0.3 s limit, before the hard stop at 0.6 s
@@ -909,7 +1002,7 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
                 except asyncio.CancelledError:
                     await asyncio.sleep(2)          # lets go of its slot only a little after being stopped
                     raise
-            events({"type": "activity", "event": "browser.open", "url": "https://www.raspberrypi.com/products/raspberry-pi-5/"})
+            events({"type": "activity", "event": "browser.open", "ok": True, "url": "https://www.raspberrypi.com/products/raspberry-pi-5/"})
             return answer
         daemon.handle_message = handle
         job = check_module.CheckJob(daemon)
@@ -945,7 +1038,8 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
                          "Taj Holiday Village, rated 8.9, ₹18,200/night"]
             ctx.found.append("Labourdonnais Waterfront at ~₹26,344/night")
             await asyncio.sleep(60)
-        agent = Agent(svc, None, None)
+        from coderunner.agent.tools import ToolRegistry
+        agent = Agent(svc, None, ToolRegistry(svc, []))
         agent._run = working
 
         async def handle(channel, chat_id, text, origin="", events=None, task="", images=None):
@@ -1006,8 +1100,8 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
             token = current_run.set(SimpleNamespace(conversation=f"{channel}:{chat_id}", events=events, content_tainted=False,
                                                     private_sources=set(), shared=set()))
             try:
-                events({"type": "activity", "event": "browser.open", "url": "https://www.amazon.in/s?k=ssd"})
-                events({"type": "activity", "event": "browser.click", "label": 'button "Add to Cart"'})
+                events({"type": "activity", "event": "browser.open", "ok": True, "url": "https://www.amazon.in/s?k=ssd"})
+                events({"type": "activity", "event": "browser.click", "ok": True, "label": 'button "Add to Cart"'})
                 seen["buy"] = await svc.policy.check(Action("browser.sensitive", "amazon.in", 'Click button "Proceed to Buy"'),
                                                      origin="agent", wait=2)
                 seen["share"] = await svc.policy.check(Action("data.share", "amazon.in", "Use what it read on amazon.in"),

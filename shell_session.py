@@ -63,7 +63,12 @@ def _descendants(pid: int) -> list[int]:
     return found[::-1]
 
 
-def _stop(pids: list[int], grace: float = 2.0) -> None:
+def _stop(pids: list[int], grace: float = 2.0, *, managed: int | None = None) -> None:
+    def still_running(pid):
+        # asyncio owns waitpid for the persistent shell. Reaping it here can
+        # leave its child watcher and the session reset waiting indefinitely.
+        return _alive(pid, reap=pid != managed)
+
     for sig in (signal.SIGTERM, signal.SIGKILL):
         alive = []
         for pid in pids:
@@ -75,17 +80,19 @@ def _stop(pids: list[int], grace: float = 2.0) -> None:
         if not alive or sig == signal.SIGKILL:
             return
         deadline = time.monotonic() + grace
-        while time.monotonic() < deadline and any(_alive(pid) for pid in alive):
+        while time.monotonic() < deadline and any(still_running(pid) for pid in alive):
             time.sleep(0.05)
-        pids = [pid for pid in alive if _alive(pid)]
+        pids = [pid for pid in alive if still_running(pid)]
 
 
-def _alive(pid: int) -> bool:
+def _alive(pid: int, *, reap: bool = True) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
+        return True
+    if not reap:
         return True
     try:                                        # a finished child not yet reaped is not running
         done, _ = os.waitpid(pid, os.WNOHANG)
@@ -209,8 +216,11 @@ class Shell:
 
     async def close(self) -> None:
         if self.running and self.proc is not None:
-            await asyncio.to_thread(_stop, [*_descendants(self.proc.pid), self.proc.pid])
-            await self.proc.wait()
+            proc = self.proc
+            children = await asyncio.to_thread(_descendants, proc.pid)
+            if proc.returncode is None:
+                await asyncio.to_thread(_stop, [*children, proc.pid], managed=proc.pid)
+            await proc.wait()
 
 
 class Shells:

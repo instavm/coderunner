@@ -25,6 +25,7 @@ import hashlib
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta, tzinfo
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
@@ -165,6 +166,14 @@ def _zone(name: str | None) -> tzinfo:
 
 
 class Scheduler:
+    @staticmethod
+    def checked_reply(row: dict, reply: str, *, incomplete: bool, in_app: bool = False) -> str:
+        """Incomplete watches must reach _run as failures, never as new observations."""
+        if row.get("on_change") and incomplete:
+            detail = "; see the task for details" if in_app else ""
+            raise RuntimeError("could not verify the latest observation" + detail)
+        return reply
+
     def __init__(self, store, audit, run_task: RunTask, deliver: Deliver, tz: str | None = None,
                  run_timeout: float | None = 900):
         self.store = store
@@ -333,15 +342,30 @@ class Scheduler:
 
     @staticmethod
     def _reply_digest(text: str) -> str:
-        """Stable normalized digest for diff-aware on_change routines (ignores whitespace/case/clock jitter)."""
-        norm = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|utc|ist|pst|est)?\b", "", text.lower())
-        norm = " ".join(re.findall(r"[a-z0-9₹$€£¥.%+-]+", norm))
+        """Ignore observation timestamps while preserving event times and multilingual replies."""
+        norm = unicodedata.normalize("NFC", text).casefold()
+        clock = r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|utc|ist|pst|est))?\b"
+        norm = re.sub(r"\b(?:last )?checked (?:at )?" + clock, "", norm)
+        # A trailing price observation, e.g. '€329 at 10:00'. Keep 'departure at 10:00'.
+        norm = re.sub(r"([₹$€£¥]\s*[\d.,]+ at )" + clock + r"(?=\s*[.!]?\s*$)", r"\1", norm)
+        norm = " ".join(norm.replace("**", "").replace("`", "").split())
+        # Compare exact, standalone currency values without floating point.
+        # Do not collapse symbols into codes, exchange currencies, or remove
+        # qualifications such as a billing period or a conditional discount.
+        unit = r"(?:usd|gbp|eur|inr|cad|aud|nzd|jpy|chf|[$€£¥₹])"
+        value = r"(?:0|[1-9]\d{0,16})(?:\.\d{1,2})?"
+        if price := re.fullmatch(rf"({unit})\s*({value})|({value})\s*({unit})", norm):
+            whole, _, fraction = (price[2] or price[3]).partition(".")
+            norm = f"{price[1] or price[4]} {whole}.{fraction.ljust(2, '0')}"
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
 
     async def _run(self, row: dict, started: float) -> None:
         clock, stage = time.monotonic(), "run"
         digest = str(row.get("last_digest") or "")
         saved_reply = str(row.get("last_reply") or "")
+        # A complete stored reply can be compared across normalization upgrades.
+        if digest and saved_reply and len(saved_reply) < 1200:
+            digest = self._reply_digest(saved_reply)
         try:
             text = await asyncio.wait_for(self.run_task(row), self.run_timeout)
             text = "" if text is None else str(text)

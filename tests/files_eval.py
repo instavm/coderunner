@@ -1,9 +1,9 @@
 """Search quality on a generated folder, with the real embedding model: python tests/files_eval.py
 
 Builds notes, data, PDFs, screenshots, a picture and a spoken memo among distractor notes, indexes them
-through Ollama, and asks natural-language questions whose answer is known. Prints the share answered
+through a local Ollama-compatible embedding API, and asks natural-language questions whose answer is known. Prints the share answered
 first (R@1) and in the top three (R@3), the mean reciprocal rank, and warm search latency, so a change
-to ranking can be measured before it lands. Needs Ollama with the embedding model, ffmpeg, and on macOS
+to ranking can be measured before it lands. Needs the local embedding model, ffmpeg, and on macOS
 `say` and the Swift compiler for the spoken memo and the screenshots.
 """
 
@@ -67,6 +67,9 @@ VERBS = ["Thoughts on", "Reminder about", "Draft notes for", "Questions about", 
 
 def build(folder: pathlib.Path) -> None:
     from test_files import make_pdf
+    missing = [name for name in ("sips", "ffmpeg", "say") if not shutil.which(name)]
+    if missing:
+        raise RuntimeError("Missing fixture tools: " + ", ".join(missing))
     for name, text in NOTES.items():
         (folder / name).write_text(text)
     rng = random.Random(3)
@@ -81,17 +84,23 @@ def build(folder: pathlib.Path) -> None:
     for name, text in SCREENSHOTS.items():
         source = folder / f".{name}.pdf"
         source.write_bytes(make_pdf([text]))
-        subprocess.run(["sips", "-s", "format", "png", str(source), "--out", str(folder / name)], capture_output=True)
+        subprocess.run(["sips", "-s", "format", "png", str(source), "--out", str(folder / name)],
+                       capture_output=True, check=True, timeout=30)
         source.unlink()
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=256x256", "-frames:v",
-                    "1", str(folder / "red.png")], check=True)
-    if shutil.which("say"):
-        subprocess.run(["say", "-o", str(folder / "voice-memo.aiff"),
-                        "Remember to call the plumber about the kitchen sink leak tomorrow morning."], check=True)
+                    "1", str(folder / "red.png")], check=True, timeout=30)
+    subprocess.run(["say", "-o", str(folder / "voice-memo.aiff"),
+                    "Remember to call the plumber about the kitchen sink leak tomorrow morning."], check=True, timeout=60)
+    if any(not (folder / name).is_file() or not (folder / name).stat().st_size for _, name in QUERIES):
+        raise RuntimeError("Missing or empty search fixtures")
 
 
-async def main() -> None:
-    tmp = pathlib.Path(tempfile.mkdtemp())
+async def main() -> int:
+    with tempfile.TemporaryDirectory() as tmp:
+        return await evaluate(pathlib.Path(tmp))
+
+
+async def evaluate(tmp: pathlib.Path) -> int:
     os.environ["CODERUNNER_HOME"] = str(tmp / "crhome")
     from coderunner.core.audit import AuditLog
     from coderunner.core.config import Config
@@ -99,22 +108,74 @@ async def main() -> None:
     from coderunner.core.store import Store
     folder = tmp / "Eval"
     folder.mkdir()
-    build(folder)
-    config = Config({"files": {"roots": [str(folder)]}}, path=tmp / "config.json")
+    try:
+        build(folder)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"Fixture setup failed. {exc}. No retrieval score.", file=sys.stderr)
+        return 2
+    # This finite, explicitly invoked test owns its synthetic files. Background
+    # indexing in the app must still respect the owner's power preferences.
+    config = Config({"files": {"roots": [str(folder)], "media_on_battery": True}},
+                    path=tmp / "config.json")
     embedder = Embedder(os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434"),
                         os.environ.get("EMBEDDING_MODEL", "embeddinggemma-2"))
-    index = FileIndex(config, Store(":memory:"), AuditLog(tmp / "audit.jsonl"), embedder)
+    store = Store(":memory:")
+    index = FileIndex(config, store, AuditLog(tmp / "audit.jsonl"), embedder)
+    try:
+        return await measure(index, expected_files=len(list(folder.iterdir())))
+    finally:
+        await index.media.close()
+        await embedder.aclose()
+        store.close()
+
+
+def missing_media(store):
+    """A filename hit must not hide a missing OCR, image or audio extraction."""
+    rows = store.query("SELECT path, modality, text FROM file_chunks WHERE modality IN ('text', 'audio', 'image')")
+    present = {(pathlib.Path(row["path"]).name, row["modality"]) for row in rows
+               if row["modality"] != "text" or row["text"].strip()}
+    required = {(name, "text") for name in SCREENSHOTS}
+    required.update((name, "image") for name in [*SCREENSHOTS, "red.png"])
+    required.add(("voice-memo.aiff", "audio"))
+    return sorted(required - present)
+
+
+async def measure(index, *, expected_files=None) -> int:
     start = time.monotonic()
-    while (await index.index_once(500))["more"]:
-        pass
+    failed = 0
+    while True:
+        batch = await index.index_once(500)
+        failed += batch.get("failed", 0)
+        if not batch["more"]:
+            break
     indexed = time.monotonic() - start
+    status = index.status()
+    if failed or status.get("waiting_for_power") or status.get("queued"):
+        print(f"Incomplete index. {failed} failed, {status.get('waiting_for_power', 0)} waiting for power, "
+              f"{status.get('queued', 0)} queued. No retrieval score.", file=sys.stderr)
+        return 2
+    if not status["chunks"]:
+        print("No documents were indexed. Check the embedding service and model before scoring.", file=sys.stderr)
+        return 2
+    if expected_files is not None:
+        count = sum(group["files"] for group in status["by_kind"].values())
+        if count != expected_files:
+            print(f"Indexed {count} of {expected_files} fixtures. No retrieval score.", file=sys.stderr)
+            return 2
+        if missing := missing_media(index.store):
+            print(f"Missing indexed media {missing}. No retrieval score.", file=sys.stderr)
+            return 2
     ranks, latency = [], []
+    initial = index.searcher.semantic_fallbacks
     for query, expected in QUERIES:
         await index.search(query)                       # the query vector is computed once, then cached
         index.searcher.embedder._queries.clear()
         began = time.monotonic()
         found = await index.search(query)
         latency.append(time.monotonic() - began)
+        if index.searcher.semantic_fallbacks != initial:
+            print("Semantic search fell back to keywords. No retrieval score.", file=sys.stderr)
+            return 2
         names = [pathlib.Path(r["path"]).name for r in found]
         rank = names.index(expected) + 1 if expected in names else None
         ranks.append(rank)
@@ -127,10 +188,8 @@ async def main() -> None:
     print(f"R@1 {hits1:.2f}  R@3 {hits3:.2f}  MRR {mrr:.2f}  | {len(QUERIES)} queries, "
           f"{index.status()['chunks']} pieces indexed in {indexed:.1f}s | search p50 "
           f"{statistics.median(latency) * 1000:.0f} ms, max {latency[-1] * 1000:.0f} ms")
-    await index.media.close()
-    await embedder.aclose()
-    shutil.rmtree(tmp, ignore_errors=True)
+    return int(any(rank != 1 for rank in ranks))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

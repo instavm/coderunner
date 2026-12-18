@@ -15,6 +15,7 @@ from coderunner import appshell
 from coderunner.server import tasks as tasks_module
 from coderunner.server.gateway import admin_app
 from fakes import Svc, mac_memory
+from test_gateway import ADMIN, FakeDaemon
 
 _this_mac = mac_memory(18)          # the slot counts here are an 18 GB Mac's, whatever machine runs the tests
 
@@ -25,7 +26,7 @@ def setUpModule():
 
 def tearDownModule():
     _this_mac.stop()
-from test_gateway import ADMIN, FakeDaemon
+
 
 WEB = pathlib.Path(__file__).resolve().parent.parent / "coderunner" / "server" / "web" / "app"
 
@@ -50,6 +51,21 @@ class TrayListTests(unittest.IsolatedAsyncioTestCase):
         self.svc.store.execute("INSERT INTO tasks(id, conversation, prompt, status, reply, created, finished) "
                                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                                (f"t-{conversation}", conversation, f"ask {conversation}", status, reply, created, finished))
+
+    async def test_tray_destination_omits_credentials_and_server_paths(self):
+        self.svc.remote = {"provider": "openai", "hosted": True, "host": "user@api.openai.com",
+                           "api_key": "secret", "base_url": "https://api.openai.com/private"}
+        self.assertEqual(self.tasks.tray()["destination"], {"provider": "openai", "hosted": True,
+                                                             "host": "api.openai.com"})
+
+    async def test_partial_is_distinct_from_done_and_failed_in_history_and_tray(self):
+        self.add("app:partial", "done", 10, 11, "Still missing shipping.")
+        self.add("app:other", "done", 9, 10, "Complete.")
+        self.bus.publish({"task": "t-app:partial", "conversation": "app:partial", "type": "done", "incomplete": True})
+        self.bus.publish({"task": "t-app:partial", "conversation": "app:partial", "type": "files", "files": []})
+        for rows in (self.tasks.conversations(), self.tasks.tray()["threads"]):
+            self.assertTrue(rows[0]["incomplete"])
+            self.assertFalse(rows[1].get("incomplete"))
 
     async def test_needs_you_first_then_running_then_recent_each_with_its_line(self):
         self.add("app:old", "done", 10, 20, "An old answer " + "word " * 60)
@@ -176,6 +192,16 @@ class TrayShellTests(unittest.TestCase):
         self.assertIn(':root[data-theme="dark"]', style)
         self.assertIn("prefers-color-scheme: dark", style)
 
+    def test_workspace_always_starts_visible_after_browser_state_is_initialized(self):
+        page = (WEB / "app.js").read_text()
+        self.assertNotIn("savedPanes().computer", page)
+        self.assertNotIn("no-computer", page)
+        self.assertNotIn("coderunner.computerView", page)
+        restore = page.index("\nfitPanes();")
+        self.assertLess(page.index("const browserState ="), restore)
+        self.assertLess(page.index("const NAV_ICONS ="), restore)
+        self.assertLess(restore, page.index("\nstartBrowser();"))
+
     def test_the_main_page_opens_a_thread_by_id_and_leaves_notifications_to_the_shell(self):
         page = (WEB / "app.js").read_text()
         self.assertIn("window.coderunnerShell?.onShowThread?.((id) => openById(id));", page)
@@ -183,14 +209,15 @@ class TrayShellTests(unittest.TestCase):
         self.assertIn('window.coderunnerShell?.threadOpen?.(id || "");', page)
         self.assertIn("if (window.coderunnerShell?.notifies || document.hasFocus()", page)
         self.assertIn('note.on("click", () => { notes.delete(note); showMain(conversation); });', self.main)
-        self.assertIn("`${ORIGIN}/app/` + (win.pending ? `#${win.pending}` : \"\")", self.main)
+        self.assertIn("const target = win.pending;", self.main)
+        self.assertIn("`${ORIGIN}/app/` + (target ? `#${target}` : \"\")", self.main)
         self.assertIn('computer ? "computer=expanded" : conversation ? `c=${encodeURIComponent(conversation)}` : ""', self.main)
         # The popover's expand button: the computer as large as the window, on its screen.
         self.assertIn('location.hash === "#computer=expanded"', page)
         self.assertIn("window.coderunnerShell?.onShowComputer?.(() => expandComputer());", page)
         expand = page[page.index("function expandComputer()"):]
         expand = expand[:expand.index("\n}\n")]
-        for step in ("showComputer(true);", 'setView("screen", false);', "setExpanded(true);"):
+        for step in ('setView("screen");', "setExpanded(true);"):
             self.assertIn(step, expand)
 
     def test_the_popover_shows_the_computer_live_only_while_it_is_busy_and_seen(self):

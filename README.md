@@ -11,7 +11,11 @@ CodeRunner runs on your own computer. It picks a local model that suits your mac
 
 The sandbox also serves your own agents: Claude Code, Codex and others can run code in it over MCP.
 
-Models run on your machine. What leaves it is what the assistant looks up on the web for a task. A remote model or a chat channel gets data only after you turn it on.
+Model inference and file indexing run locally by default. Web requests, connected services and code with network access can still send data off the machine. If you choose a remote model, it can receive your messages, file excerpts and tool results. Check **Privacy & Safety** in Settings to see the current destination and enabled connections.
+
+![CodeRunner on Mac, with a new task beside the sandbox and activity pane](docs/images/new-task-mac.png)
+
+*Mac app preview with sample tasks. [Research in a live sandbox](docs/images/workspace-overview.png) shows the earlier interface.*
 
 ![CodeRunner opening NHK World Japan, reading its top three stories and answering with a summary and link for each (4x speed)](docs/images/demo-nhk-world.gif)
 
@@ -42,13 +46,35 @@ git clone https://github.com/instavm/coderunner.git && cd coderunner
 ./install.sh            # add --build to build the sandbox image locally
 ```
 
-The installer sets up the sandbox VM and the `coderunner` command, then opens the app. The app shows the model it chose for this machine and what it will download. Choose **Download and set up**.
+The installer sets up the sandbox VM and the `coderunner` command, then opens the app. CodeRunner picks a local setup for this machine and shows the download size. You can review the details in **Advanced model settings**. Choose **Download and set up**.
 
 - The installer asks for your admin password once, to install Apple's container tool.
 - You do not need a model runtime. Setup fetches its own `llama.cpp`: on a Mac with a Core ML embedding model, on Linux the build for your NVIDIA card (CUDA with driver 570 or later, Vulkan with an older one). To use Ollama instead, pass `--runtime ollama`.
 - `coderunner app` opens the app again later.
 - To set up in the terminal instead, pass `--terminal-setup` (the default over SSH and on Linux without a display) or run `coderunner setup`.
 - If `coderunner` is not found, add `~/.local/bin` to your PATH.
+
+### Try a first task
+
+1. Choose **Try a sample invoice** on the home screen. Review the attached example and the question, then send it. The expected balance is $200 ($240 + $60 − $100), due April 21, 2026.
+2. Open **Files & Search** in Settings to share a folder or index a Mac app. Indexing an app grants read access for search. You can manage its action tools separately in **Apps & Access**.
+3. Press **⌘K** or **Ctrl+K** and type at least two characters. Filter by type, select two results and choose **Ask about selected**. Review the draft before sending it. The draft contains references, and the assistant can read those sources when it works on the task.
+
+**Auto** follows your model settings. **Quick** limits the task to eight working turns before wrapping up. **Thorough** requests reasoning throughout, where supported. The choice applies to one task. You can also ask for an answer early. A **Partial result** can be continued from the thread.
+
+**Files only** limits a local task to search and document reading. The sample invoice and selections of text documents use this mode by default when the composer is empty. Check the source chips below the answer to see which documents returned text. If the model can’t read a selected file, it reports a partial result. Turn the mode off for web research or actions.
+
+When you share a scan or photo, CodeRunner can recognize text on your Mac and give its sandbox just the extracted text for processing. Text recognition follows your file settings. A remote model can still receive text through other tools, such as when you ask it to read the document.
+
+Switching tasks keeps unsent text, file selections and task settings separate for as long as the window stays open. Uploads are stored locally when attached. Closing the window clears the draft, but an uploaded copy may remain on disk.
+
+If a task falls short, use **Finish remaining steps** or **Try again**. **Edit request** brings the original prompt, files and task settings back to the composer for review. It leaves any unsent draft in place. Remove or replace an unavailable attachment before sending.
+
+With a saved remote model, **Review remote retry** lets you edit the request and see the destination. **Send once** starts a new conversation on that model. Pages, files and other tool results used during the retry can leave your computer. Files only tasks stay local.
+
+The desktop app adds optional timers to clear recipe steps such as “Soak the rice for 20 minutes.” A timer starts only when clicked. Keep CodeRunner running. Quitting clears timers, and sleep can delay notifications. Use **View code** on a complete code block to inspect, copy or save it as plain text.
+
+Open **Task details** below an answer to review recorded activity. Find files saved in the assistant’s outputs folder under **Outputs**. In **Routines**, choose a template and use **Try once** to review a draft before you schedule anything.
 
 ### File search only (for Claude Code, Codex or Claude Desktop)
 
@@ -66,11 +92,11 @@ The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderu
 
 ## What it does
 
-**Tasks.** You ask in the app. The assistant plans, browses and runs code on its own computer, a Linux VM with a desktop and Chrome. The app shows that screen live and you can take control at any point. You can attach files, dictate, and schedule a task to repeat.
+**Tasks.** You ask in the app. The assistant plans, browses and runs code on its own computer, a Linux VM with a desktop and Chrome. The Mac app keeps the workspace beside your chat. It opens on the sandbox desktop and follows browser, code and terminal activity. Pick a tab to stay on it, then choose **Follow task** to resume automatic switching. You can take control of a connected desktop. You can attach files, dictate, and schedule a task to repeat.
 
-![The CodeRunner app: a research task on the left, the assistant's screen on the right](docs/images/workspace-overview.png)
+**A model chosen for your hardware.** Setup reads the chip and memory, picks a model that fits, downloads it, and checks tool calls and vision before using it. Open **Settings → Assistant → Advanced model settings** to inspect or change the choice. The sidebar shows where requests go. You can instead use your own OpenAI-compatible model server, or Claude with your own Anthropic key (`coderunner claude on`). The app identifies the remote destination and asks before sharing task context.
 
-**A model chosen for your hardware.** Setup reads the chip and memory, picks a model that fits, downloads it, and checks tool calls and vision before using it. Settings → Models & Mac shows what was chosen and can time it on your machine (`coderunner models bench` does the same). You can instead use your own OpenAI-compatible model server, or Claude with your own Anthropic key (`coderunner claude on`). The app says it is not private while Claude is on.
+**Test your current assistant.** Open **Settings → Assistant → Model benchmarks → Multi-step checks → Run checks**. Seven tasks test shopping, missing information, document matching, travel dates, group pricing, stopping before payment and combined errands. Expand **Details** to see what failed. The checks use local test sites and example files. When using a remote provider, review the destination and possible charges before starting. These checks stay outside the model ranking. [See the test method and results](VALIDATION.md#multi-step-checks-in-the-mac-app).
 
 ![Models and benchmarks in Settings](docs/images/benchmarks-and-mac.png)
 
@@ -84,7 +110,7 @@ The sandbox on its own is on the [`v1` branch](https://github.com/instavm/coderu
 
 ## File search for other agents
 
-Agents connected with `coderunner mcp --tools search` get `files_search`, `file_read`, `file_view`, `file_listen`, `memory_search` and `memory_save`.
+Agents connected with `coderunner mcp --tools search` get `files_search`, `file_read`, `file_view`, `file_listen`, `memory_search` and `memory_save`. A connected client can forward the results to its own model provider.
 
 - Search combines meaning and keywords. On the reproducible benchmark corpus the right file is first for 94.4% of questions, and a search takes 19 ms at the median ([VALIDATION.md](VALIDATION.md)).
 - Secrets, private keys, `.env` files, hidden folders and `~/Library` are never indexed. One-time codes and sign-in links are removed from indexed mail.

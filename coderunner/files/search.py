@@ -270,6 +270,9 @@ class Searcher:
         self._counts: tuple[dict[str, int], float] | None = None
         self._name_words: tuple[list[tuple[str, int]], set[str], float] | None = None
         self._embedding: set[asyncio.Task] = set()      # question embeddings a search stopped waiting for
+        # Keep only aggregate counts. A useful keyword result can otherwise
+        # conceal a broken embedding service during a retrieval evaluation.
+        self.semantic_fallbacks = 0
 
     def forget(self) -> None:
         """Drop what is kept from past reads of the index, after a folder or a source was taken away: the
@@ -401,6 +404,7 @@ class Searcher:
         try:
             return await asyncio.wait_for(asyncio.shield(task), wait)
         except Exception:                          # late, the server gone, an HTTP error, a malformed answer
+            self.semantic_fallbacks += 1
             return {}
 
     async def _meaning(self, query: str, kinds: set[str] | None) -> dict[str, tuple[float, int]]:
@@ -676,7 +680,9 @@ class Searcher:
 
         def same_passage(a: str, b: str) -> bool:
             x, y = passages.get(chosen.get(a, -1)), passages.get(chosen.get(b, -1))
-            return bool(x and y and x[1] and x == y)
+            # A filename and its parent are generated metadata. Unrelated
+            # records can share both while disagreeing on every fact.
+            return bool(x and y and x[1] and not x[0].startswith("name") and x == y)
 
         for path in ranked:
             row = files.get(path)

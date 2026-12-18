@@ -1,5 +1,6 @@
 """The build set's probes against reference programs: a working one passes and a broken one fails, in a real
 headless Chrome (skipped where none is installed)."""
+import base64
 import contextlib
 import json
 import os
@@ -10,6 +11,7 @@ import threading
 import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from coderunner.models import tasks
 from coderunner.server import buildsuite
@@ -125,7 +127,7 @@ class BuildProbes(unittest.IsolatedAsyncioTestCase):
         server = serve(task.port, routes)
         try:
             svc = type("Svc", (), {"browser": self.browser})()
-            looked = [{"type": "activity", "event": "browser.navigate", "url": buildsuite.address(task.port)}]
+            looked = [{"type": "activity", "event": "browser.navigate", "ok": True, "url": buildsuite.address(task.port)}]
             return await task.grade(f"It runs at {buildsuite.address(task.port)}", looked, svc)
         finally:
             server.shutdown()
@@ -193,10 +195,46 @@ class BuildProbes(unittest.IsolatedAsyncioTestCase):
         task = next(t for t in buildsuite.TASKS if t.name == "canvas")
         svc = type("Svc", (), {"browser": self.browser})()
         url = buildsuite.address(task.port)
-        looked = [{"type": "activity", "event": "browser.navigate", "url": url}]
+        looked = [{"type": "activity", "event": "browser.navigate", "ok": True, "url": url}]
         self.assertIn("address", (await task.grade("Done, it animates.", looked, svc))[1])
         self.assertIn("never opened", (await task.grade(f"See {url}", [], svc))[1])
         self.assertIn("nothing is served", (await task.grade(f"See {url}", looked, svc))[1])
+
+
+class BuildEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_failed_reload_does_not_prove_persistence(self):
+        browser = mock.AsyncMock()
+        browser.inspect.side_effect = [{"ok": True, "value": {"ok": True, "text": "groceries"}},
+                                       {"ok": True, "value": True}]
+        browser.navigate.return_value = {"ok": False, "error": "unreachable"}
+        with mock.patch.object(buildsuite.asyncio, "sleep", new=mock.AsyncMock()):
+            passed, _ = await buildsuite.probe_todo(browser, buildsuite.address(8811))
+        self.assertFalse(passed)
+        self.assertEqual(browser.inspect.await_count, 1)
+
+    async def test_a_missing_or_failed_frame_does_not_prove_motion(self):
+        from test_filesuite import bars, png
+        frame = {"ok": True, "data_b64": base64.b64encode(png(100, 90, bars)).decode()}
+        for bad in ({"ok": False}, {"ok": True, "data_b64": ""}, {"ok": False, "data_b64": "AAAA"}):
+            browser = mock.AsyncMock()
+            browser.screenshot.side_effect = [frame, bad]
+            with self.subTest(bad=bad):
+                self.assertFalse(await buildsuite._moves(browser, wait=0))
+
+    async def test_address_and_successful_visit_must_match_the_live_build(self):
+        task = buildsuite.Build("fixture", "preview", 8841, "", mock.AsyncMock(return_value=(True, "works")))
+        url = buildsuite.address(task.port)
+        svc = mock.Mock()
+        visit = dict(type="activity", event="browser.open", url=url, ok=True)
+        wrong = "https://unrelated.example:8841/"
+        with mock.patch.object(buildsuite, "_opens", return_value=True):
+            for answer, event in ((wrong, visit), (url.rstrip("/") + "0/", visit), (url, dict(visit, url=wrong)),
+                                  (url, dict(visit, page=wrong)), (url, dict(visit, event="browser.blocked")),
+                                  (url, dict(visit, ok=None)), (url, dict(visit, ok=False))):
+                with self.subTest(answer=answer, event=event):
+                    self.assertFalse((await task.grade(answer, [event], svc))[0])
+            task.probe.assert_not_awaited()
+            self.assertTrue((await task.grade(f"[Preview]({url})", [visit], svc))[0])
 
 
 class BuildPrompts(unittest.TestCase):

@@ -10,7 +10,7 @@ from unittest import mock
 
 import httpx
 
-from coderunner.core.claude import Claude, convert, tools_of
+from coderunner.core.claude import Claude, convert, request_budget, tools_of
 from coderunner.core.llm import LLMError
 from coderunner.files.discover import FileAccessError, Folders
 from coderunner.files.kinds import holds_key
@@ -84,12 +84,41 @@ class ConversionTests(unittest.TestCase):
 @unittest.skipIf(anthropic is None, "the anthropic client library is not installed")
 class ClaudeTests(unittest.IsolatedAsyncioTestCase):
     def client(self, handler, **options):
-        self.requests = []
+        requests = self.requests = []
 
         def record(request):
-            self.requests.append((dict(request.headers), json.loads(request.content)))
+            requests.append((dict(request.headers), json.loads(request.content)))
             return handler(request)
         return Claude(KEY, http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(record)), **options)
+
+    async def test_request_limit_spans_clients_counts_failures_and_disables_implicit_retries(self):
+        bad = self.client(lambda r: httpx2.Response(503, json={"type": "error", "error": {"message": "busy"}}))
+        failures = self.requests
+        good = self.client(lambda r: httpx2.Response(200, json=message([{"type": "text", "text": "OK"}])))
+        self.addAsyncCleanup(bad.aclose)
+        self.addAsyncCleanup(good.aclose)
+        turn = [{"role": "user", "content": "Hello"}]
+        with request_budget(2) as budget:
+            with self.assertRaises(LLMError):
+                await bad.chat(turn)
+            self.assertEqual(len(failures), 1)
+            await good.chat(turn)
+            with self.assertRaisesRegex(LLMError, "request limit"):
+                await good.chat(turn)
+            self.assertEqual((budget.used, len(self.requests)), (2, 1))
+            self.assertTrue(budget.blocked)
+        await good.chat(turn)
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_saved_key_stays_on_the_named_provider(self):
+        def handler(request):
+            self.assertEqual(str(request.url), "https://api.anthropic.com/v1/messages")
+            return httpx2.Response(200, json=message([{"type": "text", "text": "Done"}]))
+
+        with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "https://other.example"}):
+            client = self.client(handler)
+            self.addAsyncCleanup(client.aclose)
+            await client.chat([{"role": "user", "content": "Hello"}])
 
     async def test_a_step_with_tools_is_asked_and_read_as_the_agent_loop_expects(self):
         reply = message([{"type": "text", "text": "Opening both."},
@@ -174,6 +203,24 @@ class ClaudeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KeyTests(Home):
+    async def test_disposable_clients_do_not_write_or_leak_credentials_to_inherited_tasks(self):
+        import asyncio
+
+        async def read_later():
+            return remote.key(), remote.server_key()
+
+        remote.keep_key(KEY)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with remote.client_credentials(remote.SERVER, "example-server-secret"):
+                self.assertEqual(remote.key(), "")
+                self.assertEqual(remote.server_key(), "example-server-secret")
+                self.assertFalse(remote.server_key_path().exists())
+                child = asyncio.create_task(read_later())
+                raise RuntimeError("interrupted")
+        self.assertEqual(await child, ("", ""))
+        self.assertEqual(remote.key(), KEY)
+        self.assertEqual(remote.server_key(), "")
+
     async def test_the_key_is_kept_where_only_the_owner_reads_it_and_never_repeated(self):
         given = self.home / "Downloads" / "antkey"
         given.parent.mkdir()
@@ -230,7 +277,6 @@ class DaemonTests(Home):
         from coderunner.core import paths
         from coderunner.core.config import Config
         from coderunner.server.daemon import Daemon
-        self.addCleanup(setattr, page, "LINK_CHARS", page.LINK_CHARS)       # remote mode gives links whole
         paths.ensure_dirs()
         data = {"models": {"runtime": "openai", "base_url": "http://127.0.0.1:9/v1", "chat": "coderunner-qwen3.5-9b",
                            "embedding": "coderunner-embeddinggemma-2", "driver": {"model": "fara1.5-4b", "exclusive": True}},
@@ -271,7 +317,12 @@ class DaemonTests(Home):
         self.assertIs(await away.claude_agent(), away.svc.agent)             # in remote mode, the one already there
         await once.llm.aclose()
         self.assertEqual((away.svc.llm.context, away.svc.llm.tool_output_chars), (150_000, 40_000))
-        self.assertEqual((away.svc.browser.page_chars, page.LINK_CHARS, local.svc.browser.page_chars), (36_000, 200, page.PAGE_CHARS))
+        self.assertEqual((away.svc.browser.page_chars, away.svc.browser.link_chars), (36_000, 200))
+        self.assertEqual((local.svc.browser.page_chars, local.svc.browser.link_chars), (page.PAGE_CHARS, 60))
+        self.assertEqual(page.LINK_CHARS, 60)
+        address = "https://example.org/report?filter=" + "a" * 70
+        self.assertEqual(page.short_url(address, "", away.svc.browser.link_chars), address)
+        self.assertEqual(page.short_url(address, ""), "https://example.org/report?…")
         self.assertNotIn(KEY, json.dumps(shown))
         from coderunner.models import manager
         started = mock.Mock()
@@ -297,8 +348,6 @@ class ServerDaemonTests(Home):
         from coderunner.server.daemon import Daemon
         from coderunner.server.tasks import limit
         from fakes import FakeOpenAI
-        from coderunner.browser import page
-        self.addCleanup(setattr, page, "LINK_CHARS", page.LINK_CHARS)
         paths.ensure_dirs()
         with FakeOpenAI() as server:
             config = Config({"models": {"runtime": "openai", "base_url": "http://127.0.0.1:9/v1",
@@ -644,7 +693,13 @@ class RouteTests(Home):
             self.assertEqual((kept.status_code, kept.json()["has_key"], kept.json()["on"]), (200, True, False))
             self.assertNotIn(KEY, kept.text)
             daemon.restart_soon.assert_not_called()                 # only kept: remote mode is as it was
-            sent = await client.post("/api/tasks", json=retry, headers=admin)
+            review = await client.post("/api/tasks", json=retry, headers=admin)
+            self.assertEqual((review.status_code, review.json()["destination"]), (409, "Anthropic"))
+            daemon.tasks.start.assert_not_called()
+            approved = dict(retry, confirm_remote=True, remote_review=review.json()["remote_review"])
+            changed = await client.post("/api/tasks", json=dict(approved, message="Different prompt"), headers=admin)
+            self.assertEqual(changed.status_code, 409)
+            sent = await client.post("/api/tasks", json=approved, headers=admin)
             self.assertEqual(sent.status_code, 200)
             args, options = daemon.tasks.start.call_args
             self.assertEqual((args[:2], options["remote"]), (("app:abc", "Find three hotels"), "Claude Haiku 5.5"))

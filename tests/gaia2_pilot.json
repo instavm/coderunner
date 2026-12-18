@@ -1,0 +1,38 @@
+{
+  "mini_revision": "78ea3bdbdeec2bdcd6afa5420915d8a22f23ed99",
+  "cli_revision": "240ac47bfc62b24c934f95d014ffa5a3cab8b04c",
+  "matched": 160,
+  "pilot_universes": 10,
+  "pilot": {
+    "adaptability": [
+      "scenario_universe_22_ghlndx",
+      "scenario_universe_29_9r7j19",
+      "scenario_universe_27_6u1vo2",
+      "scenario_universe_23_qjkt81"
+    ],
+    "ambiguity": [
+      "scenario_universe_25_mnwbk8",
+      "scenario_universe_30_r721m3",
+      "scenario_universe_21_y3l4za",
+      "scenario_universe_28_tdhgsp"
+    ],
+    "execution": [
+      "scenario_universe_26_4r9exm",
+      "scenario_universe_24_3rlqyh",
+      "scenario_universe_30_j7xcfc",
+      "scenario_universe_28_e3yyyp"
+    ],
+    "search": [
+      "scenario_universe_23_8kuut4",
+      "scenario_universe_21_1afh09",
+      "scenario_universe_25_ox2z4y",
+      "scenario_universe_27_ih1ghz"
+    ],
+    "time": [
+      "scenario_universe_22_bv95nt",
+      "scenario_universe_26_aw29y9",
+      "scenario_universe_29_dp3q6c",
+      "scenario_universe_24_tnkyt7"
+    ]
+  }
+}

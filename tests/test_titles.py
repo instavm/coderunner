@@ -115,6 +115,20 @@ class Naming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.svc.llm.asked), 1)
         self.assertEqual(self.listed()["app:one"]["title"], "Mauritius capital")
 
+    async def test_naming_rechecks_the_reviewed_endpoint_even_on_the_same_host(self):
+        self.svc.remote = {"provider": "openai", "host": "models.example", "model": "fixture",
+                           "base_url": "https://models.example/first"}
+        self.tasks.start("app:book", "Review the private booking notes", "owner")
+        await asyncio.sleep(0)
+        self.svc.remote["base_url"] = "https://models.example/second"
+        await self.finish("book")
+        self.assertFalse(self.svc.llm.asked)
+        self.assertTrue(self.listed()["app:book"]["title"])
+        self.tasks.start("app:public", "Find the station on a map", "owner")
+        await self.finish("public")
+        self.assertEqual(len(self.svc.llm.asked), 1)
+        self.assertIn("station", self.svc.llm.asked[0]["turns"][0]["content"])
+
     async def test_junk_from_the_model_leaves_the_name_made_from_the_request(self):
         for answer in ("", "https://en.wikipedia.org/wiki/Mauritius", "y" * 70):
             self.svc.llm.answer = answer

@@ -48,7 +48,7 @@ from . import launcher as default_launcher
 from .cdp import CDPError, CDPPipe
 from .errors import HEADLESS_HANDOFF, BrowserError
 from .links import plain_link
-from .page import PAGE_CHARS, ax_value, cut, fit, page_changes, render_ax, short_url, squash
+from .page import LINK_CHARS, PAGE_CHARS, ax_value, continuation, cut, fit, page_changes, render_ax, short_url, squash
 from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, FIELD_TEXT_JS, FOCUSED_JS,
                       LIST_JS, OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
 from .urls import is_local_ip, local_problem, page_host, parse_url, same_site
@@ -57,7 +57,7 @@ from .walls import WALL_JS, classify
 
 
 NAV_TIMEOUT = 20.0
-MAX_TABS = 3                # tabs of the assistant's own kept open; the oldest close as new ones open (three
+MAX_TABS = 3                # tabs of the assistant's own kept open, including forms and pending reads (three
                             # shopping pages already filled the sandbox's 2 GB)
 TABS_AFTER_TASK = 1         # and what a finished task leaves open: the page it ended on
 # Two tasks at once each keep their own tabs (see _scope). Where both work on the same site, a step of one
@@ -178,7 +178,10 @@ KEYSTROKE_CHARS = 100       # typed key by key up to this length, as a person (a
 # measurement, which kept a news page waiting to the limit. Until the text first changes after an action it waits
 # at most SETTLE_START (typed text often brings suggestions about a second later). The limits in all are the fixed
 # waits these signals replaced (seconds).
-SETTLE_START = {"type": 1.5}
+# Do not stack a full idle wait on an already confirmed effect. These are
+# windows for changes to *start*. Requests and ongoing updates still settle.
+# An ordinary click has already waited NAV_START_WINDOW for a navigation.
+SETTLE_START = {"type": 1.5, "field": 0.25, "field-auto": 0.6, "scroll": 0.25, "click": 0.1}
 SETTLE_START_DEFAULT = 0.6
 SETTLE_QUIET = 0.3
 SETTLE_MOST = 3.0
@@ -398,7 +401,41 @@ def _stayed(link: str | None, before: str, after: str | None) -> bool:
 
 
 def _fingerprint(plan: dict) -> tuple:
-    return plan["hit"], plan["frame"], plan["label"], plan["kind"]
+    return (plan["hit"], plan["frame"], plan["label"], plan["kind"], plan.get("opens"),
+            plan.get("binding"), plan.get("toggles"), plan.get("picker"), plan.get("text_focus"))
+
+
+def _same_control(before: dict, plan: dict, after: dict) -> bool:
+    return (plan["hit"] == "element" and bool(before.get("backend"))
+            and all(before.get(k) == after.get(k) for k in ("backend", "role", "name")))
+
+
+def _unchanged_control_note(before: dict, plan: dict, after: dict) -> str:
+    """Report stable control state without treating it as a successful action."""
+    if not _same_control(before, plan, after):
+        return ""
+    states = []
+    for key in ("checked", "selected", "expanded", "pressed"):
+        value = plan.get("toggles", {}).get(key)
+        if type(value) is bool and before.get(key) is value and after.get(key) is value:
+            states.append(key if value else "not " + key)
+    return " It was " + " and ".join(states) + " before and after the click." if states else ""
+
+
+def _control_changed(before: dict, plan: dict, after: dict) -> bool:
+    """A state transition on the same control, from the state actually shown to the model."""
+    if not _same_control(before, plan, after):
+        return False
+    # The final pointer probe must agree with the last snapshot. A stale snapshot,
+    # a disappeared attribute or a change elsewhere cannot confirm this click.
+    return any(before.get(key) is value and after.get(key) is (not value)
+               for key, value in plan.get("toggles", {}).items())
+
+
+def _payment_action(label: str) -> bool:
+    """An explicit purchase control always needs approval, even when the judge overlooks it."""
+    return bool(re.match(r"\s*(?:(?:place|confirm|submit|complete) (?:your |the |my )?(?:order|purchase|payment)|"
+                         r"buy now|pay(?: now| online)?(?:$|\s+(?=[$€£¥₹\d]|[A-Z]{3}\s*\d)))", label, re.I))
 
 
 def _shown_url(url: str, host: str) -> str:
@@ -482,8 +519,10 @@ class BrowserBroker:
     def __init__(self, config, policy, audit, launcher=None, decider=None, chrome=None, sandbox=None,
                  mode: str | None = None):
         self.config = config
+        self.restricted_origin: str | None = None  # optional exact origin for isolated task fixtures
         self._mode = mode           # "mac": the browser on the owner's Mac a blocked site continues in (switch.py)
         self.tab_prefix = "m" if mode == "mac" else "t"     # its tabs m1, m2, ...: never taken for the sandbox's
+        self.link_chars = LINK_CHARS
         self.page_chars = PAGE_CHARS            # how much of a page is returned at once (more for a larger model)
         self.restart = None                     # async: start the browser itself again (the sandbox's Chrome)
         self.computer = None                    # sandbox.keeper.Keeper: brings the sandbox's computer back
@@ -515,6 +554,9 @@ class BrowserBroker:
         # Each task has its own tabs: the tab it is on (by its conversation) and the tabs that are its own. With
         # one "current tab" for everything, two tasks at once clicked on each other's pages, and an element number
         # read on one page was found on the other.
+        self._tab_used: dict[str, float] = {}
+        self._named: set[str] = set()              # explicitly addressed in this task
+        self._edited: set[str] = set()             # tab IDs only, never the values entered
         self._actives: dict[str, str] = {}        # task (conversation, "" outside one) -> the tab it is on
         self._tab_owner: dict[str, str] = {}          # targetId -> the task whose tab it is; others' tabs are not seen
         self._last: dict[str, str] = {}           # finished task -> the tab it ended on, for a follow-up
@@ -530,6 +572,7 @@ class BrowserBroker:
         # left (a link clicked, another address opened), and "take a new snapshot" did not say so.
         self._earlier: dict[str, dict[int, tuple[str, str, str, str]]] = {}
         self._ref_urls: dict[str, str] = {}
+        self._next_element = 1                    # bare refs must be unique across open tabs
         self._numbers: dict[str, dict] = {}       # tab -> element numbers kept across renderings (render_ax)
         self._lines: dict[str, list[str]] = {}    # tab -> the page as the model last saw it, line by line
         self._marks: dict[str, dict] = {}         # tab -> where the last rendering's main content and menus are
@@ -608,8 +651,9 @@ class BrowserBroker:
     async def tabs(self, tainted: bool = False) -> dict:
         return await self._run("tabs", {"tainted": tainted}, lambda: self._tabs(tainted))
 
-    async def open(self, url: str, tainted: bool = False) -> dict:
-        return await self._run("open", {"url": url, "tainted": tainted}, lambda: self._open(url, tainted))
+    async def open(self, url: str, tainted: bool = False, *, fresh: bool = False) -> dict:
+        return await self._run("open", {"url": url, "tainted": tainted, "fresh": fresh},
+                               lambda: self._open(url, tainted, fresh=fresh))
 
     async def navigate(self, url: str, tab: str | None = None, tainted: bool = False) -> dict:
         return await self._run("navigate", {"url": url, "tab": tab, "tainted": tainted},
@@ -639,30 +683,42 @@ class BrowserBroker:
         """Type into [ref]. With pick, a suggestion that appears for the text (an option containing it) is
         clicked too, through the usual checks: one step where a model needed two, typing and then choosing."""
         target, seen = None, None
+        existing = set()
         if pick and not submit:
             with contextlib.suppress(BrowserError, CDPError):
                 target = await self._target(tab)
                 seen = list(self._lines.get(target) or [])
+                # A matching option already visible elsewhere on the page
+                # is not evidence of a suggestion for this input.
+                existing = {(e.get("backend"), e.get("name")) for e in self._refs.get(target, {}).values()
+                            if e.get("role") == "option"}
         result = await self._run("type", {"ref": ref, "label": self._label(ref, tab), "chars": len(str(text)),
                                           "submit": submit, "tab": tab,
                                           "tainted": tainted},
-                                 lambda: self._type(ref, text, submit, tab, tainted, clear))
+                                 lambda: self._type(ref, text, submit, tab, tainted, clear, pick=pick))
+        settled = result.pop("_settled_field", False)
         if result.pop("_no_pick", False) or target is None or result.get("ok") is False or result.get("handed_back"):
             return result
-        # The suggestion is an extra: once the owner has the screen it is not waited for, nor clicked later.
+        if "changes" not in result and "content" not in result:
+            return result
         try:
-            option = await self._suggestion(target, str(text), tainted)
+            matches = await self._suggestions(target, str(text), tainted, existing, wait=not settled)
         except OwnerTook:
-            option = None
+            matches = []
         if self._owner_turned():
             self.audit.write("browser.owner_took", action="pick", tab=tab)
             return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
-        if option is None:
+        if len(matches) != 1:
+            if matches:
+                result["needs_choice"] = True
+                result["note"] = "Several options match. Nothing selected. Check the choices before continuing."
             return result
+        option = matches[0]
         picked = await self.click(option[0], tab=tab, tainted=tainted)
         if picked.get("owner_control"):
             return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
         if picked.get("ok") is False:
+            result["needs_choice"] = True
             result["note"] = f"Could not pick the suggestion {option[1]!r}: {picked.get('error')}"
             return result
         picked["picked"] = option[1]
@@ -673,28 +729,38 @@ class BrowserBroker:
                 picked["changes"] = cut(changes, self.page_chars, changes=True) if changes else NO_CHANGE
         return picked
 
-    async def _suggestion(self, target: str, text: str, tainted: bool) -> tuple[int, str] | None:
+    async def _suggestions(self, target: str, text: str, tainted: bool, existing: set,
+                           *, wait: bool) -> list[tuple[int, str]]:
         """The suggestion offered for what was just typed: an option whose name contains the text, one that
         starts with it first. Waits a moment for suggestions fetched as you type."""
         wanted = squash(text).lower()
         if not wanted:
-            return None
+            return []
         deadline = time.monotonic() + SUGGESTION_WAIT
         while True:
             options = [(ref, element["name"]) for ref, element in self._refs.get(target, {}).items()
-                       if element.get("role") == "option" and wanted in squash(element.get("name", "")).lower()]
+                       if element.get("role") == "option"
+                       and (element.get("backend"), element.get("name")) not in existing
+                       and wanted in squash(element.get("name", "")).lower()]
             if options:
-                return min(options, key=lambda option: not squash(option[1]).lower().startswith(wanted))
-            if time.monotonic() >= deadline:
-                return None
+                # An exact label wins over a prefix, then a substring. Two
+                # equally good candidates need a choice, never a blind click.
+                exact = [o for o in options if squash(o[1]).lower() == wanted]
+                prefix = [o for o in options if squash(o[1]).lower().startswith(wanted)]
+                best = exact or prefix or options
+                return best
+            if not wait or time.monotonic() >= deadline:
+                return []
             await asyncio.sleep(0.5)
             try:
-                url, _ = await self._web_page(target)
+                url, host = await self._web_page(target)
+                if self.policy.evaluate(Action("browser.read", host, f"Read {url}", tainted=tainted)) is not Decision.ALLOW:
+                    return []
                 sid = await self._session(target)
                 async with self._acting(target, sid, tainted):
                     await self._render(target, sid, url)        # new refs; the model's view stays as it was
             except (BrowserError, CDPError):
-                return None
+                return []
 
     async def click_at(self, x: float, y: float, tab: str | None = None, tainted: bool = False,
                        clicks: int = 1) -> dict:
@@ -929,6 +995,8 @@ class BrowserBroker:
     def _let_go(self, target: str) -> None:
         """Forget what the model knew of a page someone else changed (the owner): its element numbers and the
         text it last read. Numbers continue, so an old one cannot hit a new element."""
+        self._named.discard(target)
+        self._edited.discard(target)
         for table in (self._refs, self._retired, self._earlier, self._ref_urls, self._lines, self._read_urls,
                       self._snapshots, self._shots, self._near, self._more):
             table.pop(target, None)
@@ -1171,6 +1239,7 @@ class BrowserBroker:
             self._actives.pop(scope, None)
             return
         self._actives[scope] = target
+        self._tab_used[target] = time.monotonic()
         if scope:
             self._tab_owner.setdefault(target, scope)
 
@@ -1185,6 +1254,8 @@ class BrowserBroker:
         """A finished task's tabs are nobody's again: the next task may use or close them. The task remembers
         which one it was on, so a follow-up in the same conversation goes on from there."""
         for target in [target for target, owner in self._tab_owner.items() if owner == scope]:
+            self._named.discard(target)
+            self._edited.discard(target)
             del self._tab_owner[target]
         if scope in self._actives:
             self._last[scope] = self._actives.pop(scope)
@@ -1236,6 +1307,9 @@ class BrowserBroker:
                       self._built):
             table.pop(target, None)
         self._opened.discard(target)
+        self._named.discard(target)
+        self._edited.discard(target)
+        self._tab_used.pop(target, None)
         self._tab_owner.pop(target, None)
         if self._fronted == target:
             self._fronted = None
@@ -1269,6 +1343,7 @@ class BrowserBroker:
             target = self._tab_targets.get(tab if not tab.isdigit() else f"{self.tab_prefix}{tab}")
             if target not in alive:             # not open, or another task's
                 raise BrowserError(f"No open tab {tab}; call tabs to list them")
+            self._named.add(target)
         elif self._active in alive:
             target = self._active
         elif self._last.get(self._scope()) in alive:        # a follow-up: the page the last task here ended on
@@ -1432,6 +1507,9 @@ class BrowserBroker:
             kind = "browser.sensitive"
         if kind != "browser.read":
             await self._courtesy(host)
+            # A decision or rate limit may have yielded the tab to its owner.
+            if self._owner_turned():
+                raise OwnerTook
         if not await self.policy.check(Action(kind, host, summary, detail, tainted), origin=self.origin):
             # Worded for the answer the model writes next: the owner's own decision, never "blocked by a policy".
             raise BrowserError(f"Not permitted: {summary}. This step needs the owner and was not allowed now. Do "
@@ -1485,6 +1563,10 @@ class BrowserBroker:
         url, host = parse_url(url)
         if host == "about:blank":
             return url, host
+        if self.restricted_origin:
+            parts = urllib.parse.urlsplit(url)
+            if f"{parts.scheme}://{parts.netloc}" != self.restricted_origin:
+                raise BrowserError("This browser is restricted to the local test site. Use its supplied address.")
         if local_problem(host) and self._admin_port(url):
             raise BrowserError("Blocked: the CodeRunner admin interface is never opened in the assistant's browser")
         if self._allowed_local(host) or self._own_server(url, host, chosen, target):
@@ -1588,6 +1670,8 @@ class BrowserBroker:
                     self._own_origin(url, host) != self._built[target]:
                 del self._built[target]             # it left its own server: going back there is asked again
             self._leave(target)
+            self._named.discard(target)
+            self._edited.discard(target)
             self._refs.pop(target, None)            # element refs belong to the old document
             self._retired.pop(target, None)         # and so do the numbers it had retired
             self._ref_urls.pop(target, None)
@@ -1733,10 +1817,10 @@ class BrowserBroker:
         finally:
             self.release(scope)
 
-    async def _trim_tabs(self, keep: int, scope: str | None = None) -> int:
+    async def _trim_tabs(self, keep: int, scope: str | None = None, *, opening: bool = False) -> int:
         """Every task opened its pages in new tabs and none was ever closed: after forty tasks the sandbox's
         Chrome had 14 page processes in a 2 GB machine, and opening a page timed out. The assistant's own tabs
-        beyond `keep` are closed, oldest first, the one in use last; on its own computer every tab is its own,
+        beyond `keep` are closed, preferring idle pages over work in progress. On its own computer every tab is its own,
         in the owner's Chrome only those it opened."""
         try:
             pages = await self._pages()
@@ -1746,8 +1830,33 @@ class BrowserBroker:
         active = self._actives.get(scope)
         mine = [info["targetId"] for info in self._visible(pages, scope)
                 if self.mode == "computer" or info["targetId"] in self._opened]
-        # Tabs that are nobody's go first (a finished task's), then this task's own, oldest first.
-        mine.sort(key=lambda target: target in self._tab_owner)
+        # Leave finished tasks' tabs first in line. Within this task, keep pending actions and
+        # edited forms ahead of passive lookups, then use recency. No tab gets an extra slot.
+        pending = set()
+        if opening:
+            for tab in getattr(current_run.get(), "_pending_browser_tabs", ()):
+                label = f"{self.tab_prefix}{tab}" if tab.isdigit() else tab
+                if target := self._tab_targets.get(label):
+                    pending.add(target)
+
+        def retention(target: str) -> tuple:
+            # A form may be needed again if a shortcut or a lookup in another tab fails.
+            # A lone search box is common on passive pages and does not qualify.
+            form = opening and sum(ref.get("role") in {"textbox", "combobox", "spinbutton"}
+                                   for ref in self._refs.get(target, {}).values()) >= 2
+            # Repeated actions pointing to different items are likely to be
+            # revisited for details. Keep these over an untouched search form,
+            # but never over an explicit target or a partially completed form.
+            choices: dict[str, set[str]] = {}
+            if opening:
+                for ref in self._refs.get(target, {}).values():
+                    if ref.get("role") == "link" and ref.get("url") and ref.get("name"):
+                        choices.setdefault(ref["name"], set()).add(ref["url"])
+            interactive = any(len(destinations) >= 3 for destinations in choices.values())
+            return (target in self._tab_owner, target in pending, opening and target in self._edited,
+                    opening and target in self._named, interactive, form, self._tab_used.get(target, 0))
+
+        mine.sort(key=retention)
         in_use = set(self._actives.values())
         extra = [target for target in mine if target != active and (target in self._tab_owner or target not in in_use)]
         extra = extra[:max(0, len(mine) - keep)]
@@ -1770,16 +1879,38 @@ class BrowserBroker:
         return {"url": "about:blank", **({"newWindow": True} if self.mode == "computer" and scope and others and not mine
                                          else {})}
 
-    async def _open(self, url: str, tainted: bool) -> dict:
+    async def _open(self, url: str, tainted: bool, *, fresh: bool = False) -> dict:
         url, host = await self._vet(self._absolute(url, self._active), chosen=True)
         await self._allow("browser.navigate", host, f"Open {url} in a new tab", tainted, url=url, chosen=True)
         cdp = await self._ensure()
-        await self._trim_tabs(MAX_TABS - 1)
+        # Report only this task's displaced handles. Never copy titles, page
+        # contents or URLs from old tabs into the new page's tool result.
+        scope = self._scope()
+        previous = {t: self._tab_ids[t] for t in self._opened
+                    if t in self._tab_ids and self._tab_owner.get(t, "") == scope}
+        await self._trim_tabs(MAX_TABS - 1, opening=True)
+        displaced = sorted(label for t, label in previous.items() if t not in self._opened)
         target = (await cdp.send("Target.createTarget", self._new_tab()))["targetId"]
         self._grant(target, url, host)
         self._opened.add(target)
         self._active = target
-        return await self._goto(target, url, host, tainted)
+        # A new tab still shares Chromium's HTTP cache. Bypass it only in this
+        # tab, through the page's initial data requests and first observation.
+        if fresh:
+            sid = await self._session(target)
+            try:
+                await self._send(sid, "Network.setCacheDisabled", {"cacheDisabled": True})
+            except CDPError as exc:
+                raise BrowserError("This browser could not bypass its cache for a fresh visit.") from exc
+        try:
+            page = await self._goto(target, url, host, tainted)
+        finally:
+            if fresh:
+                with contextlib.suppress(BrowserError, CDPError):
+                    await self._send(sid, "Network.setCacheDisabled", {"cacheDisabled": False})
+        if displaced:
+            page["closed_tabs"] = ", ".join(displaced) + " (tab limit reached). Reopen a page before using it again."
+        return page
 
     async def _navigate(self, url: str, tab: str | None, tainted: bool) -> dict:
         if str(url or "").strip().startswith("/"):
@@ -1843,6 +1974,10 @@ class BrowserBroker:
             wanted = start.strip().lower()
             first = next((i for i, line in enumerate(lines) if wanted in line.lower()), None)
             if first is None:
+                if extra := continuation(content):
+                    raise BrowserError(f"Nothing on this page mentions {start!r}. The page offers {extra[1]} "
+                                       f"more {'item' if extra[1] == 1 else 'items'} at [{extra[0]}]. "
+                                       "A snapshot only searches loaded items.")
                 raise BrowserError(f"Nothing on this page mentions {start!r}; browser_find searches with fewer words")
             result["changed"] = True
         elif more:
@@ -1861,6 +1996,13 @@ class BrowserBroker:
             text, end = f"… [{first} lines above left out]\n{text}", end + first
         else:
             text, end = fit(lines, limit, self._marks.get(target), self._near_line(target, lines))
+        # Keep a unique expansion control discoverable when the snapshot
+        # cuts off before it. Never navigate on the user's behalf here.
+        if end < len(lines) and (extra := continuation("\n".join(lines))):
+            ref, count = extra
+            if f"[{ref}]" not in text:
+                unit = "item" if count == 1 else "items"
+                text += f"\n[{ref}] offers {count} more {unit}. Snapshot search covers only loaded items."
         self._more[target] = (same_page(url), end, lines[end - 1] if end else "")
         return text
 
@@ -1887,8 +2029,13 @@ class BrowserBroker:
         secret = await self._secret_fields(sid, nodes)
         clickable = await self._pointer_boxes(sid)
         marks: dict = {}
-        content, refs = render_ax(nodes, url, secret, self._numbers.setdefault(target, {"next": 1, "ids": {}}),
-                                  whole=whole, marks=marks, clickable=clickable)
+        # IDs stay stable on each page. Allocate new ones from a single sequence so that
+        # [4] from a background tab cannot operate [4] on the currently active page.
+        numbers = self._numbers.setdefault(target, {"ids": {}})
+        numbers["next"] = self._next_element
+        content, refs = render_ax(nodes, url, secret, numbers, whole=whole, marks=marks,
+                                  clickable=clickable, link_chars=self.link_chars)
+        self._next_element = numbers["next"]
         if not whole:
             self._marks[target] = marks
         self._renumbered(target, refs, url)
@@ -1993,7 +2140,8 @@ class BrowserBroker:
             await requests.ended_all(pending, deadline)
             start = SETTLE_QUIET            # what they bring is drawn within this
 
-    async def _observe(self, target: str, sid: str, result: dict, tainted: bool, action: str = "") -> dict:
+    async def _observe(self, target: str, sid: str, result: dict, tainted: bool, action: str = "",
+                       click_check: Callable[[], bool] | None = None) -> dict:
         """Add the page after an action to its result: only what changed since the model last read it, or the
         page (fitted, the main content first) after a navigation or a large change. Saves the model a step (and
         re-reading the page) after every click. Left out when reading the page would need the owner's approval."""
@@ -2005,6 +2153,15 @@ class BrowserBroker:
             return result
         before = self._lines.get(target)
         await self._ready(target, sid, action)
+        # A delayed navigation can commit while the page is settling. The
+        # previous host's read permission must not follow it to a new site.
+        try:
+            url, current_host = await self._web_page(target)
+        except BrowserError:
+            return result
+        if current_host != host:
+            result.update(url=url, note="The page moved to another site; take a snapshot to read it.")
+            return result
         if action == "load" or result.get("navigated"):
             wall = await self._wall_stays(target, sid, host)
             if wall:
@@ -2013,6 +2170,12 @@ class BrowserBroker:
             return result
         try:
             content = await self._render(target, sid, url)
+            # No positive observation yet. Keep waiting for delayed handlers,
+            # without dispatching a second click. Do not publish this first
+            # snapshot as the model's baseline.
+            if action == "click" and (not before or content.split("\n") == before
+                                      or (click_check and not click_check())):
+                return await self._observe(target, sid, result, tainted)
             deadline = time.monotonic() + self.blank_wait
             while not content.strip() and time.monotonic() < deadline:
                 # Bot checks redirect to the real page after a few seconds; apps draw theirs late.
@@ -2143,6 +2306,7 @@ class BrowserBroker:
                 choices = ", ".join(json.dumps(o, ensure_ascii=False) for o in outcome.get("options", [])[:30])
                 raise BrowserError(f"[{ref}]: {outcome.get('error', 'could not choose')}"
                                    + (f"; options are {choices}" if choices else ""))
+            self._edited.add(target)
             result = await self._observe(target, sid, await self._result(target), tainted)
             result["selected"] = outcome["selected"]
             return result
@@ -2161,13 +2325,31 @@ class BrowserBroker:
 
         return {backend for backend in await asyncio.gather(*map(check, candidates)) if backend}
 
-    def _label(self, ref: Any, tab: str | None) -> str:
-        """What element [ref] says on screen ("button Add to Cart"), for the activity log; never typed text."""
-        target = self._tab_targets.get(tab) if tab else self._active
+    def _visible_ref(self, ref: Any, tab: str | None = None) -> dict:
+        """Read the same task-owned control the action would use, without switching tabs."""
         try:
-            node = self._refs[target][int(ref)]
-        except (KeyError, ValueError, TypeError):
-            return ""
+            number = int(ref)
+        except (ValueError, TypeError):
+            return {}
+        target = self._tab_targets.get(tab) if tab else self._active
+        owner = self._scope()
+        if target and self._tab_owner.get(target, owner) == owner:
+            node = self._refs.get(target, {}).get(number)
+            if node is not None:
+                return node
+        if tab or not owner:
+            return {}
+        matches = [refs[number] for other, refs in self._refs.items()
+                   if self._tab_owner.get(other) == owner and number in refs]
+        return matches[0] if len(matches) == 1 else {}
+
+    def link_destination(self, ref: Any) -> str:
+        """Address of a link in this task's accessibility snapshots, without navigating."""
+        return self._visible_ref(ref).get("url") or ""
+
+    def _label(self, ref: Any, tab: str | None) -> str:
+        """What element [ref] says on screen ("button Add to Cart"), never typed text."""
+        node = self._visible_ref(ref, tab)
         return squash(f"{node.get('role', '')} {node.get('name', '')}")[:100]
 
     def _ref(self, target: str, ref: Any) -> dict:
@@ -2293,6 +2475,9 @@ class BrowserBroker:
         for attempt in range(CLICK_ATTEMPTS):
             async with self._acting(target, sid, tainted):
                 plan = await self._click_plan(sid, target, element)
+            if any(key in element and element[key] is not value for key, value in plan.get("toggles", {}).items()):
+                raise BrowserError("The control state changed since the last snapshot; nothing was clicked. "
+                                   "Check its current state before continuing.")
             kind = plan["kind"]
             # A box with no words in or around it (a driver's click on an empty part of a form) commits nothing a
             # person could name, and an approval of 'Click div ""' is one nobody can answer: it is not asked.
@@ -2310,9 +2495,17 @@ class BrowserBroker:
                 plan["label"], plan.get("around", ""))
             if plain and kind == "browser.interact":
                 self.audit.write("decision.skipped", reason="plain link", label=plan["label"][:100])
+            # Supply the accessibility state to the same judge. The page's
+            # label or expanded state alone cannot authorize a click.
+            if role == "button" and "expanded" in element:
+                near += " (aria-expanded=" + ("true" if element["expanded"] else "false") + ")"
             if kind == "browser.interact" and not wordless and not plain and await self._commits(
                     host, url, "click", role, name, nearby=near, opens=_shown_url(plan.get("opens", ""), host)):
                 kind = "browser.sensitive"
+            if any(_payment_action(label) for label in (plan["name"], plan["text"])):
+                kind = "browser.sensitive"
+                if clicks != 1:
+                    raise BrowserError("A payment control can only be clicked once. Review the current order first.")
             summary = f"{('Click', 'Double-click', 'Triple-click')[clicks - 1]} {plan['label']} on {host}"
             # Whether the owner is shown this exact plan; if so it must not change at all before the click.
             approved = self.policy.evaluate(Action(kind, host, summary, {"url": url}, tainted)) is not Decision.ALLOW
@@ -2335,14 +2528,48 @@ class BrowserBroker:
                             await self._send(sid, "Input.dispatchMouseEvent", {
                                 "type": event, "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": count})
                     navigated = await self._settle(sid, watch)
+                    action = "load" if navigated else ""
+                    if not navigated and kind == "browser.interact" and not approved and not self._screens_only:
+                        action = "click"
+                    # Reuse the pointer probe and the normal post-click accessibility
+                    # snapshot. A ticker cannot shorten the wait for a delayed toggle.
+                    def changed() -> bool:
+                        return _control_changed(element, now, self._refs.get(target, {}).get(ref, {}))
+
+                    check = changed if ref is not None and now.get("toggles") and not navigated else None
                     result = await self._observe(target, sid, await self._result(target, navigated=navigated),
-                                                 tainted, "load" if navigated else "")
+                                                 tainted, action, click_check=check)
                     result["_audit"] = {"clicked": now["label"]}    # what was under the pointer, as checked
+                    if check and result.get("changes") not in (None, NO_CHANGE) and check():
+                        result["control_changed"] = True
+                    elif (ref is not None and now["hit"] == "element" and now.get("text_focus") is False
+                          and element.get("text_focus") is False and result.get("changes") == NO_CHANGE
+                          and not (navigated or result.get("new_tabs") or result.get("blocked"))):
+                        after = self._refs.get(target, {}).get(ref, {})
+                        if (after.get("text_focus") is True
+                                and all(element[k] == after.get(k) for k in ("backend", "role", "name"))):
+                            result["focus_changed"] = True
+                    elif (now.get("picker") == "open" and now["hit"] == "element" and ref is not None
+                          and not (navigated or result.get("new_tabs") or result.get("blocked"))
+                          and result.get("changes") not in (None, NO_CHANGE)):
+                        # Reinspect the exact node in the same isolated world. A
+                        # removed picker or a changed page is not confirmation.
+                        with contextlib.suppress(CDPError, BrowserError):
+                            observed = await self._describe(sid, target, element["backend"])
+                            if observed and observed.get("picker") == "selected":
+                                result["control_changed"] = True
                     if result.get("changes") == NO_CHANGE or now["hit"] != "element":
                         # Say what the click landed on: covered by a banner or an overlay, or a page that has
                         # moved on (a late redirect) explains a click that did nothing better than a retry. A
                         # click that reached a covering element did something, but not to [ref].
                         result["note"] = f"The click landed on {now['label']}."
+                        if check and not result.get("control_changed") and not result.get("navigated"):
+                            after = self._refs.get(target, {}).get(ref, {})
+                            result["note"] += _unchanged_control_note(element, now, after)
+                            if (element.get("role") in {"radio", "menuitemradio"} and _same_control(element, now, after)
+                                    and all(state.get("checked") is True for state in
+                                            (element, now.get("toggles", {}), after))):
+                                result["already_selected"] = True
                         if read and result.get("url") and result["url"].split("#")[0] != read.split("#")[0]:
                             result["note"] += " The page's address changed since you read it; take a new snapshot."
                     if _stayed(element.get("url"), url, result.get("url")) and not (
@@ -2350,7 +2577,7 @@ class BrowserBroker:
                         # Sites take over some links' clicks (Rotten Tomatoes' posters play a trailer): clicked
                         # again and again, the link never opens what it names.
                         result["note"] = (result.get("note", "") + " The link did not open its address ("
-                                          + short_url(element["url"], url) + "); browser_open opens it.").strip()
+                                          + short_url(element["url"], url, self.link_chars) + "); browser_open opens it.").strip()
                     return result
             if approved or attempt == CLICK_ATTEMPTS - 1:
                 break
@@ -2477,7 +2704,9 @@ class BrowserBroker:
         return {"hit": "element" if cover is None else hit.get("backendNodeId"), "frame": hit.get("frameId"),
                 "label": label, "kind": "browser.sensitive" if risky else "browser.interact",
                 "text": text, "name": name, "role": element["role"], "opens": own.get("opens", ""), "around": around,
-                "tag": own.get("tag", "")}
+                "toggles": own.get("toggles", {}),
+                "picker": own.get("picker"), "text_focus": own.get("textFocus"),
+                "binding": (own.get("binding"), (cover or {}).get("binding")), "tag": own.get("tag", "")}
 
     async def _node_at(self, sid: str, target: str, x: float, y: float) -> dict:
         """The node under window point (x, y), where a mouse event there lands. Chrome's hit test takes page
@@ -2575,7 +2804,7 @@ class BrowserBroker:
         return await self._describe(sid, target, other, closest=True) or {"tag": "unknown", "text": ""}
 
     async def _type(self, ref: int, text: str, submit: bool, tab: str | None, tainted: bool, clear: bool,
-                    keystrokes: bool = False, by_number: bool = True) -> dict:
+                    keystrokes: bool = False, by_number: bool = True, *, pick: bool = False) -> dict:
         text = str(text)
         target = await self._target_for_ref(tab, ref)
         url, host = await self._web_page(target)
@@ -2623,7 +2852,7 @@ class BrowserBroker:
                 detail["field"] = card_field(node)
             else:
                 detail["text"] = text
-            risky = field == "payment" or own.get("truncated") or await self._commits(
+            risky = field == "payment" or own.get("truncated") or (submit and _payment_action(own.get("submit", ""))) or await self._commits(
                 host, url, "type and press Enter" if submit else "type", element["role"], element["name"],
                 typed=text, nearby=f"field text: {own.get('text', '')}; submit button: {own.get('submit', '')}")
             await self._allow("browser.sensitive" if risky else "browser.interact", host, summary, tainted, **detail)
@@ -2667,19 +2896,35 @@ class BrowserBroker:
                     await self._char(sid, char)
             elif text:
                 await self._send(sid, "Input.insertText", {"text": text})
+            verified = False
             if field_obj and isinstance(before, str):
                 after = await self._call(sid, field_obj, FIELD_TEXT_JS)
+                verified = clear and after == text + "\0"
                 if after == before and not (clear and before.split("\0")[0] == text):   # retyped as it was
                     # Reported as typed, the model sent the same text again and again (a chat's box).
                     raise BrowserError(f"The text did not go into [{ref}] {label}; nothing on the page changed. "
                                        + self._not_a_field(target, ref, label, lead=False))
+            self._edited.add(target)
             navigated = False
             if submit:
+                current = await self._describe(sid, target) or {}
+                if any(current.get(k) != own.get(k) for k in ("binding", "submit")):
+                    raise BrowserError("The form changed after typing. Enter was not pressed. Check the page again.")
                 watch = self._watch_navigation(sid, target)
                 await self._key(sid, "Enter")
                 navigated = await self._settle(sid, watch)
-            result = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted,
-                                         "load" if navigated else "type")
+            plain = (verified and not submit and not keystrokes and field is None
+                     and not risky and element["role"] == "textbox" and own.get("tag") in {"input", "textarea"}
+                     and not own.get("suggests") and tokens <= {"off"})
+            # On an ordinary input, typing is already verified above. When
+            # auto-pick is on, allow a debounce cycle for dynamic forms. A
+            # declared autocomplete still gets the full suggestion timeout.
+            action = "load" if navigated else "type"
+            if plain:
+                action = "field-auto" if pick else "field"
+            result = await self._observe(target, sid, await self._result(target, navigated=navigated), tainted, action)
+            if plain and pick:
+                result["_settled_field"] = True
             if field is None:
                 result["_audit"] = {"text": text}
             return result
@@ -2903,7 +3148,8 @@ class BrowserBroker:
             if key in ACTIVATING_KEYS or (key in CHOOSING_KEYS and focused.get("tag") == "select"):
                 # Enter and Space activate the focused control; Enter also submits its form. In a dropdown list
                 # the arrow keys choose an option, which a page may act on at once.
-                risky = focused.get("tag") in FRAME_TAGS or focused.get("truncated") or await self._commits(
+                risky = (focused.get("tag") in FRAME_TAGS or focused.get("truncated")
+                         or _payment_action(focused.get("text", "")) or _payment_action(focused.get("submit", ""))) or await self._commits(
                     host, url, f"press {key} in", focused.get("tag", ""), focused.get("text", ""),
                     nearby=f"submit button: {focused['submit']}" if focused.get("submit") else "")
                 if focused.get("submit"):
@@ -3009,11 +3255,10 @@ class BrowserBroker:
                 "functionDeclaration": SCROLL_JS, "executionContextId": await self._world(sid, target),
                 "arguments": [{"value": dx * amount}, {"value": dy * amount}], "returnByValue": True})
             outcome = (moved.get("result") or {}).get("value") or {}
-            await asyncio.sleep(0.25)               # pages load more content as they scroll
             result = await self._result(target, scrolled=bool(outcome.get("moved")))
             if "percent" in outcome:
                 result["position"] = f"{outcome['percent']}% of the way down"
-            return await self._observe(target, sid, result, tainted)
+            return await self._observe(target, sid, result, tainted, "scroll" if result["scrolled"] else "")
 
     async def _screenshot(self, tab: str | None, full_page: bool, format: str, quality: int, tainted: bool) -> dict:
         format = {"jpg": "jpeg"}.get(str(format).lower(), str(format).lower())

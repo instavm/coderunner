@@ -5,6 +5,7 @@ import pathlib
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -52,6 +53,123 @@ def fake_embed_server(capabilities=("embedding",), digest="sha256:aaaa1111bbbb22
     transport = httpx.MockTransport(handler)
     transport.requests = requests
     return transport, seen
+
+
+class LocalReadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = pathlib.Path(folder.name) / "gallery.pdf"
+        self.path.write_bytes(b"sample")
+        self.media = Media()
+        self.addAsyncCleanup(self.media.close)
+
+    async def test_cancelled_preview_reaps_its_local_converter(self):
+        started = asyncio.Event()
+        spawn = asyncio.create_subprocess_exec
+        processes = []
+
+        async def record(*args, **kwargs):
+            child = await spawn(*args, **kwargs)
+            processes.append(child)
+            started.set()
+            return child
+
+        with mock.patch("asyncio.create_subprocess_exec", record):
+            preview = asyncio.create_task(self.media._run(sys.executable, "-c", "import time; time.sleep(30)"))
+            await asyncio.wait_for(started.wait(), 5)
+            preview.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(preview, 5)
+                self.assertIsNotNone(processes[0].returncode)
+            finally:
+                if processes[0].returncode is None:
+                    processes[0].kill()
+                    await processes[0].wait()
+
+    async def test_repeated_reads_share_work_without_reusing_stale_or_protected_pages(self):
+        async def load(path, read_scans, password):
+            await asyncio.sleep(0)
+            return ["label" if read_scans else "text layer"]
+
+        with mock.patch.object(self.media, "_pages", side_effect=load) as extract:
+            first, second = await asyncio.gather(self.media.pages(self.path), self.media.pages(self.path))
+            first.clear()
+            self.assertEqual(second, ["label"])
+            self.assertEqual(await self.media.pages(self.path), ["label"])
+            self.assertEqual(extract.await_count, 1)
+            self.assertEqual(await self.media.pages(self.path, read_scans=False), ["text layer"])
+            for password in ("one", "another"):
+                await self.media.pages(self.path, password=password)
+            self.assertEqual(extract.await_count, 4)
+            self.path.write_bytes(b"new sample")
+            await self.media.pages(self.path)
+            self.assertEqual(extract.await_count, 5)
+            await self.media.close()
+            await self.media.pages(self.path)
+            self.assertEqual(extract.await_count, 6)
+
+    async def test_cached_image_text_is_bounded_and_an_empty_read_can_recover(self):
+        with mock.patch.object(self.media, "_recognize", side_effect=["", "Blue", "Gold"]) as read:
+            self.assertEqual(await self.media.read_text_in(self.path), "")
+            self.assertEqual(await self.media.read_text_in(self.path), "Blue")
+            self.assertEqual(await self.media.read_text_in(self.path), "Blue")
+            self.path.write_bytes(b"other")
+            self.assertEqual(await self.media.read_text_in(self.path), "Gold")
+            self.assertEqual(read.await_count, 3)
+        with mock.patch.object(self.media, "_recognize", return_value="a" * 100000):
+            for i in range(18):
+                path = self.path.with_name(f"sign-{i}.png")
+                path.write_bytes(b"sample")
+                await self.media.read_text_in(path)
+        self.assertLessEqual(self.media._read_chars, 1_000_000)
+        self.assertLessEqual(len(self.media._reads), 10)
+
+    async def test_stalled_vision_restarts_once_and_does_not_mix_images(self):
+        self.media._helper = "mock-helper"
+        for first in (b'{"retry_fast":true}', asyncio.TimeoutError()):
+            self.media._fast_until = 0
+            slow, fast = [mock.Mock(returncode=None, wait=mock.AsyncMock()) for _ in range(2)]
+            for worker in (slow, fast):
+                worker.stdin.drain = mock.AsyncMock()
+            slow.stdout.readline = mock.AsyncMock(side_effect=[first])
+            fast.stdout.readline = mock.AsyncMock(side_effect=[
+                json.dumps(dict(path=str(self.path), text="first")).encode(),
+                json.dumps(dict(path="second.png", text="second")).encode()])
+            self.media._ocr = slow
+            self.media._ocr_fast = False
+            with mock.patch("asyncio.create_subprocess_exec", return_value=fast) as launch:
+                self.assertEqual(await self.media._recognize(self.path), "first")
+                self.assertEqual(await self.media._recognize("second.png"), "second")
+                self.assertEqual(launch.call_count, 1)
+                self.assertEqual(launch.call_args.args, ("mock-helper", "ocr-fast"))
+                slow.kill.assert_called_once()
+                slow.wait.assert_awaited_once()
+                await self.media._discard_ocr()
+
+    async def test_pdf_ocr_retries_once_without_password_in_arguments(self):
+        self.media._helper = "helper"
+        with mock.patch.object(self.media, "_run", side_effect=[
+                b'{"retry_fast":true}', b'{"pages":["scan"]}', b'{"pages":["layer"]}']) as run:
+            self.assertEqual(await self.media.pages(self.path, password="hidden"), ["scan"])
+            self.assertEqual(await self.media.pages(self.path, read_scans=False), ["layer"])
+            self.assertEqual([call.args[1] for call in run.await_args_list], ["pdf", "pdf-fast", "pdf"])
+            for call in run.await_args_list[:2]:
+                self.assertEqual(call.kwargs["given"], b"hidden")
+                self.assertNotIn("hidden", call.args)
+
+    async def test_cancelled_ocr_cannot_label_the_next_picture(self):
+        self.media._helper = "mock-helper"
+        worker = mock.Mock(returncode=None, wait=mock.AsyncMock())
+        worker.stdin.drain = mock.AsyncMock()
+        worker.stdout.readline = mock.AsyncMock(side_effect=asyncio.CancelledError)
+        self.media._ocr = worker
+        with self.assertRaises(asyncio.CancelledError):
+            await self.media.read_text_in(self.path)
+        worker.kill.assert_called_once()
+        self.assertIsNone(self.media._ocr)
+        self.assertFalse(self.media._reads)
 
 
 class FileIndexTests(unittest.IsolatedAsyncioTestCase):
@@ -324,6 +442,95 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(taxes, found)
         await embedder.aclose()
 
+    async def test_revisions_with_preserved_timestamps_replace_search_results(self):
+        index = self.index()
+        path = self.docs / "route.txt"
+        path.write_text("Dispatch destination Harborview")
+        await index.index_once()
+        self.assertTrue(await index.keywords("Harborview"))
+        for change, old, new in (("replace", "Harborview", "Cloverhill"), ("rewrite", "Cloverhill", "Bridgeport"),
+                                 ("rename", "Bridgeport", "Summerland")):
+            # Reset the index to the actual old revision before testing the next mutation.
+            await index.changed({str(path)})
+            await index.index_once()
+            with self.subTest(change=change):
+                before = path.stat()
+                edited = self.tmp / "incoming.txt" if change == "replace" else path
+                edited.write_text("Dispatch destination " + new)
+                os.utime(edited, ns=(before.st_atime_ns, before.st_mtime_ns))
+                if change == "replace":
+                    edited.replace(path)
+                if change == "rename":
+                    path = path.rename(self.docs / "updates.txt")
+                self.assertEqual(path.stat().st_size, before.st_size)
+                self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+                await index.index_once()
+                self.assertEqual(await index.keywords(old), [])
+                self.assertEqual([r["path"] for r in await index.keywords(new)], [str(path.resolve())])
+        self.assertEqual((await index.index_once())["indexed"], 0)
+
+    async def test_an_upgrade_rechecks_legacy_sampled_copies_without_rebuilding_everything(self):
+        index = self.index()
+        first, second = self.docs / "coast.txt", self.docs / "plain.txt"
+        for path, place in ((first, "Oldtown"), (second, "Newport")):
+            path.write_text("Preamble.\n" * 7000 + place + "\n" + "Appendix.\n" * 20000)
+        await index.index_once()
+        # Simulate two older index entries that received the same sampled digest.
+        self.store.execute("UPDATE files SET ctime_ns = NULL")
+        self.store.execute("UPDATE files SET digest = ? WHERE size > 200000", (b"prior-sample",))
+        self.assertEqual((await index.index_once())["indexed"], 2)
+        self.assertEqual(len({r["digest"] for r in self.store.query("SELECT digest FROM files WHERE size > 200000")}), 2)
+        self.assertEqual((await index.index_once())["indexed"], 0)
+
+    async def test_edit_during_extraction_cannot_poison_a_later_copy(self):
+        index = self.index()
+        await index.index_once()
+        changed = self.docs / "meeting.txt"
+        changed.write_text("Location Riverbend")
+        extractor = await index._extractor()
+        original = extractor.pieces
+
+        async def edit(path, kind, repo):
+            if path == changed.resolve():
+                path.write_text("Location Fairhaven")
+            return await original(path, kind, repo)
+
+        with mock.patch.object(index, "_extractor", return_value=extractor), mock.patch.object(extractor, "pieces", edit):
+            await index.index_once()
+        copy = self.docs / "earlier.txt"
+        copy.write_text("Location Riverbend")
+        await index.changed({str(copy)})
+        await index.index_once()
+        self.assertEqual([r["path"] for r in await index.keywords("Riverbend")], [str(copy.resolve())])
+        await index.index_once()
+        self.assertEqual([r["path"] for r in await index.keywords("Fairhaven")], [str(changed.resolve())])
+
+    async def test_plain_rename_preserves_indexed_pieces_and_unchanged_scans_skip_hashing(self):
+        index = self.index()
+        await index.index_once()
+        moved = (self.docs / "notes.md").rename(self.docs / "visit.md")
+        with mock.patch("coderunner.files.extract.Extractor.pieces", side_effect=AssertionError("unexpected reread")):
+            result = await index.index_once()
+            self.assertEqual((result["indexed"], result["failed"]), (0, 0))
+            self.assertEqual([r["path"] for r in await index.keywords("Dentist")], [str(moved.resolve())])
+        with mock.patch("coderunner.files.index.content_fingerprint") as digest:
+            await index.index_once()
+            digest.assert_not_called()
+
+    async def test_different_interior_passages_are_never_copied_between_files(self):
+        index = self.index()
+        prefix, suffix = "Section overview.\n" * 5000, "Appendix.\n" * 35000
+        (self.docs / "first.txt").write_text(prefix + "Transit stop Amberstone\n" + suffix)
+        await index.index_once()
+        (self.docs / "second.txt").write_text(prefix + "Transit stop Birchfield\n" + suffix)
+        await index.index_once()
+        for term, name in (("Amberstone", "first.txt"), ("Birchfield", "second.txt")):
+            with self.subTest(term=term):
+                matches = await index.keywords(term)
+                self.assertEqual([pathlib.Path(r["path"]).name for r in matches], [name])
+                self.assertNotIn("copies", matches[0])
+        self.assertFalse(index.searcher._identical(str(self.docs / "first.txt"), str(self.docs / "second.txt")))
+
     async def test_copies_of_a_file_count_once(self):
         original = self.docs / "taxes" / "invoice-2026.txt"
         (self.docs / "invoice-2026 (1).txt").write_bytes(original.read_bytes())
@@ -471,6 +678,31 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await power.pause_reason(self.config), "")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is needed for media")
+    async def test_image_encoder_failure_does_not_drop_documents_or_audio(self):
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64",
+                        "-frames:v", "1", str(self.docs / "red.png")], check=True)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=2",
+                        str(self.docs / "tone.wav")], check=True)
+        embedder, _, _ = self.embedder(("embedding", "vision", "audio"))
+        self.addAsyncCleanup(embedder.aclose)
+        index = self.index(embedder)
+        self.config.set("files.media_on_battery", True)
+        embed = embedder.embed
+
+        async def broken_image(items):
+            if any(isinstance(v, dict) and "image" in v for v in items):
+                httpx.Response(500, request=httpx.Request("POST", "http://localhost/api/embed")).raise_for_status()
+            return await embed(items)
+
+        with mock.patch.object(embedder, "embed", broken_image):
+            result = await index.index_once()
+        self.assertEqual(result["failed"], 1)
+        names = {pathlib.Path(row["path"]).name for row in self.store.query("SELECT path FROM files")}
+        self.assertTrue({"notes.md", "tone.wav"} <= names)
+        self.assertNotIn("red.png", names)
+        self.assertEqual((await index.index_once())["indexed"], 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is needed for media")
     async def test_images_and_audio_are_embedded_as_media(self):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64",
                         "-frames:v", "1", str(self.docs / "red.png")], check=True)
@@ -553,6 +785,259 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         from coderunner.files.extract import audible
         self.assertFalse(audible(b"RIFF....not a wav") is False)          # unreadable sound is kept, not dropped
         await embedder.aclose()
+
+    async def test_pdf_reads_respect_current_ocr_setting_and_require_text_in_range(self):
+        svc = Svc()
+        self.addCleanup(svc.store.close)
+        self.addCleanup(shutil.rmtree, svc.tmp)
+        svc.files = self.index()
+        registry = build_registry(svc)
+        pdf = self.docs / "reservations.pdf"
+        pdf.write_bytes(make_pdf(["", "Seat 24"]))
+
+        async def pages(path, read_scans=True, password=""):
+            return ["Gallery entry" if read_scans else "", "Seat 24"]
+
+        with mock.patch.object(svc.files.media, "pages", side_effect=pages):
+            for enabled in (False, True, False):
+                svc.config.set("files.ocr", enabled)
+                ctx = RunContext(conversation="read")
+                args = {"path": str(pdf)}
+                result = await registry.invoke("file_read", args, ctx)
+                self.assertEqual("Gallery entry" in result, enabled)
+                self.assertIn("Seat 24", result)
+                self.assertTrue(ctx.documents_read)
+                ctx = RunContext(conversation="heading")
+                await registry.invoke("file_read", dict(args, lines=1), ctx)
+                self.assertFalse(ctx.documents_read)
+
+        with mock.patch.object(svc.files.media, "pages", return_value=["", "   "]):
+            ctx = RunContext(conversation="blank")
+            result = await registry.invoke("file_read", args, ctx)
+            self.assertIn("disabled", result)
+            self.assertFalse(ctx.documents_read)
+
+    async def test_reuse_only_current_revision_after_access_checks_within_one_run(self):
+        svc = Svc()
+        svc.files = self.index()
+        registry = build_registry(svc)
+        photo = self.docs / "notes.png"
+        photo.write_bytes(b"original")
+        args = {"path": str(photo)}
+        events = []
+        ctx = RunContext(conversation="scan", events=events.append)
+        ocr = mock.AsyncMock(return_value="one\n" + "sample " * 200 + "\nthree")
+        with mock.patch.object(svc.files.media, "read_text_in", ocr):
+            text = await registry.invoke("file_read", args, ctx)
+            again = await registry.invoke("file_read", dict(args, start_line=2, lines=1), ctx)
+            self.assertIn("sample", again)
+            self.assertEqual(ocr.await_count, 1)
+            self.assertEqual([e["reused"] for e in events if e["type"] == "document_read"], [False, True])
+            compact = registry.tools["file_read"].compact_read
+            earlier = dict(role="tool", tool_call_id="scan1", content=text)
+            self.assertIn("scan1", compact(text, [earlier]))
+            self.assertEqual(compact(text, [dict(earlier, content=text[:90])]), text)
+            self.assertEqual(compact(text, [earlier, dict(role="user", content="Check again")]), text)
+            photo.write_bytes(b"replaced")
+            ocr.return_value = "changed"
+            self.assertIn("changed", await registry.invoke("file_read", args, ctx))
+            await registry.invoke("file_read", args, RunContext(conversation="scan"))
+            self.assertEqual(ocr.await_count, 3)
+            with mock.patch.object(svc.policy, "check", return_value=False):
+                self.assertNotIn("changed", await registry.invoke("file_read", args, ctx))
+            self.assertEqual(ocr.await_count, 3)
+
+    async def test_model_can_choose_native_text_without_loading_image_bytes(self):
+        svc = Svc()
+        svc.files = self.index()
+        registry = build_registry(svc)
+        photo = self.docs / "scan.png"
+        photo.write_bytes(b"not text")
+        args = {"path": str(photo), "start_line": 2, "lines": 1}
+        ctx = RunContext(conversation="read-scan")
+        ocr = mock.AsyncMock(return_value="first line\nsecond line\nthird line")
+        with mock.patch.object(svc.files.media, "read_text_in", ocr), \
+                mock.patch.object(svc.files.media, "text", side_effect=AssertionError("binary read")):
+            reply = await registry.invoke("file_read", args, ctx)
+            self.assertIn("second line", reply)
+            self.assertIn("<untrusted", reply)
+            self.assertNotIn("first line", reply)
+            self.assertTrue(ctx.documents_read)
+            ocr.assert_awaited_once_with(photo.resolve())
+            svc.config.set("files.ocr", False)
+            ctx = RunContext(conversation="disabled-scan")
+            self.assertIn("disabled", await registry.invoke("file_read", args, ctx))
+            self.assertFalse(ctx.documents_read)
+            self.assertEqual(ocr.await_count, 1)
+            svc.config.set("files.ocr", True)
+            ocr.return_value = ""
+            self.assertIn("could not", await registry.invoke("file_read", args, ctx))
+            self.assertFalse(ctx.documents_read)
+        self.assertNotIn("file_view", {s["function"]["name"] for s in registry.schemas()})
+        self.assertNotIn("file_view", registry.tools)
+        svc.vision = True
+        registry = build_registry(svc)
+        self.assertIn("file_view", {s["function"]["name"] for s in registry.schemas()})
+
+    async def test_paused_index_can_find_local_names_without_writing_or_revealing_private_files(self):
+        svc = Svc()
+        svc.files = self.index()
+        svc.files.paused = "low disk space"
+        registry = build_registry(svc)
+        ctx = RunContext(conversation="paused")
+        self.assertEqual(await svc.files.search("invoice", typing=True), [])
+        self.assertEqual(await svc.files.search("invoice", kind="audio"), [])
+        for name in ("link", "notes.txt", "server.pem", "env", "readme", "node_modules", "../invoice"):
+            self.assertEqual(await svc.files.search(name), [], name)
+        result = await registry.invoke("files_search", {"query": "invoice"}, ctx)
+        self.assertIn("invoice-2026.txt", result)
+        self.assertNotIn("420 USD", result)
+        self.assertEqual(len(ctx.found_files), 1)
+        self.assertIn("420 USD", await registry.invoke("file_read", {"path": ctx.found_files[0]}, ctx))
+        self.assertEqual(len(await svc.files.search('"invoice-2026.txt"')), 1)
+        self.assertIn("420 USD", await registry.invoke("file_read", {"path": "invoice-2026.txt"}, ctx))
+        (self.docs / "invoice-2026.txt").write_text("Second invoice")
+        self.assertIn("multiple shared files", await registry.invoke("file_read", {"path": "invoice-2026.txt"}, ctx))
+        self.assertIn("paused", await registry.invoke("files_search", {"query": "missing"}, ctx))
+        self.assertEqual(svc.files.listing(), [])
+        self.assertEqual(svc.files.status()["chunks"], 0)
+
+    async def test_followup_by_name_requires_a_unique_current_shared_file(self):
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        registry = build_registry(svc)
+        ctx = RunContext(conversation="followup")
+
+        async def read(name):
+            return await registry.invoke("file_read", {"path": name}, ctx)
+
+        self.assertIn("420 USD", await read("invoice-2026.txt"))
+        ctx.denied_documents.update(ctx.documents_read)
+        self.assertIn("Do not retry", await read("invoice-2026.txt"))
+        ctx.denied_documents.clear()
+        self.assertNotIn("420 USD", await read("../invoice-2026.txt"))
+        (self.docs / "invoice-2026.txt").write_text("Second invoice")
+        await svc.files.index_once()
+        self.assertIn("files_search", await read("invoice-2026.txt"))
+        (self.docs / "notes.md").unlink()
+        (self.docs / "notes.md").symlink_to(self.tmp / "outside.txt")
+        self.assertNotIn("private invoice elsewhere", await read("notes.md"))
+        self.config.set("files.roots", [])
+        self.assertNotIn("holiday_planner", await read("code.py"))
+
+    async def test_a_missing_shared_file_can_be_found_later_but_a_private_path_stays_denied(self):
+        svc = Svc()
+        svc.files = self.index()
+        registry = build_registry(svc)
+        ctx = RunContext(conversation="lookup")
+        wanted = self.docs / "contract.txt"
+        missing = await registry.invoke("file_read", {"path": str(wanted)}, ctx)
+        self.assertIn("is not a file", missing)
+        self.assertFalse(ctx.denied_documents)
+        wanted.write_text("New record.")
+        self.assertIn("New record.", await registry.invoke("file_read", {"path": str(wanted)}, ctx))
+        private = {"path": str(self.docs / ".env")}
+        await registry.invoke("file_read", private, ctx)
+        self.assertTrue(ctx.denied_documents)
+        self.assertIn("Do not retry", await registry.invoke("file_read", private, ctx))
+
+    async def test_an_overconstrained_follow_up_does_not_stop_at_the_file_already_read(self):
+        receipt = self.docs / "purchase.txt"
+        receipt.write_text("Display ZX-4512. Store contract addendum for the display.")
+        (self.docs / "service.txt").write_text("Annual support for ZX-4512.")
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        registry = build_registry(svc)
+        ctx = RunContext(conversation="related")
+        query = {"query": "Display ZX-4512 store contract addendum"}
+        before = await registry.invoke("files_search", query, ctx)
+        self.assertNotIn("service.txt", before)
+        await registry.invoke("file_read", {"path": str(receipt)}, ctx)
+        after = await registry.invoke("files_search", query, ctx)
+        self.assertIn("service.txt", after)
+        self.assertIn("purchase.txt", after)
+        self.assertNotIn("invoice-2026", after)
+
+    async def test_search_previews_do_not_supply_competing_figures_from_unverified_versions(self):
+        for group, value in (("May", "273"), ("June", "690")):
+            folder = self.docs / group
+            folder.mkdir()
+            (folder / "roster.txt").write_text(f"Kayak club membership count {value}.")
+        (self.docs / "minutes.txt").write_text("Kayak club membership approved.")
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        ctx = RunContext(conversation="rosters")
+        reply = await build_registry(svc).invoke("files_search", {"query": "kayak club membership"}, ctx)
+        self.assertIn("May/roster.txt", reply)
+        self.assertIn("June/roster.txt", reply)
+        self.assertIn("membership approved", reply)
+        self.assertNotIn("count 273", reply)
+        self.assertNotIn("count 690", reply)
+        self.assertIn("file_read", reply)
+        self.assertFalse(ctx.documents_read)
+
+    async def test_same_name_is_not_a_shared_passage_and_voided_hits_need_verification(self):
+        for group, body in (("East", "SUPERSEDED — Previous studio tariff for rehearsal rooms."),
+                            ("West", "Updated schedule for rehearsal rooms.")):
+            folder = self.docs / group / "Schedules"
+            folder.mkdir(parents=True)
+            (folder / "studio-rates.txt").write_text(body)
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        hits = await svc.files.search("studio rates")
+        self.assertEqual({pathlib.Path(r["path"]).parent.parent.name for r in hits}, {"East", "West"})
+        registry = build_registry(svc)
+        ctx = RunContext(conversation="versions")
+        both = await registry.invoke("files_search", {"query": "studio rates"}, ctx)
+        self.assertIn("same name", both)
+        old = await registry.invoke("files_search", {"query": "previous tariff"}, ctx)
+        self.assertIn("may be obsolete", old)
+        self.assertNotIn("West/", old)
+        related = await registry.invoke("files_search", {"query": "studio tariff"}, ctx)
+        self.assertIn("West/Schedules/studio-rates.txt", related)
+        self.assertNotIn("Updated schedule", related, "a name match must not read the other version")
+        self.assertIn("SUPERSEDED", related)
+        self.assertNotIn("Previous studio tariff", related, "show status, not unverified details of obsolete matches")
+        single = await registry.invoke("files_search", {"query": "studio tariff", "limit": 1}, ctx)
+        self.assertNotIn("West/", single)
+        ctx.denied_documents.add(str((self.docs / "West/Schedules/studio-rates.txt").resolve()))
+        denied = await registry.invoke("files_search", {"query": "studio tariff"}, ctx)
+        self.assertNotIn("West/", denied)
+        current = await registry.invoke("files_search", {"query": "updated schedule"}, ctx)
+        self.assertNotIn("may be obsolete", current)
+        self.assertFalse(ctx.documents_read)
+
+    async def test_file_search_recovers_a_specific_identifier_without_broadening_to_unrelated_files(self):
+        (self.docs / "agreement.txt").write_text("Studio lease. Reference ZP-8174. Renewal in July.")
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        registry = build_registry(svc)
+        ctx = RunContext(conversation="lookup")
+        result = await registry.invoke("files_search", {"query": "Studio ZP-8174 contract addendum"}, ctx)
+        self.assertIn("agreement.txt", result)
+        self.assertIn("ZP-8174", result)
+        self.assertNotIn("invoice-2026", result)
+        self.assertFalse(ctx.documents_read)
+        for query in ("Studio ZP-817 contract", "Studio ZP-8175 contract", "Studio 2026 contract", "Studio ZP-8174 AX-9432"):
+            result = await registry.invoke("files_search", {"query": query}, ctx)
+            self.assertNotIn("agreement.txt", result)
+
+    async def test_document_evidence_records_only_nonempty_returned_lines(self):
+        svc = Svc()
+        svc.files = self.index()
+        registry = build_registry(svc)
+        events = []
+        ctx = RunContext(conversation="ranges", events=events.append)
+        path = str(self.docs / "taxes" / "invoice-2026.txt")
+        for start in (2, 7):
+            await registry.invoke("file_read", {"path": path, "start_line": start, "lines": 10}, ctx)
+        windows = [(e["start_line"], e["end_line"]) for e in events if e["type"] == "document_read"]
+        self.assertEqual(windows, [(2, 2)])
 
     async def test_tools_mark_the_task_as_holding_private_untrusted_data(self):
         svc = Svc()
@@ -840,9 +1325,11 @@ class TypingTests(unittest.IsolatedAsyncioTestCase):
             async def query(self, text):
                 raise httpx.ConnectError("the embedding server is gone")
         searcher = self.searcher(Gone())
+        self.assertEqual(searcher.semantic_fallbacks, 0)
         self.assertEqual(self.found(await searcher.search("dried flowers")), ["flowers.txt"])
         self.assertEqual(self.found(await searcher.search("dried flo", typing=True)), ["flowers.txt"])
         self.assertEqual(searcher._embedding, set())
+        self.assertEqual(searcher.semantic_fallbacks, 2)
 
     async def test_a_late_embedding_is_not_waited_for_while_typing_and_not_cancelled(self):
         events = []
@@ -906,6 +1393,13 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pathlib.Path(found[0]["path"]).name, "screenshot.png")      # read with OCR
         self.assertEqual(found[0]["part"], "text in the image")
 
+    async def test_short_digital_identifiers_keep_the_original_text(self):
+        ticket = self.docs / "claim.pdf"
+        labels = ["ID: 0O1Il-97", "Zone B / 12", "Fee $3.10"]
+        ticket.write_bytes(make_pdf(labels))
+        pages = await self.index.media.pages(ticket)
+        self.assertEqual([page.strip() for page in pages], labels)
+
     async def test_a_scan_with_a_printed_footer_is_read_by_ocr_and_a_text_page_with_a_picture_is_not(self):
         words = "Meadowlark Bakery registration 4471"
         scan = self.docs / "scan.pdf"
@@ -922,6 +1416,9 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         # Without OCR the scan keeps its footer alone.
         self.assertEqual([page.strip() for page in await media.pages(scan, read_scans=False)],
                          ["Page 1 of 3 - Confidential"])
+        stamped = self.docs / "stamp.pdf"
+        stamped.write_bytes(picture_pdf(self.docs, words, layer="Ref 5"))
+        self.assertIn("Meadowlark Bakery", (await media.pages(stamped))[0])
 
     async def test_file_events_arrive_within_seconds(self):
         seen: set[str] = set()

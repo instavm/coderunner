@@ -265,6 +265,22 @@ class FitTests(TempHome):
         tight = hardware.Hardware("darwin", "arm64", budget_gb=need / 0.9, bandwidth_gbs=100)
         self.assertEqual(fit.estimate(catalog.get("qwen3.5-9b"), tight, 32768, "llama.cpp")["fit"], "tight")
 
+    def test_automatic_context_follows_apple_ram_model_and_manual_limits(self):
+        cfg = self.config()
+        for ram, ceiling in ((8, 16384), (18, 32768), (36, 65536), (96, 131072), (256, 262144)):
+            hw = apple(ram)
+            self.assertEqual(fit.context_target(hw, cfg, "llama.cpp"), ceiling)
+            entry = dict(catalog.get("qwen3.5-4b"), ctx_max=24576)
+            chosen = fit.candidate(entry, hw, cfg, runtime="llama.cpp")
+            self.assertLessEqual(chosen["ctx"], min(24576, ceiling))
+        self.assertEqual(fit.best_context(dict(entry, ctx_max=4096), hw, runtime="llama.cpp")["ctx"], 4096)
+        self.assertEqual(fit.best_context(entry, hw, runtime="llama.cpp")["ctx"], 24576)
+        self.assertEqual(fit.best_context(dict(entry, ctx_max=4096), hw, target=0, runtime="llama.cpp")["ctx"], 4096)
+        self.assertGreater(fit.candidate(dict(entry, ctx_max=None), hw, cfg, runtime="llama.cpp")["ctx"], 0)
+        cfg.set("models.context", 16384)
+        self.assertEqual(fit.context_target(hw, cfg, "llama.cpp"), 16384)
+        self.assertEqual(fit.context_target(hw, self.config(context=32768), "llama.cpp"), 32768)
+
     def test_context_drops_before_tier(self):
         entry = catalog.get("qwen3.5-9b")
         need16 = fit.estimate(entry, hardware.Hardware("darwin", "arm64", budget_gb=100), 16384, "llama.cpp")["need_gb"]
@@ -695,6 +711,8 @@ class HubTests(TempHome):
         self.assertIn("No model could be set up: Hugging Face is limiting requests", result["error"])
         self.assertEqual(rt.pulled, [])
 
+    # Exercise all eight ranges and verification without allocating a 256 MiB model.
+    @mock.patch.object(hub_module, "PARALLEL_MIN", 4 << 20)
     def test_a_file_at_a_plain_address_comes_in_as_many_ranges_as_asked_and_resumes_with_more(self):
         blob = os.urandom(hub_module.PARALLEL_MIN + 12_345)
         seen = []
@@ -932,6 +950,18 @@ class SmokeTestTests(unittest.TestCase):
         text = '<tool_call>{"name": "add_numbers", "arguments": {"a": 3, "b": 7}}</tool_call>'
         result, checks, _ = self.run_against({"add": {"content": text}})
         self.assertTrue(checks["tool_arguments"]["passed"], checks["tool_arguments"])
+
+    def test_keyword_matches_and_extra_calls_do_not_demonstrate_capability(self):
+        extra = tool_call("get_weather", {"city": "Paris"})
+        result, checks, _ = self.run_against({
+            "ready": {"content": "not ready"},
+            "colour": {"content": "green, not red"},
+            "weather": {"tool_calls": [tool_call("get_weather", {"city": "Paris, Texas"})]},
+            "add": {"tool_calls": [*GOOD["add"]["tool_calls"], extra]},
+        }, vision=True)
+        self.assertFalse(result["passed"])
+        self.assertTrue(all(c["passed"] is False for c in checks.values()), checks)
+        self.assertTrue(smoketest.check_weather({"tool_calls": [tool_call("get_weather", {"city": "Paris, France"})]})[0])
 
     def test_wrong_arguments_fail(self):
         # The failure seen with a 1.7B model: it reported 13 instead of 10.
@@ -2469,10 +2499,12 @@ class BenchCandidatesTests(TempHome):
             model = manager.entry_id(config)
             served.append(model)
             passed, seconds = outcomes[model]
+            passed += len(tasks.TASKS) - 5
             record = {"suite": tasks.SUITE, "date": "2026-11-26", "machine": bench.fingerprint(hw), "model": model,
                       "runtime": config.get("models.runtime"), "runtime_version": "", "build": model,
-                      "passed": passed, "total": 5, "seconds": seconds, "median_request_s": 5.0, "slowed": False,
-                      "tasks": [{"name": t.name, "passed": True, "seconds": seconds / 5} for t in tasks.TASKS]}
+                      "passed": passed, "total": len(tasks.TASKS), "seconds": seconds, "median_request_s": 5.0, "slowed": False,
+                      "tasks": [{"name": t.name, "passed": i < passed, "requests": 1, "seconds": seconds / len(tasks.TASKS)}
+                                  for i, t in enumerate(tasks.TASKS)]}
             tasks.save(record)
             return {"ok": True, **record}
 
@@ -2484,9 +2516,9 @@ class BenchCandidatesTests(TempHome):
             result = manager.bench_candidates(cfg, count=3, hw=hw, progress=lambda m: None, run_tasks=run_tasks,
                                               smoke=fake_smoke({}), decision=False, embedding=False)
         self.assertEqual(served[:2], ["bonsai-2.5-27b", "bonsai-2.5-27b-compact"])
-        # Of the models that passed all 5 tasks, the fastest wins and the rest are removed.
+        # Of the models that passed all tasks, the fastest wins and the rest are removed.
         self.assertEqual(result["model"]["id"], "bonsai-2.5-27b")
-        self.assertEqual(result["model"]["tasks"]["passed"], 5)
+        self.assertEqual(result["model"]["tasks"]["passed"], len(tasks.TASKS))
         self.assertEqual(manager.entry_id(cfg), "bonsai-2.5-27b")
         self.assertIn("bonsai-2.5-27b-compact", prism.removed)
 
@@ -2499,13 +2531,17 @@ class MeasuredTests(TempHome):
         def run(model, seconds, slowed, passed=5):
             tasks.save({"suite": tasks.SUITE, "date": "2026-10-13", "machine": bench.fingerprint(hw), "model": model,
                         "runtime": "prism", "runtime_version": "b1", "build": f"{model}-{slowed}", "passed": passed,
-                        "total": 5, "seconds": seconds, "slowed": slowed, "median_request_s": 5.0,
-                        "tasks": [{"name": t.name, "passed": True, "seconds": seconds / 5} for t in tasks.TASKS]})
+                        "total": len(tasks.TASKS), "seconds": seconds, "slowed": slowed, "median_request_s": 5.0,
+                        "tasks": [{"name": t.name, "passed": i < passed, "requests": 1, "seconds": seconds / len(tasks.TASKS)}
+                                  for i, t in enumerate(tasks.TASKS)]})
         run("bonsai-2-27b-compact", 1113.0, True)
         found = manager._measured(hw)
         self.assertEqual(found[("bonsai-2-27b-compact", "prism")]["seconds"], 1113.0)     # not "unmeasured"
         run("bonsai-2-27b-compact", 900.0, False)
         run("bonsai-2-27b-compact", 1500.0, True)                     # a later slowed run does not replace it
+        self.assertEqual(manager._measured(hw)[("bonsai-2-27b-compact", "prism")]["seconds"], 900.0)
+        replay = dict(tasks.load()[-1], replay=True, slowed=False, seconds=30.0)
+        tasks.save(replay)
         self.assertEqual(manager._measured(hw)[("bonsai-2-27b-compact", "prism")]["seconds"], 900.0)
 
 
@@ -2817,9 +2853,9 @@ class FirstRunTests(TempHome):
         quick = {**viable[-1], "step_s": 1.0, "ability": 2.0}
         self.assertNotIn(entry["id"], [p["model"] for p in fit.presets(hw, [viable[0], quick])])
         tasks.save({"suite": tasks.SUITE, "date": "2026-11-29", "machine": bench.fingerprint(hw), "model": entry["id"],
-                    "runtime": "llama.cpp", "runtime_version": "", "build": entry["id"], "passed": 6, "total": 6,
+                    "runtime": "llama.cpp", "runtime_version": "", "build": entry["id"], "passed": len(tasks.TASKS), "total": len(tasks.TASKS),
                     "seconds": 300.0, "median_request_s": 3.0, "slowed": False,
-                    "tasks": [{"name": t.name, "passed": True, "seconds": 50.0} for t in tasks.TASKS]})
+                    "tasks": [{"name": t.name, "passed": True, "requests": 1, "seconds": 50.0} for t in tasks.TASKS]})
         tested = [c for c in manager._ranked(hw, self.config(), FakeLlama(), None, [entry]) if c["ok"]]
         # Tested here, it ranks as a catalog model would: ahead of those it beats.
         ids = [c["id"] for c in tested]
@@ -3005,6 +3041,37 @@ class StartChoiceTests(TempHome):
         manager.chat_for_start(self.cfg, self.hw, free_gb=12.0)
         with mock.patch.object(runtimes.LlamaCppRuntime, "running", return_value=True):
             self.assertFalse(manager.chat_for_start(self.cfg, self.hw, free_gb=6.0)["low_memory"])
+
+    def test_automatic_context_can_shrink_and_grow_on_a_cold_start_without_switching_models(self):
+        self.cfg.set("models.auto_context", True)
+        self.cfg.set("models.low_memory", {})
+        hw = apple(36)
+        roomy = manager.chat_for_start(self.cfg, hw, free_gb=25)
+        self.assertEqual(roomy["context"], 65536)
+        entry = catalog.get("bonsai-2.5-27b")
+        small = fit.estimate(entry, hw, 16384, "llama.cpp")
+        free = small["need_gb"] + manager.MEMORY_MARGIN_GB + 0.01
+        busy = manager.chat_for_start(self.cfg, hw, free_gb=free)
+        self.assertEqual(busy["context"], 16384)
+        self.assertEqual(self.active(), entry["id"])
+        manager.use_for_run(self.cfg, busy)
+        self.assertEqual(self.cfg.get("models.context"), 16384)
+        self.assertEqual(self.cfg.saved("models.context"), 32768)
+        self.assertEqual(manager.chat_in_use(self.cfg)["context"], 16384)
+        with mock.patch.object(runtimes.LlamaCppRuntime, "running", return_value=True):
+            self.assertEqual(manager.chat_for_start(self.cfg, hw, free_gb=25)["context"], 16384)
+        self.assertEqual(manager.chat_for_start(self.cfg, hw, free_gb=25)["context"], 65536)
+
+    def test_pressure_below_every_window_never_reverts_to_the_largest_allocation(self):
+        self.cfg.set("models.auto_context", True)
+        low = manager.chat_for_start(self.cfg, self.hw, free_gb=1)
+        self.assertTrue(low["low_memory"])
+        self.assertEqual(low["context"], min(fit.CONTEXTS))
+        self.cfg.set("models.low_memory", {})
+        busy = manager.chat_for_start(self.cfg, apple(36), free_gb=1)
+        self.assertFalse(busy["low_memory"])
+        self.assertEqual(busy["context"], min(fit.CONTEXTS))
+        self.assertEqual(self.cfg.saved("models.context"), 32768)
 
     def test_without_a_record_nothing_is_chosen(self):
         self.cfg.set("models.low_memory", {})

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import math
 import pathlib
@@ -221,6 +222,47 @@ class Media:
         self._helper: str | None | bool = False      # False: not looked for yet
         self._ocr: asyncio.subprocess.Process | None = None
         self._ocr_lock = asyncio.Lock()
+        self._fast_until = 0.0
+        self._ocr_fast = False
+        self._reads: dict[tuple, tuple[str, ...]] = {}
+        self._reading: dict[tuple, asyncio.Lock] = {}
+        self._read_chars = 0
+
+    @staticmethod
+    def _version(path: pathlib.Path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (path.absolute(), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    async def _reuse(self, path, mode, load):
+        """Share successful extractions across indexing, line reads and follow-ups in this process."""
+        version = self._version(path)
+        if version is None:
+            return await load()
+        key = (version, mode)
+        lock = self._reading.setdefault(key, asyncio.Lock())
+        try:
+            async with lock:
+                if self._version(path) != version:
+                    return await load()
+                if key in self._reads:
+                    value = self._reads.pop(key)
+                    self._reads[key] = value
+                    return list(value)
+                rows = await load()
+                size = sum(map(len, rows))
+                if (0 < size <= 1_000_000 and any(row.strip() for row in rows)
+                        and self._version(path) == version):
+                    while len(self._reads) >= 16 or self._read_chars + size > 1_000_000:
+                        self._read_chars -= sum(map(len, self._reads.pop(next(iter(self._reads)))))
+                    self._reads[key] = tuple(rows)
+                    self._read_chars += size
+                return rows
+        finally:
+            if self._reading.get(key) is lock and not lock.locked():
+                self._reading.pop(key, None)
 
     async def helper(self) -> str | None:
         if self._helper is False:
@@ -234,9 +276,14 @@ class Media:
             stdin=asyncio.subprocess.DEVNULL if given is None else asyncio.subprocess.PIPE)
         try:
             out, err = await asyncio.wait_for(proc.communicate(given), timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            # A stopped task must not leave a converter running against its
+            # temporary files. Drain the pipes too, even if the child just exited.
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise RuntimeError(f"{pathlib.Path(argv[0]).name} timed out")
         if proc.returncode:
             raise RuntimeError(f"{pathlib.Path(argv[0]).name} failed: {err.decode(errors='replace')[-300:]}")
@@ -254,14 +301,38 @@ class Media:
             raise RuntimeError(out["error"])
         return out
 
+    async def preview_page(self, data: bytes, page: int, *, thumbnail: bool = False) -> tuple[bytes, int]:
+        helper = await self.helper()
+        if not helper:
+            raise RuntimeError("PDF preview unavailable")
+        operation = "thumbnail" if thumbnail else "preview"
+        count, _, png = (await self._run(helper, operation, str(page), given=data, timeout=12)).partition(b"\n")
+        if not count.isdigit() or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise RuntimeError("No page image")
+        return png, int(count)
+
     async def pages(self, path: pathlib.Path, read_scans: bool = True, password: str = "") -> list[str]:
         """The text of each page of a PDF; scanned pages are read with OCR where the macOS helper runs. A locked
         PDF opens with `password`, and raises Locked without it or with a wrong one."""
+        if password:
+            return await self._pages(path, read_scans, password)
+        return await self._reuse(path, ("pdf", read_scans), lambda: self._pages(path, read_scans, ""))
+
+    async def _pages(self, path, read_scans, password):
         helper = await self.helper()
         if helper:
-            out = self._answer(await self._run(helper, "pdf", str(path), str(MAX_PAGES), "1" if read_scans else "0",
-                                               timeout=600, given=password.encode() if password else None))
-            return list(out.get("pages") or [])
+            async def read(mode):
+                return self._answer(await self._run(helper, mode, str(path), str(MAX_PAGES), "1" if read_scans else "0",
+                                                    timeout=600, given=password.encode() if password else None))
+            loop = asyncio.get_running_loop()
+            fast = read_scans and loop.time() < self._fast_until
+            out = await read("pdf-fast" if fast else "pdf")
+            if read_scans and not fast and out == {"retry_fast": True}:
+                self._fast_until = loop.time() + 120
+                out = await read("pdf-fast")
+            if not isinstance(out.get("pages"), list):
+                raise RuntimeError("No PDF page data from the local helper")
+            return out["pages"]
         if self.pdftotext:
             if password and encrypted(path):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -309,11 +380,11 @@ class Media:
             raise Locked("the PDF is password protected; only its name is searchable")
         raise RuntimeError(f"qpdf failed: {err.decode(errors='replace')[-300:]}")
 
-    async def text(self, path: pathlib.Path, password: str = "") -> str:
+    async def text(self, path: pathlib.Path, password: str = "", *, read_scans: bool = True) -> str:
         """The whole text of a text file or document, as the assistant reads it (a locked PDF with `password`)."""
         suffix = path.suffix.lower()
         if suffix == ".pdf":
-            pages = await self.pages(path, password=password)
+            pages = await self.pages(path, read_scans=read_scans, password=password)
             return "\n".join(f"--- page {n} ---\n{page}" for n, page in enumerate(pages, 1))
         if suffix in DOCS:
             if not self.textutil:
@@ -323,25 +394,59 @@ class Media:
 
     async def read_text_in(self, path: pathlib.Path) -> str:
         """Words in a picture (on-device OCR), or "" where the helper is unavailable."""
+        async def recognize():
+            return [await self._recognize(path)]
+        return (await self._reuse(path, "image", recognize))[0]
+
+    async def _recognize(self, path):
         helper = await self.helper()
-        if not helper:
+        if not helper or "\n" in str(path) or str(path).strip() != str(path):
             return ""
         async with self._ocr_lock:
-            if self._ocr is None or self._ocr.returncode is not None:
-                self._ocr = await asyncio.create_subprocess_exec(
-                    helper, "ocr", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL)
-            try:
-                self._ocr.stdin.write(str(path).replace("\n", " ").encode() + b"\n")
-                await self._ocr.stdin.drain()
-                line = await asyncio.wait_for(self._ocr.stdout.readline(), 60)
-                return json.loads(line or b"{}").get("text", "")
-            except (asyncio.TimeoutError, ValueError, OSError, BrokenPipeError):
-                self._ocr.kill()
-                self._ocr = None
-                return ""
+            loop = asyncio.get_running_loop()
+            for attempt in range(2):
+                fast = loop.time() < self._fast_until
+                if self._ocr is not None and self._ocr_fast != fast:
+                    await self._discard_ocr()
+                if self._ocr is None or self._ocr.returncode is not None:
+                    self._ocr = await asyncio.create_subprocess_exec(
+                        helper, "ocr-fast" if fast else "ocr", stdin=asyncio.subprocess.PIPE,
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                    self._ocr_fast = fast
+                try:
+                    self._ocr.stdin.write(str(path).encode() + b"\n")
+                    await self._ocr.stdin.drain()
+                    line = await asyncio.wait_for(self._ocr.stdout.readline(), 15)
+                    answer = json.loads(line)
+                    if not fast and not attempt and answer == {"retry_fast": True}:
+                        self._fast_until = loop.time() + 120
+                        await self._discard_ocr()
+                        continue
+                    if not isinstance(answer, dict) or answer.get("path") != str(path):
+                        raise ValueError("Wrong OCR response")
+                    return answer.get("text", "")
+                except (asyncio.CancelledError, asyncio.TimeoutError, ValueError, OSError) as exc:
+                    # An abandoned reply must not become the next picture's text.
+                    await self._discard_ocr()
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    if isinstance(exc, asyncio.TimeoutError) and not fast and not attempt:
+                        self._fast_until = loop.time() + 120
+                        continue
+                    return ""
+            return ""
+
+    async def _discard_ocr(self):
+        worker, self._ocr = self._ocr, None
+        if worker is not None:
+            if worker.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    worker.kill()
+            await worker.wait()
 
     async def close(self) -> None:
+        self._reads.clear()
+        self._read_chars = 0
         if self._ocr is not None and self._ocr.returncode is None:
             self._ocr.stdin.close()
             try:
@@ -460,7 +565,6 @@ class Extractor:
         return f"{path.name} {kind_description(path, kind)}"
 
     async def pieces(self, path: pathlib.Path, kind: str, repo: str | None = None) -> list[Piece]:
-        title = path.name
         found = [self.name(path, kind=kind)]
         if holds_key(path):                     # a credential: found by its name, its contents never indexed
             return found

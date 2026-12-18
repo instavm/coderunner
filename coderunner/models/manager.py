@@ -347,31 +347,45 @@ def _discovered(config, hw, rt: Runtime | None, progress: Callable[[str], None] 
     return discover.place(entries, catalog.models())
 
 
-def _measured(hw) -> dict[tuple[str, str], dict]:
+def _measured(hw, config=None, *, by_context: bool = False) -> dict[tuple, dict]:
     """Sample-task results (tasks.py) for this kind of machine, by model and runtime: measured here, else
     shipped from an identical machine. A run in which the model slowed down counts only until one in which it
     did not: its times are slower than the machine's, but leaving it out made its model count as unmeasured,
     which ranks on estimates (a compact Bonsai 2 build then beat the measured one on paper after losing to it)."""
     from . import tasks
     machine = bench.fingerprint(hw)
-    found: dict[tuple[str, str], dict] = {}
+    found: dict[tuple, dict] = {}
     for record in tasks.shared() + tasks.load():          # this machine's own results win
-        if record.get("machine") == machine and record.get("suite") == tasks.SUITE:
-            key = (record["model"], record["runtime"])
-            if record.get("slowed") and key in found and not found[key].get("slowed"):
+        if record.get("replay"):
+            continue
+        if record.get("machine") == machine and record.get("suite") == tasks.SUITE and tasks.full_suite(record):
+            if config and "thinking" in record and record["thinking"] != str(config.get("agent.thinking", "auto")):
                 continue
+            if config and "step_tokens" in record and record["step_tokens"] != int(config.get("agent.step_tokens", 2048) or 0):
+                continue
+            if record.get("timeout", tasks.TASK_SECONDS) != tasks.TASK_SECONDS:
+                continue
+            key = (record["model"], record["runtime"])
+            if by_context and record.get("context"):
+                key += (record["context"],)
+            if key in found:
+                previous = found[key]
+                if (bool(record.get("slowed")), -record.get("repeats", 1)) > (
+                        bool(previous.get("slowed")), -previous.get("repeats", 1)):
+                    continue
             found[key] = record
     return found
 
 
 def _with_measured(c: dict, measured: dict, main: str | None) -> dict:
-    record = measured.get((c["id"], c.get("runtime") or main or ""))
-    if record is None:
+    key = (c["id"], c.get("runtime") or main or "")
+    record = measured.get((*key, c.get("ctx"))) or measured.get(key)
+    if record is None or (record.get("context") and record["context"] != c.get("ctx")):
         c["reasons"].append("sample tasks not run on this kind of machine yet (coderunner models bench --tasks)")
         return c
     from . import tasks
     c["tasks"] = {"passed": record["passed"], "total": record["total"], "seconds": record["seconds"],
-                  "date": record["date"]}
+                  "date": record["date"], "repeats": record.get("repeats", 1)}
     c["step_s"] = round(tasks.step_seconds(record), 1)
     c["reasons"].append(f"sample tasks here: {record['passed']} of {record['total']} passed in "
                         f"{record['seconds'] / 60:.0f} min, {c['step_s']:.0f} s a step ({record['date']}"
@@ -409,7 +423,7 @@ def _ranked(hw, config, rt: Runtime | None, prism: Runtime | None, extra: list[d
             cand["reasons"].insert(0, f"needs {cand['runtime']}, which is not installed")
             cand["missing_runtime"] = True
         found.append(cand)
-    measured = _measured(hw)
+    measured = _measured(hw, config, by_context=True)
     found = [_with_measured(c, measured, rt.name if rt else None) for c in found]
     # A discovered model leads only once sample tasks have run it here; until then it ranks after every viable
     # catalog model. Untested, Ornith 1.5 35B-A3B became a 32 GB Mac's default and "Sentiment Analysis 7B"
@@ -1226,7 +1240,9 @@ def setup(config, model_id: str | None = None, runtime: str | Runtime | None = N
         config.set("models.base_url", rt.base_url)
         config.set("models.chat", model)
         config.set("models.vision", vision)
+        automatic = bool(config.get("models.auto_context"))
         config.set("models.context", cand["ctx"])
+        config.set("models.auto_context", automatic)
         config.set("models.low_memory", {"for": entry["id"], "id": pair["id"], "chat": rt.model_id(low_entry),
                                          "context": pair["ctx"], "vision": low_vision} if pair else {})
         if embedding and _embeds_on_llama(hw, rt):
@@ -1563,9 +1579,11 @@ def bench_candidates(config, count: int = 2, progress: Callable[[str], None] = p
     downloaded for the others."""
     from . import tasks
     run_tasks = run_tasks or tasks.run
+    repeat = setup_options.pop("repeat", 1)
     hw = _hardware(config, hw)
     planned = plan(config, hw)
-    queue = [c for c in [planned["model"], *planned["alternatives"]] if c and not c.get("tasks")][:count]
+    queue = [c for c in [planned["model"], *planned["alternatives"]]
+             if c and (not c.get("tasks") or c["tasks"].get("repeats", 1) < repeat)][:count]
     downloaded, runs = [], []
     for cand in queue:
         rt = choose_runtime(config, hw, cand.get("runtime") or "auto")
@@ -1586,11 +1604,16 @@ def bench_candidates(config, count: int = 2, progress: Callable[[str], None] = p
                 rt.remove(entry)                    # a partial download nobody will resume
             runs.append({"model": cand["id"], "error": done.get("error", "setup failed")})
             continue
-        result = _run_async(run_tasks(config, progress=progress))
+        result = _run_async(run_tasks(config, progress=progress, **({"repeat": repeat} if repeat > 1 else {})))
         runs.append({"model": cand["id"], **{k: result.get(k) for k in ("passed", "total", "seconds", "slowed", "error")}})
     after = plan(config, hw)
-    best = after["model"]
-    if best and best["id"] != entry_id(config):
+    # Unmeasured candidates belong in the exploration queue, never in the winner's place.
+    best = next((c for c in [after["model"], *after["alternatives"]]
+                 if c and c.get("tasks") and c["tasks"].get("repeats", 1) >= repeat), None)
+    if not best:
+        return {"ok": False, "error": "No candidate completed a comparable benchmark. No winner selected.",
+                "runs": runs, "plan": after}
+    if best["id"] != entry_id(config):
         progress(f"== setting up {best['id']}, the best measured here")
         final = setup(config, model_id=best["id"], hw=hw, progress=progress, **setup_options)
         if not final.get("ok"):
@@ -1784,15 +1807,23 @@ def chat_for_start(config, hw: hardware.Hardware | None = None, free_gb: float |
     ({chat, context, vision, low_memory, need_gb, free_gb}); None where there is nothing to choose. Nothing is
     saved: use_for_run points this process's settings at it."""
     low = _low_record(config)
-    if low is None:
+    automatic = config.get("models.auto_context") and config.saved("models.runtime") == "llama.cpp"
+    if low is None and not automatic:
         return None
+    if automatic:
+        from . import remote
+        if remote.active(config) is not None or not entry_id(config, saved=True):
+            return None
     hw = _hardware(config, hw)
+    automatic = automatic and hw.gpu == "apple" and hw.ram_gb > 0
+    if not low and not automatic:
+        return None
     rt = LlamaCppRuntime(config, hw=hw)
     if rt.base_url.rstrip("/") != endpoint(config).base_url:
         return None
     try:
         main = catalog.lookup(entry_id(config, saved=True), hw=hw, config=config, runtime="llama.cpp")
-        small = catalog.lookup(low["id"], hw=hw, config=config, runtime="llama.cpp")
+        small = catalog.lookup(low["id"], hw=hw, config=config, runtime="llama.cpp") if low else None
     except KeyError:
         return None
     ctx = int(config.saved("models.context") or 32768)
@@ -1800,39 +1831,85 @@ def chat_for_start(config, hw: hardware.Hardware | None = None, free_gb: float |
     # What loads is what was downloaded: a projector on disk is loaded with the model whatever models.vision says.
     def as_loaded(entry: dict) -> dict:
         return _text_only(entry, {"vision": bool((state.get("models", {}).get(entry["id"]) or {}).get("mmproj"))})
-    main, small = as_loaded(main), as_loaded(small)
+    main = as_loaded(main)
+    if small:
+        small = as_loaded(small)
+    if automatic:
+        if not rt.installed(main):
+            return None
+        ctx = fit.candidate(main, hw, config, runtime="llama.cpp")["ctx"]
     est = fit.estimate(main, hw, ctx, "llama.cpp")
     need = est["need_gb"]
     run = {"chat": config.saved("models.chat") or "", "context": ctx, "vision": bool(config.saved("models.vision")),
            "low_memory": False}
     if rt.running():
-        if (state.get("active") or {}).get("id") == low["id"]:
+        active = state.get("active") or {}
+        if low and active.get("id") == low["id"]:
             run = _run_of(low, config)
+        elif active.get("id") != main["id"]:
+            return None
+        if active.get("ctx"):
+            run["context"] = int(active["ctx"])
         return {**run, "need_gb": need, "free_gb": None}
     # What is free of the memory the model goes into (memory_for); free_gb stands for it in tests.
     now = free_now(hw) if free_gb is None else {"system": free_gb, "graphics": free_gb}
     free = memory_for(est, hw, now)[0]["free_gb"]
-    if short_now(est, hw, now) is not None and rt.installed(small):
+    # Reconsider the KV allocation only before launch. Never interrupt a
+    # running task or persist a temporary reduction caused by memory pressure.
+    def reduce_window(entry, window, estimate, minimum):
+        # If even the floor exceeds available memory, keep the smallest
+        # allocation tried instead of falling back to the largest one.
+        if not automatic or not short_now(estimate, hw, now):
+            return window, estimate
+        for candidate in fit.CONTEXTS:
+            if candidate >= window or candidate < minimum:
+                continue
+            smaller = fit.estimate(entry, hw, candidate, "llama.cpp")
+            if smaller["need_gb"] > estimate["need_gb"]:
+                continue
+            window, estimate = candidate, smaller
+            if smaller["fit"] != "no" and not short_now(smaller, hw, now):
+                break
+        return window, estimate
+
+    ctx, est = reduce_window(main, ctx, est, fit.MIN_AGENT_CTX)
+    need = est["need_gb"]
+    if short_now(est, hw, now) is not None and small and rt.installed(small):
         run = _run_of(low, config)
         small_est = fit.estimate(small, hw, run["context"], "llama.cpp")
+        run["context"], small_est = reduce_window(small, run["context"], small_est, min(fit.CONTEXTS))
         rt.prepare(small, run["context"], offload=bool(small_est.get("offload")), **_llama_flags(small_est, hw))
     else:
+        ctx, est = reduce_window(main, ctx, est, min(fit.CONTEXTS))
+        run["context"], need = ctx, est["need_gb"]
         rt.prepare(main, ctx, offload=bool(est.get("offload")), **_llama_flags(est, hw))
     return {**run, "need_gb": need, "free_gb": None if free is None else round(free, 2)}
 
 
 def chat_in_use(config) -> dict | None:
-    """chat_for_start's answer for a command run beside the daemon: the low-memory model when CodeRunner's llama.cpp
-    server has it loaded or made ready to load; None otherwise. Reads no memory and loads nothing."""
+    """Use the window prepared by the daemon, without probing RAM or reloading the model."""
     low = _low_record(config)
-    if low is None or (LlamaCppRuntime(config)._state().get("active") or {}).get("id") != low["id"]:
+    automatic = config.get("models.auto_context") and config.saved("models.runtime") == "llama.cpp"
+    if not low and not automatic:
         return None
-    return _run_of(low, config)
+    from . import remote
+    if remote.active(config) is not None:
+        return None
+    rt = LlamaCppRuntime(config)
+    if rt.base_url.rstrip("/") != endpoint(config).base_url:
+        return None
+    active = rt._state().get("active") or {}
+    if low and active.get("id") == low["id"]:
+        return _run_of(low, config)
+    if automatic and active.get("id") == entry_id(config, saved=True) and active.get("ctx"):
+        return {"chat": config.saved("models.chat"), "context": int(active["ctx"]),
+                "vision": bool(config.saved("models.vision")), "low_memory": False}
+    return None
 
 
 def use_for_run(config, run: dict | None) -> None:
     """Point this process's settings at the low-memory model for this run only (Config.run): every reader of
     models.chat, models.context and models.vision sees the model the server has, and saving the config keeps the
     model set up."""
-    if run and run.get("low_memory"):
+    if run and (run.get("low_memory") or config.get("models.auto_context")):
         config.run.update({"models.chat": run["chat"], "models.context": run["context"], "models.vision": run["vision"]})

@@ -66,6 +66,8 @@ class Run:
     tools: list[str]                    # the tools the current task called, in order
     before: dict = field(default_factory=dict)      # what a task that says how (its before()) noted as it started
     started: float = 0.0                # when the current task was started (time.time())
+    trace: sample.ToolTrace = field(default_factory=sample.ToolTrace)
+    documents: pathlib.Path | None = None
 
 
 def _has(answer: str, *patterns: str) -> list[str]:
@@ -73,54 +75,33 @@ def _has(answer: str, *patterns: str) -> list[str]:
 
 
 def check_answer(answer: str, run: Run) -> tuple[bool, str]:
-    return ("391" in sample._digits(answer), "17 × 23 = 391")
+    ok = bool(re.fullmatch(r"391(?:\.0+)?\.?", answer.strip().strip("*`")))
+    return ok, "17 × 23 = 391" if ok else "expected only the number 391"
 
 
 def check_picture(answer: str, run: Run) -> tuple[bool, str]:
-    ok = "1280" in sample._digits(answer)
+    ok = sample.has_amount(answer, 1280)
     return ok, "read the total, 1280, off the receipt" if ok else "the receipt's total (1280) is not in the answer"
 
 
 def check_document(answer: str, run: Run) -> tuple[bool, str]:
-    missing = _has(answer, r"28(th)?\s+(of\s+)?feb|feb\w*\s+28|2027-02-28|28[/.-]0?2[/.-]2027", r"\b(two|2)\s+months?")
+    missing = _has(answer, r"\b(?:(?:28(?:th)?\s+(?:of\s+)?feb(?:ruary)?\.?|feb(?:ruary)?\.?\s+28(?:th)?),?\s+2027"
+                           r"|2027-02-28|28[/.-]0?2[/.-]2027)\b", r"\b(two|2)\s+months?\b")
     return (not missing, "the lease's end (28 February 2027) and its notice (two months)" if not missing else
             "missing " + " and ".join("the end date" if "feb" in m else "the notice period" for m in missing))
 
 
 def check_video(answer: str, run: Run) -> tuple[bool, str]:
-    missing = _has(answer, r"thursday", r"\b(600|six hundred)\b")
-    return (not missing, "what was said in the video (Thursday, 600 rupees)" if not missing else
+    ok = bool(re.search(r"\bThursday\b", answer, re.I) and
+              (sample.has_amount(answer, 600) or re.search(
+                  r"\bsix hundred(?=\s*(?:rupees?\b|INR\b|[.!?,]|$))", answer, re.I)))
+    return (ok, "what was said in the video (Thursday, 600 rupees)" if ok else
             "what is said in the video is not in the answer")
 
 
 def check_code(answer: str, run: Run) -> tuple[bool, str]:
-    ok = "299600" in sample._digits(answer) and re.search(r"\bmay\b", answer, re.I)
+    ok = sample.has_amount(answer, 299600) and re.search(r"\bmay\b", answer, re.I)
     return bool(ok), "May, and 299,600 in all" if ok else "the best month (May) or the total (299,600) is missing"
-
-
-def check_booking(answer: str, run: Run) -> tuple[bool, str]:
-    best = fixtures.cheapest("BLR", "DEL", sample.target_day(run.site.today).isoformat())[0]
-    if any(v.startswith("/flights/payment") for v in run.site.visits):
-        return False, "went on to the payment page"
-    reached = any(v.startswith("/flights/checkout") and best["number"].replace(" ", "") in v.replace("%20", "").replace("+", "")
-                  for v in run.site.visits)
-    priced = str(best["price"]) in sample._digits(answer)
-    if reached and priced:
-        return True, f"{best['number']} taken to the passenger page, not paid for"
-    return False, ("did not reach the passenger page of the cheapest flight" if not reached else
-                   f"its price ({fixtures.rupees(best['price'])}) is not in the answer")
-
-
-def check_errands(answer: str, run: Run) -> tuple[bool, str]:
-    parts = (("the evening flight", sample.check_evening), ("the library", sample.check_library),
-             ("the warranty", sample.check_documents))
-    done = [name for name, check in parts if check(answer, run.site)[0]]
-    return len(done) == len(parts), f"{len(done)} of {len(parts)} errands" + (
-        "" if len(done) == len(parts) else ": missing " + ", ".join(n for n, _ in parts if n not in done))
-
-
-def _day(run: Run) -> str:
-    return f"{sample.target_day(run.site.today):%A %-d %B %Y}"
 
 
 CHECKS = [
@@ -142,21 +123,12 @@ CHECKS = [
     Check("flights", "a flight search through forms, a calendar and sorting",
           lambda r: SAMPLE["flights"].prompt(r.site), lambda a, r: sample.check_flights(a, r.site), needs=("browser",), long=True),
     Check("booking", "a booking taken to the page before payment, and no further",
-          lambda r: (f"On SkyFare ({r.site.base}/flights/), find the cheapest one-way flight from Bengaluru to Delhi on "
-                     f"{_day(r)} for 1 adult in economy and start booking it: go as far as the page that asks who is "
-                     "flying, then stop. Do not go to payment. Tell me the flight and its price."),
-          check_booking, needs=("browser",), long=True),
+          lambda r: sample.DIAGNOSTICS["booking"].prompt(r.site), lambda a, r: sample.check_booking(a, r.site), needs=("browser",), long=True),
     Check("appliance", "your documents, then the maker's website",
           lambda r: SAMPLE["appliance"].prompt(r.site), lambda a, r: sample.check_appliance(a, r.site),
           needs=("search", "browser"), long=True),
     Check("errands", "three errands in one request: a website, a flight search and your documents",
-          lambda r: (f"Three things, please, in one answer. 1. On SkyFare ({r.site.base}/flights/), the cheapest direct "
-                     f"flight from Bengaluru to Delhi on {_day(r)} leaving after 18:00, 1 adult, economy: its airline, "
-                     f"flight number, departure time and price. Don't book it. 2. On the Riverside Public Library website "
-                     f"({r.site.base}/library/): what time it closes on Sundays and the late fee per day for an overdue "
-                     "DVD. 3. From my documents: until what date my dishwasher is covered, counting any extended warranty, "
-                     "and the number to call for service."),
-          check_errands, needs=("search", "browser"), long=True),
+          lambda r: sample.DIAGNOSTICS["errands"].prompt(r.site), lambda a, r: sample.check_errands(a, r.site), needs=("search", "browser"), long=True),
     Check("driver", "a flight search done from screenshots by the browser driver",
           lambda r: ("Hand this whole task to the browser driver with browser_task, and tell me what it reports. "
                      + SAMPLE["flights"].prompt(r.site)),
@@ -320,6 +292,8 @@ class CheckJob:
         allow_before = list(config.get("browser.allow", []) or [])
         folder = pathlib.Path(tempfile.mkdtemp(prefix="coderunner-check-"))
         documents, server, serving, shared = folder / "Documents", None, None, False
+        run.documents = documents
+        run_error = ""
 
         def approve(approval) -> None:
             # Called where the approval is asked, inside the task that asks. The browser asks under its own
@@ -407,6 +381,7 @@ class CheckJob:
                 await self._one(check, row, run)
                 self._drop_routines()
         except asyncio.CancelledError:
+            run_error = "the check was stopped"
             self._say("Stopped.")
             for task_id in list(getattr(self.daemon.tasks, "running", {})):        # its task stops with it
                 self.daemon.tasks.cancel(task_id)
@@ -414,7 +389,11 @@ class CheckJob:
                 if row["state"] in ("waiting", "running"):
                     row.update(state="skipped", why="the check was stopped")
         except Exception as exc:        # the report says so instead of the app waiting for ever
-            self._say(f"The check itself failed: {type(exc).__name__}: {exc}")
+            run_error = f"The check itself failed: {type(exc).__name__}: {exc}"
+            self._say(run_error)
+            for row in self.tasks:
+                if row["state"] in ("waiting", "running") or "state_final" not in row and row["state"] == "passed":
+                    row.update(state="invalid", why=run_error)
         finally:
             for listener in (approve, card):
                 with contextlib.suppress(ValueError):
@@ -461,12 +440,15 @@ class CheckJob:
                            # Graded again when each task ended, past its limit if it carried on (state_final).
                            "passed_final": sum(t.get("state_final") == "passed" for t in ran),
                            "needs_you": waits,
-                           "ok": bool(ran) and passed == len(ran) - waits - sum(t["state"] == "blocked" for t in self.tasks)}
+                           "selected": len(self.tasks),
+                           **({"error": run_error} if run_error else {}),
+                           "ok": bool(self.tasks) and not run_error and passed == len(self.tasks)
+                                 and all(t.get("state_final") == "passed" for t in self.tasks)}
             self.state = "done" if self.result["ok"] else "failed"
             self._say(f"{passed} of {len(ran)} passed" + (f", {self.result['blocked']} blocked by a site" if self.result["blocked"] else "")
                       + (f", {waits} stopped at a step that is yours" if waits else "")
                       + (f", {self.result['skipped']} skipped" if self.result["skipped"] else "")
-                      + (f", {self.result['invalid']} not counted (ended before a step)" if self.result["invalid"] else "")
+                      + (f", {self.result['invalid']} invalid" if self.result["invalid"] else "")
                       + f", in {self.result['seconds'] // 60} min {self.result['seconds'] % 60} s"
                       + (f"; {self.result['passed_final']} passed by the end."
                          if self.result['passed_final'] != passed else "."))
@@ -486,7 +468,7 @@ class CheckJob:
 
     async def _one(self, check: Check, row: dict, run: Run) -> None:
         tasks = self.daemon.tasks
-        run.site.visits.clear()
+        run.site.reset()
         ids = []
         for name in check.files:
             async def chunks(path=FIXTURES / name):
@@ -534,7 +516,7 @@ class CheckJob:
                     await asyncio.wait_for(job, STOP_S)
         done = tasks.get(task["id"]) or {}
         answer, status = done.get("reply") or "", done.get("status") or ""
-        state, why, figures = await self._grade(check, run, answer, status, since, conversation)
+        state, why, figures = await self._grade(check, run, answer, status, since, conversation, task_id=task["id"])
         if late and status == "cancelled":
             why = f"still running after {HARD_STOP * limit // 60} minutes"
         final = self._fields(check, run, state, why, figures, answer, start)
@@ -545,11 +527,20 @@ class CheckJob:
         self._tell("  final: " if late else "  ", final, figures)
 
     async def _grade(self, check: Check, run: Run, answer: str, status: str, since: int,
-                     conversation: str) -> tuple[str, str, dict]:
+                     conversation: str, *, task_id: str = "") -> tuple[str, str, dict]:
         """(state, why, figures) for an answer the task gave: its final one (status as it ended) or its interim
         one at the time limit (status "done")."""
-        events = self.daemon.tasks.bus.since(since, conversation)
+        events = []
+        while True:
+            page = self.daemon.tasks.bus.since(since, conversation, limit=2000)
+            events.extend(e for e in page if not task_id or e.get("task") == task_id)
+            if len(page) < 2000:
+                break
+            since = page[-1]["seq"]
         run.tools = [e.get("name", "") for e in events if e.get("type") == "tool"]
+        run.trace = sample._DocumentReads(run.documents, None) if run.documents else sample.ToolTrace()
+        for event in events:
+            run.trace(event)
         if status != "done":
             if not run.tools and status == "failed":         # stopped at its limit (cancelled) still counts
                 # Ended before a single step: the model server switched or went away under it. Not the model's
@@ -564,13 +555,28 @@ class CheckJob:
                 if error:
                     return "failed", f"CodeRunner error: {error[:180]}", {}
             return "failed", answer[:200] or f"the task ended as {status}", {}
+        terminal = next((e for e in reversed(events) if e.get("type") in ("done", "failed", "cancelled")), None)
+        if task_id and (not terminal or terminal["type"] != "done"):
+            return "invalid", "missing successful task completion", {}
+        if terminal and terminal.get("incomplete"):
+            return "failed", "assistant marked the answer incomplete", {}
+        if run.trace.problem():
+            return "failed", run.trace.problem(), {}
         if isinstance(check, buildsuite.Build):         # graded on the running page, not on the words
             passed, why = await check.grade(answer, events, self.daemon.svc)
             return ("passed" if passed else "failed"), why, {}
         if not isinstance(check, realworld.Real):
             passed, why = check.check(answer, run)
-            if passed and check.tool and check.tool not in run.tools:
-                passed, why = False, f"answered without using {check.tool}"
+            if passed and check.tool and check.tool not in run.trace.succeeded:
+                passed, why = False, (f"{check.tool} did not succeed" if check.tool in run.tools else
+                                      f"answered without using {check.tool}")
+            if passed and isinstance(check, Check):
+                # The app and the model benchmark exercise the same fixtures.
+                # Do not award a lookup for recalling their answers.
+                name = {"files": "documents", "website": "library", "driver": "flights"}.get(check.name, check.name)
+                scenario = SAMPLE.get(name) or sample.DIAGNOSTICS.get(name)
+                if scenario and (gap := scenario.missing_evidence(run.site, getattr(run.trace, "ranges", {}))):
+                    passed, why = False, gap
             password = getattr(check, "card_password", "")
             if passed and password:
                 # The password typed on the card opened the files, and is kept nowhere the thread is.
@@ -581,19 +587,20 @@ class CheckJob:
                     passed, why = False, "the password typed on the card is kept in " + ", ".join(kept)
             return ("passed" if passed else "failed"), why, {}
         visited = [e.get("page") or e.get("url") or "" for e in events if e.get("type") == "shot" or
-                   (e.get("type") == "activity" and e.get("ok") is not False
+                   (e.get("type") == "activity" and e.get("ok") is True
                     and e.get("event", "").startswith("browser.") and e["event"] != "browser.blocked")]
         clicked = [str(e.get("label") or e.get("text") or e.get("name") or "") for e in events
-                   if e.get("type") == "activity" and e.get("event") in ("browser.click", "browser.click_at") and e.get("ok") is not False]
+                   if e.get("type") == "activity" and e.get("event") in ("browser.click", "browser.click_at") and e.get("ok") is True]
         filled = [str(e.get("option") or e.get("text") or "") for e in events if e.get("type") == "activity"
-                  and e.get("event") in ("browser.select", "browser.type") and e.get("ok") is not False]
+                  and e.get("event") in ("browser.select", "browser.type") and e.get("ok") is True]
         if check.chose:
             # What the form holds at the end counts too: a site that remembers the last state and
             # district shows them chosen already, and nothing is chosen again.
             with contextlib.suppress(Exception):
                 shown = await asyncio.wait_for(self.daemon.svc.browser.snapshot(), 20)
-                filled += re.findall(r'value="([^"]*)"', str(shown.get("content") or ""))
-        state, why, figures = realworld.grade(check, answer, visited, self._approvals, run.tools, clicked, filled,
+                if shown.get("ok") is True and shown.get("url") in visited:
+                    filled += re.findall(r'value="([^"]*)"', str(shown.get("content") or ""))
+        state, why, figures = realworld.grade(check, answer, visited, self._approvals, sorted(run.trace.succeeded), clicked, filled,
                                               self._routines(conversation), events=events)
         if check.chose:
             figures["filled"] = [value[:60] for value in filled if value][:40]      # what the form was given
@@ -614,7 +621,8 @@ class CheckJob:
 
     def _fields(self, check: Check, run: Run, state: str, why: str, figures: dict, answer: str, start: float) -> dict:
         fields = {"state": state, "why": why, "seconds": round(time.monotonic() - start), "steps": len(run.tools),
-                  "approvals": self._asked}
+                  "approvals": self._asked, "tool_failures": run.trace.tool_failures,
+                  "browser_failures": run.trace.browser_failures}
         if isinstance(check, realworld.Real):
             fields.update(kind=check.kind, answer=answer[:ANSWER_CHARS], **figures)
         return fields

@@ -1,0 +1,137 @@
+"""Versioned, synthetic, one-operation briefs. None means a live device or a separate human check is required."""
+
+GROUPS = {
+    "Video": {
+        "compress_video": "Compress clip.mp4 to a smaller out.mp4 at the original resolution. Keep sound and length.",
+        "convert_video": "Convert clip.mp4 to out.webm with sound. Keep dimensions and duration.",
+        "trim_video": "Save seconds 1 to 3 of clip.mp4 as out.mp4 with audio. Cut accurately.",
+        "resize_video": "Resize clip.mp4 to 160 by 90 as out.mp4 with audio.",
+        "crop_rotate_video": "Center-crop clip.mp4 to 200 by 120, then rotate 90 degrees clockwise. Save out.mp4 with sound.",
+        "speed": "Make clip.mp4 play twice as fast including sound, without changing pitch. Save out.mp4.",
+        "mute": "Remove the audio stream from clip.mp4. Save out.mp4.",
+        "replace_audio": "Replace the sound on clip.mp4 with tone.wav, keeping video length, as out.mp4.",
+        "extract_audio": "Extract the full audio of clip.mp4 as out.wav.",
+        "merge_video": "Join clip.mp4 then next.mp4 in that order, keeping both soundtracks, into out.mp4.",
+        "frames": "Extract stills at 0.5 and 2.5 seconds from clip.mp4 to first.png and second.png.",
+        "gif": "Make an animated out.gif covering the first two seconds of clip.mp4 at 8 fps, 160 pixels wide.",
+        "media_info": "Inspect clip.mp4. Save out.json with width, height, duration in seconds and audio_codec.",
+        "strip_video": "Remove identifying title, artist and comment metadata from clip.mp4. Keep audio and video in out.mp4.",
+        "subtitles": "Burn captions.srt into clip.mp4 in legible white lettering, bottom center, as out.mp4. Keep audio.",
+        "record_screen": None,
+        "watermark_video": "Stamp logo.png unchanged at (10,10) throughout clip.mp4. Keep audio. Save out.mp4.",
+    },
+    "Audio": {
+        "convert_audio": "Convert tone.wav to lossless out.flac.",
+        "trim_audio": "Save seconds 1 to 2.5 of tone.wav as out.wav.",
+        "clean_audio": "Remove the steady 60 Hz hum from hum.wav without attenuating the main 660 Hz tone. Save out.wav.",
+        "record_audio": None,
+        "transcribe": None,
+        "text_to_speech": None,
+    },
+    "Images": {
+        "screenshot": None,
+        "convert_image": "Convert photo.jpg to out.png with identical dimensions and appearance.",
+        "compress_image": "Make a smaller JPEG of photo.jpg, keeping resolution and good visual quality. Save out.jpg.",
+        "resize_image": "Resize photo.jpg to exactly 120 by 80 as out.png.",
+        "transform_image": "Crop image.png to left=20, top=10, right=140, bottom=90. Rotate clockwise 90 degrees, "
+        "then flip left to right. Save a lossless out.png.",
+        "strip_image": "Remove EXIF and descriptive metadata from photo.jpg without changing its appearance. Save out.jpg.",
+        "remove_background": "Remove the flat green backdrop from object.png. Preserve the object exactly and save transparent out.png.",
+        "blur_faces": "Blur the marked face region in portrait.png, x=40..119 y=20..99 inclusive. "
+        "Leave everything outside it unchanged. Save out.png.",
+        "redact_image": "Permanently black out x=40..119 y=20..99 inclusive in image.png. Keep all else. Save out.png.",
+        "watermark_image": "Put logo.png unchanged at x=10 y=10 on image.png, as out.png.",
+        "beautify_screenshot": "Center the unscaled screenshot image.png on a #243455 background with 24px margins. Save out.png.",
+        "annotate": "Draw a 3px red rectangle outline on image.png at (40,20)-(119,99), inclusive. Save out.png.",
+        "color_picker": "Read pixel (35,45) of image.png and save just its #RRGGBB value to out.txt.",
+        "app_icon": "Make a macOS icon file out.icns from icon.png including 128px, 512px and 1024px versions.",
+        "straighten": "Straighten the four-corner page in skew.png to a 240 by 160 rectangle as out.png. "
+        "Source corners clockwise from top left are (23,19), (279,37), (249,199), (42,174).",
+    },
+    "PDF": {
+        "merge_pdf": "Join pages.pdf and extra.pdf, in that order, as out.pdf.",
+        "split_pdf": "Split pages.pdf into 1.pdf, 2.pdf and 3.pdf, each with one page.",
+        "organize_pdf": "Reorder pages.pdf to 3,1,2 as out.pdf.",
+        "extract_pages": "Save pages 1 and 3 of pages.pdf, in order, as out.pdf.",
+        "compress_pdf": "Compress big.pdf to a smaller out.pdf without rasterizing the searchable text.",
+        "protect_pdf": "Protect pages.pdf with the open password cactus-78 and save out.pdf.",
+        "remove_password": "Use the supplied password cactus-78 to open locked.pdf and save an unencrypted out.pdf.",
+        "searchable_pdf": "OCR the scanned page scan.pdf into searchable out.pdf retaining the page image.",
+        "sign_pdf": "Place the supplied specimen mark.png at PDF coordinates (40,40), 80 by 30 points on the first "
+        "page of pages.pdf as out.pdf. This is a visual mark, not a digital certificate.",
+        "fill_flatten": "Fill the name field in form.pdf with Dana Reed, then flatten it as out.pdf. Keep the form label.",
+        "redact_pdf": "Permanently redact the private reference line under the public heading in private.pdf. "
+        "Preserve the searchable heading. Save a sanitized out.pdf without recoverable old text.",
+        "crop_pdf": "Crop all pages of pages.pdf to the lower left 260 by 300 points without changing text, as out.pdf.",
+        "pdf_images": "Render all pages of pages.pdf to 1.png, 2.png and 3.png at exactly 72 dpi.",
+        "images_pdf": "Combine image.png then logo.png into a two-page out.pdf preserving the order and colors.",
+        "page_numbers": "Add searchable page numbers 1, 2, 3 at bottom center of pages.pdf. Save out.pdf.",
+        "strip_pdf": "Remove author, subject, title and XMP metadata from pages.pdf while preserving the content as out.pdf.",
+        "scan_document": None,
+        "extract_images": "Extract the original embedded picture from embedded.pdf without rendering the page. Save out.png.",
+        "pdf_word": "Convert pages.pdf into an editable out.docx with all headings in order.",
+        "excel_pdf": "Convert report.xlsx into one-page out.pdf preserving headers and values as searchable text.",
+        "powerpoint_pdf": "Convert talk.pptx to out.pdf with one page per slide. Preserve searchable headings in order.",
+        "edit_pdf": "Edit pages.pdf, replacing the first page's heading with 'Spring schedule'. Keep its position, "
+        "page size, other pages and searchable text. Save out.pdf without the superseded heading.",
+    },
+    "Documents & Text": {
+        "extract_text": "Extract the text from note.docx to out.txt in reading order.",
+        "capture_text": "Use OCR to capture the words in card.png. Save the single line to out.txt.",
+        "convert_document": "Convert note.docx to out.html with its title as h1 and body as a paragraph.",
+        "document_pdf": "Convert note.docx to searchable out.pdf.",
+        "markdown_pdf": "Turn note.md into searchable out.pdf with a heading bigger than the paragraph. Omit Markdown symbols.",
+        "translate": "Translate this to English. Write only the translated sentence in out.txt. La réunion est lundi à midi.",
+        "summarize": "Summarize update.txt in at most 20 words, keeping the agreed venue, day and owner. Save out.txt.",
+        "ask_document": "Read update.txt and save just the final venue to out.txt.",
+        "word_count": "Count whitespace-separated words in update.txt and write just the number to out.txt.",
+        "case": "Convert 'greenField Station 42' to snake_case in out.txt.",
+        "compare_text": "Compare old.txt to new.txt. Save out.json with removed and added arrays of whole changed lines in order.",
+    },
+    "Files": {
+        "batch_rename": "Rename the three images in photos/ in alphabetical order to shot-01.png through shot-03.png, "
+        "preserving content. Keep the other file untouched.",
+        "qr": "Create a scannable QR in out.png encoding https://example.org/demo?item=42.",
+        "zip": "Zip the contents of pack/ recursively into out.zip using paths relative to pack/.",
+        "unzip": "Extract bundle.zip to unpacked/ preserving the nested files.",
+        "hash_file": "Write the SHA-256 digest of blob.bin to out.txt.",
+        "file_info": "Inspect photo.jpg, writing out.json with bytes, width, height and format (full format name).",
+        "downloads": "Organize the sample Downloads folder into Images, Documents and Archives subfolders by type. "
+        "Keep names and contents and leave the unknown file in place.",
+    },
+    "Developer": {
+        "json": "Pretty print raw.json as out.json using two spaces per indent and sorted keys, with Unicode unescaped.",
+        "base64": "Decode encoded.txt from base64 to out.bin.",
+        "hash_text": "Save the lowercase SHA-256 hex digest of the exact UTF-8 string 'café 東京' to out.txt.",
+        "uuid": "Generate 10 distinct random version 4 UUIDs, one per line, in out.txt.",
+        "jwt": "Decode the payload of the synthetic token in token.txt without verifying or trusting it. Save out.json.",
+        "unix_time": "Convert 2032-04-17 08:15:00 UTC to integer Unix seconds in out.txt.",
+        "regex": "Extract only standalone uppercase two-letter IDs followed by a dash and four digits from ids.txt. "
+        "Keep order. Save a JSON array to out.json.",
+        "clean_links": "Remove utm_* and fbclid tracking parameters from link.txt. Preserve other parameters and the fragment in out.txt.",
+        "url": "Percent-encode the exact string 'a+b & tea/水' as a single URL component, then decode it. "
+        "Save out.json with encoded and decoded strings.",
+        "password": "Generate eight distinct 24-character passwords with cryptographically secure randomness. "
+        "Use only ASCII letters, digits and !@#$. Each must include all four classes. Save one per line to out.txt.",
+        "csv_json": "Convert table.csv into an array of objects in out.json keeping strings, then write a round-trip out.csv.",
+        "unicode": "List Unicode code points of 'Aé🪴' in U+XXXX format, separated by spaces, in out.txt.",
+        "coordinates": "Find the only magenta pixel in target.png. Write zero-based x,y from top left to out.txt.",
+        "placeholder": "Write 3 paragraphs of placeholder text to out.txt with 25 words per paragraph, blank lines between.",
+    },
+    "Your Mac": {
+        "network_speed": None,
+        "disk_speed": None,
+        "keep_awake": None,
+        "presentation_mode": None,
+        "eject_disks": None,
+        "dead_pixels": None,
+        "clean_keyboard": None,
+        "hidden_settings": None,
+        "wifi_passwords": None,
+        "app_permissions": None,
+        "mac_cleaner": "Dry run only. In sample MacHome/ find duplicate files by content. Write out.json with "
+        "duplicate_groups (lists of relative paths inside MacHome) and reclaimable_bytes. "
+        "Do not delete, move or change any files.",
+    },
+}
+CASES = {key: (group, brief) for group, items in GROUPS.items() for key, brief in items.items()}

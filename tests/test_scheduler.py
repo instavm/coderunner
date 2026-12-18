@@ -290,6 +290,15 @@ class ManageTests(SchedulerTestCase):
 
 
 class TickTests(SchedulerTestCase):
+    async def test_watch_preserves_meaningful_clocks_and_non_latin_updates(self):
+        self.s.add("watch", "every 30m", "Check status", on_change=True, now=FRI)
+        replies = ["Departure at 08:45. Checked at 07:30", "Departure at 08:45. Checked at 08:00",
+                   "Departure at 09:30. Checked at 08:30", "延着", "欠航", "欠航"]
+        for n, reply in enumerate(replies, 1):
+            self.h.reply = reply
+            self.assertEqual(await self.s.tick(FRI + timedelta(minutes=30*n)), 1)
+        self.assertEqual([text for _, _, text in self.h.delivered], [replies[i] for i in (0, 2, 3, 4)])
+
     async def test_runs_only_when_due_and_delivers(self):
         row = self.s.add("brief", "daily 08:00", "Summarise", "telegram", "chat-1", now=ny(2026, 10, 9, 7, 0))
         self.assertEqual(await self.s.tick(ny(2026, 10, 9, 7, 59)), 0)

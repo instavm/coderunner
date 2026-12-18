@@ -209,6 +209,14 @@ def build(trail: list[dict], host: str, request: str) -> dict | None:
     if result is None or start_url is None:
         return None
     recipe = {"host": host, "url": result, "start": start_url, "steps": steps, "saved": time.time()}
+    # A template loses the distinction between a displayed name and the
+    # short code a form actually submitted. Keep only the format of masked
+    # fields, never a previous value or an example from the user's history.
+    query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(done[end]["url"]).query))
+    codes = {slot: len(query[key]) for key, slot in urllib.parse.parse_qsl(urllib.parse.urlsplit(result).query)
+             if re.fullmatch(r"\{[a-z0-9_]+\}", slot) and re.fullmatch(r"[A-Z]{2,5}", query.get(key, ""))}
+    if codes:
+        recipe["codes"] = codes
     while len(render(recipe)) > MAX_CHARS and recipe["steps"]:
         recipe["steps"] = recipe["steps"][:-1]
     return recipe if len(render(recipe)) <= MAX_CHARS else None
@@ -216,6 +224,9 @@ def build(trail: list[dict], host: str, request: str) -> dict | None:
 
 def render(recipe: dict) -> str:
     text = f"- {recipe['host']}: results at {recipe['url']}"
+    if recipe.get("codes"):
+        formats = ", ".join(f"{slot}: {length} uppercase letters" for slot, length in recipe["codes"].items())
+        text += f"; use verified codes ({formats}), not names. If unsure, use the form"
     if recipe.get("steps"):
         text += f"; reached by: open {recipe['start']}, " + ", ".join(recipe["steps"])
     return text
