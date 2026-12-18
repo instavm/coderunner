@@ -69,6 +69,18 @@ class OverviewTests(unittest.TestCase):
                                      model_errors=1, cancellations=2, closed=1, tracked=2,
                                      repeated=4, measured=1, unchanged=2, repeated_writes=2, blocked_writes=3))
 
+    def test_observed_failure_signals_do_not_replace_the_original_verdict(self):
+        stats = simulation_diagnostics([
+            dict(passed=False, why="action mismatch", model_timeouts=1, wake_retries=0,
+                 failure_signals=["missing_action", "missing_action", "extra_action", "other"]),
+            dict(passed=False, why="verification"),  # older build
+            dict(passed=True, failure_signals=[], model_timeouts=0, wake_retries=1)])
+        self.assertEqual((stats["failed"], stats["signal_rows"], stats["action_mismatch"]), (2, 1, 1))
+        self.assertEqual(stats["failure_signals"]["missing_action"], 1)
+        self.assertEqual(stats["failure_signals"]["extra_action"], 1)
+        self.assertNotIn("other", stats["failure_signals"])
+        self.assertEqual((stats["transport_rows"], stats["timed_out"], stats["retried_after_sleep"]), (2, 1, 1))
+
     def test_unscored_interruptions_get_no_credit(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

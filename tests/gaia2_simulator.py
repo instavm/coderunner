@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import fields, is_dataclass
@@ -285,12 +286,32 @@ def main():
     (task_id, _), verdict = next(iter(results.scenario_results.items()))
     if task_id != name or verdict.exception is not None or type(verdict.success) is not bool:
         raise RuntimeError("Incomplete simulator validation") from verdict.exception
-    # The final judge rationale may contain oracle data. Only release a fixed
-    # error class once the session has closed, never the expected sequence.
+    # Only release categorical diagnostics after the session has closed.
+    # The judge rationale may contain the expected sequence and private data.
     rationale = str(verdict.rationale or "").lower()
     reason = failure_category(rationale)
     send("verdict", scenario=name, agent="coderunner", passed=verdict.success,
-         filesystem=FILES_SHA256, observation_version=OBSERVATION_VERSION, why="" if verdict.success else reason)
+         filesystem=FILES_SHA256, observation_version=OBSERVATION_VERSION, why="" if verdict.success else reason,
+         failure_signals=[] if verdict.success else failure_signals(rationale))
+
+
+def failure_signals(rationale):
+    """Keep directions of mismatches, never action names, arguments, counts or judge prose."""
+    text = str(rationale).lower()
+    signals = set()
+    if "counters do not match" in text:
+        for actual, expected in re.findall(r"agent count (\d{1,9}), oracle count (\d{1,9})\b", text):
+            if int(actual) != int(expected):
+                signals.add("missing_action" if int(actual) < int(expected) else "extra_action")
+    for marker, signal in (("more message(s) than agent", "missing_reply"),
+                           ("agent message to user count exceeds", "extra_reply"),
+                           ("reason: causality", "ordering"),
+                           ("reason: tool judge reject", "judge_rejection"),
+                           ("validation called at turn", "unfinished_turns"),
+                           ("this is likely a bug", "environment_mismatch")):
+        if marker in text:
+            signals.add(signal)
+    return sorted(signals)
 
 
 def failure_category(rationale):

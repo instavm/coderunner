@@ -155,7 +155,16 @@ def simulation_diagnostics(rows):
     tracked = [r for r in rows if isinstance(r.get("repeated_calls"), dict)]
     measured = [r for r in tracked if isinstance(r.get("read_metrics"), dict)]
     cuts = [n for r in rows if (n := measured_cuts(r)) is not None]
+    signals = [r["failure_signals"] for r in failed if isinstance(r.get("failure_signals"), list)]
+    # A verdict can include both a missing action and an unrelated extra action.
+    directions = {key: sum(key in flags for flags in signals)
+                  for key in ("missing_action", "extra_action", "missing_reply", "extra_reply",
+                              "ordering", "judge_rejection", "unfinished_turns", "environment_mismatch")}
+    timed = [r for r in rows if type(r.get("model_timeouts")) is int and type(r.get("wake_retries")) is int]
     return dict(
+        **(dict(signal_rows=len(signals), failure_signals=directions) if signals else {}),
+        **(dict(transport_rows=len(timed), timed_out=sum(r["model_timeouts"] > 0 for r in timed),
+                retried_after_sleep=sum(r["wake_retries"] > 0 for r in timed)) if timed else {}),
         failed=len(failed),
         traced=len(cuts), cut_scenarios=sum(n > 0 for n in cuts), cut_replies=sum(cuts),
         completion_tracked=sum(type(r.get("incomplete")) is bool for r in failed),
@@ -515,6 +524,16 @@ def markdown(report):
             f"{stats['measured']} checked for changed content and found {stats['unchanged']} unchanged reads.",
             "",
         ]
+    if stats and stats.get("signal_rows"):
+        flags = stats["failure_signals"]
+        lines += [f"Of {stats['signal_rows']} failures with judge diagnostics, {flags['missing_action']} "
+                  f"missed an action, {flags['extra_action']} included an extra action, "
+                  f"{flags['missing_reply']} missed a reply and {flags['extra_reply']} had extra replies. "
+                  f"{flags['ordering']} had an ordering conflict. These categories can overlap.", ""]
+    if stats and stats.get("transport_rows"):
+        lines += [f"Of {stats['transport_rows']} scenarios with connection diagnostics, "
+                  f"{stats['timed_out']} had a model timeout and {stats['retried_after_sleep']} "
+                  "retried a request after the Mac woke.", ""]
     if stats and stats.get("traced"):
         lines += [f"Of {stats['traced']} scenarios with complete request traces, {stats['cut_scenarios']} "
                   f"hit an output limit ({stats['cut_replies']} interrupted replies).", ""]

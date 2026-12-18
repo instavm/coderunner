@@ -703,6 +703,17 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
                                  ("", "verification")):
             self.assertEqual(failure_category(reason + " secret oracle contents"), expected)
 
+    def test_verdict_directions_exclude_actions_arguments_and_counts(self):
+        from gaia2_simulator import failure_signals
+        reason = ("Agent and oracle counters do not match for the following tools:\n"
+                  "- Tool 'private_lookup': Agent count 0, Oracle count 3\n"
+                  "- Tool 'private_change': Agent count 11, Oracle count 2\n"
+                  "Oracle sent 2 more message(s) than agent.\n"
+                  "Sensitive material. reason: causality\nreason: tool judge reject")
+        self.assertEqual(failure_signals(reason),
+                         ["extra_action", "judge_rejection", "missing_action", "missing_reply", "ordering"])
+        self.assertEqual(failure_signals("Private text. Agent count 1, Oracle count 8"), [])
+
     def test_updates_during_a_blocking_action_arrive_with_its_result(self):
         import sys
 
