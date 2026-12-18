@@ -7,6 +7,7 @@ import copy
 import json
 import re
 import unittest
+from functools import partial
 from unittest.mock import patch
 
 from coderunner.agent import Agent, RunContext, build_registry
@@ -382,8 +383,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                            timings=dict(predicted_n=120, predicted_per_second=rate)) for n in range(30)]
             model = Model(65536, script)
             agent, svc = agent_for(model)
-            make_page = page_text
-            with patch(__name__ + ".page_text", side_effect=lambda n: make_page(n, 8500)):
+            with patch(__name__ + ".page_text", partial(page_text, chars=8500)):
                 reply = await agent.run(RunContext(conversation="slow"), REQUEST)
             self.assertEqual(reply, "K0 is the cheapest.")
             events = compacted(svc)
