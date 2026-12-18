@@ -827,6 +827,7 @@ class Meter:
         self.compactions = []
         self.steps: list[str] = []
         self.failed_calls = 0
+        self.unanswered = self.unanswered_timeouts = 0
         self.timeouts = self.wake_retries = 0
         self.cancelled_calls = 0
         self.unfinished_seconds = 0.0
@@ -910,9 +911,11 @@ class Meter:
                 self.cancelled_calls += 1
             else:
                 self.failed_calls += 1
+                self.unanswered += 1
                 if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)) or isinstance(
                         exc.__cause__, (httpx.TimeoutException, asyncio.TimeoutError)):
                     self.timeouts += 1
+                    self.unanswered_timeouts += 1
             raise
         # A successful final response can hide failed attempts. Only retain
         # client-side reason codes, never the error body or the request.
@@ -959,6 +962,7 @@ class Meter:
                 **({"request_trace": list(self._request_trace()), "compactions": list(self.compactions)}
                    if self.trace else {}),
                 "model_failures": self.failed_calls, "model_cancellations": self.cancelled_calls,
+                "unanswered_requests": self.unanswered, "unanswered_timeouts": self.unanswered_timeouts,
                 "model_timeouts": self.timeouts, "wake_retries": self.wake_retries,
                 "unfinished_model_s": round(self.unfinished_seconds, 3),
                 "read_tokens": sum(r["read"] for r in self.requests) or None,

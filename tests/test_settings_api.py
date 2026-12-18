@@ -293,6 +293,23 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["reason"] for row in report["results"]], ["rejected", "verification"])
         self.assertNotIn("private", str(report))
 
+    def test_recovered_attempts_count_without_masking_the_failed_check(self):
+        from coderunner.eval.workflow_history import Run, recent
+        titles = ["Timeout", "Reconnected", "Closed", "Disconnected", "Older run"]
+        run = Run(self.home, "Checks", "Example", titles, source="simulation")
+        row = dict(requests=2, passed=False, tool_failures=0, browser_failures=0, seconds=3,
+                   model_failures=2, model_timeouts=1, why="action mismatch")
+        run.add(titles[0], dict(row, unanswered_requests=1, unanswered_timeouts=1))
+        run.add(titles[1], dict(row, unanswered_requests=0, unanswered_timeouts=0))
+        run.add(titles[2], dict(row, unanswered_requests=0, unanswered_timeouts=0, closed_during_planning=True))
+        run.add(titles[3], dict(row, unanswered_requests=1, unanswered_timeouts=0))
+        run.add(titles[4], row)
+        run.finish(True)
+        results = recent(self.home)[0]["results"]
+        self.assertEqual([r["reason"] for r in results],
+                         ["timeout", "actions", "simulation_end", "connection", "timeout"])
+        self.assertEqual([r["interruptions"] for r in results], [2] * 5)
+
     def test_simulator_shutdown_is_not_a_connection_failure(self):
         from coderunner.eval.workflow_history import Run, recent
         run = Run(self.home, "Checks", "Example", ["Closed", "Action", "Network"], source="simulation")

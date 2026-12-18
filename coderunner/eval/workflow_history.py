@@ -64,10 +64,11 @@ def _last_execution_failed(row):
 def _reason(row):
     if row["passed"]:
         return ""
-    if row.get("closed_during_planning") is True and not row.get("model_failures"):
+    # Recovered attempts still count as interruptions, but cannot explain a later failed check.
+    if row.get("unanswered_requests", row.get("model_failures")):
+        return "timeout" if row.get("unanswered_timeouts", row.get("model_timeouts")) else "connection"
+    if row.get("closed_during_planning") is True:
         return "simulation_end"
-    if row.get("model_failures"):
-        return "connection"
     if _last_execution_failed(row):
         if row.get("artifact") == "passed":
             return "final_check"

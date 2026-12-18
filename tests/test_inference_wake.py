@@ -89,6 +89,7 @@ class WakeTests(unittest.IsolatedAsyncioTestCase):
         stats = self.meter.summary()
         self.assertEqual((stats["requests"], stats["model_failures"], stats["model_timeouts"]), (1, 2, 1))
         self.assertEqual(stats["request_trace"][0]["retries"], 2)
+        self.assertEqual((stats["unanswered_requests"], stats["unanswered_timeouts"]), (0, 0))
         self.assertNotIn("sensitive", str(stats))
 
     async def test_recovery_survives_option_fallback_and_stays_with_its_own_request(self):
@@ -112,6 +113,10 @@ class WakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.await_count, 1)
         stats = self.meter.summary()
         self.assertEqual((stats["model_timeouts"], stats["wake_retries"]), (1, 0))
+        self.assertEqual((stats["unanswered_requests"], stats["unanswered_timeouts"]), (1, 1))
+        self.meter.reset()
+        self.assertEqual(self.meter.summary()["unanswered_requests"], 0)
+        self.assertEqual(self.meter.summary()["unanswered_timeouts"], 0)
         self.assertNotIn("private detail", str(stats))
 
     async def test_hosted_call_does_not_use_the_sleep_retry(self):
