@@ -783,7 +783,7 @@ def _review_optimum(contract: str, sources: int, messages: list[dict] | None) ->
                                  contract, re.I):
         if messages and re.search(r"\b(?:earliest|latest)\b", contract, re.I):
             from .availability import overlap
-            windows = overlap(messages, sources)
+            windows = overlap(messages, sources, contract)
             if windows:
                 return (windows + " Check these against the source dates and all constraints. Use the requested "
                         "duration and grid. Preserve literal labels after each time placeholder. Return only the requested fields if verified. Do not take any action.")

@@ -37,7 +37,29 @@ def _ranges(text: str):
     return (offset, allowed, blocked) if allowed else None
 
 
-def overlap(messages: list[dict], sources: int) -> str:
+def _start_bound(request: str, intervals: list[tuple[int, int]]) -> tuple[str, int, int | None] | None:
+    """Bound a single start using only continuous availability. Grid and date checks still apply."""
+    order = re.findall(r"\b(earliest|latest)\b", request, re.I)
+    duration = re.findall(r"\b(?:earliest|latest)\s+([1-9]\d{0,3})[- ‑–](minutes?|hours?)\b", request, re.I)
+    if len(order) != 1 or len(duration) != 1:
+        return None
+    # A second quantity could extend the duration or specify a different option.
+    if len(re.findall(r"\b\d+[- ‑–](?:minutes?|hours?)\b", request, re.I)) != 1 or re.search(
+            r"\b(?:each|alternatives|every|all matching|one per|top \d+|ranked|ties)\b", request, re.I):
+        return None
+    count, unit = duration[0]
+    minutes = int(count) * (60 if unit.lower().startswith("hour") else 1)
+    if minutes > 1440:
+        return None
+    direction = order[0].lower()
+    starts = [(a, b - minutes) for a, b in intervals if b - a >= minutes]
+    bound = None
+    if starts:
+        bound = starts[0][0] if direction == "earliest" else starts[-1][1]
+    return direction, minutes, bound
+
+
+def overlap(messages: list[dict], sources: int, request: str = "") -> str:
     """A numeric review aid. Never send document text as an instruction or edit an appointment."""
     if not 2 <= sources <= 8:
         return ""
@@ -64,7 +86,15 @@ def overlap(messages: list[dict], sources: int) -> str:
         return ", ".join(f"{clock(a+delta)}–{clock(b+delta)}" for a, b in intervals)
     if not intervals:
         return "No shared interval among the explicit ranges."
-    result = ["UTC " + windows(0)]
+    zones = [("UTC", 0)]
     for delta in sorted({c[0] for c in calendars} - {0}):
-        result.append(f"UTC{'+' if delta > 0 else '-'}{clock(abs(delta))} " + windows(delta))
-    return "Shared windows from explicit ranges, assuming the same day: " + "; ".join(result) + "."
+        zones.append((f"UTC{'+' if delta > 0 else '-'}{clock(abs(delta))}", delta))
+    result = "Shared windows from explicit ranges, assuming the same day: " + "; ".join(
+        f"{zone} {windows(delta)}" for zone, delta in zones) + "."
+    if selection := _start_bound(request, intervals):
+        direction, minutes, bound = selection
+        if bound is None:
+            return result + f" No continuous window fits {minutes} minutes."
+        clocks = "; ".join(f"{zone} {clock(bound + delta)}" for zone, delta in zones)
+        result += f" For {minutes} minutes, {direction} start before applying grid or other constraints: {clocks}."
+    return result
