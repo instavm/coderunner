@@ -94,7 +94,7 @@ class LiveTask:
             if (len(lines) != len(required) + 1 or not any(url in lines[-1] for url in self.pages)
                     or re.search(r"\$\s*\d", lines[-1])
                     or not all(re.fullmatch(pattern, line.replace("*", ""), re.I)
-                               for pattern, line in zip(required, lines))):
+                               for pattern, line in zip(required, lines[:-1], strict=True))):
                 missing.append("expected each requested row once in order, then a citation")
         if self.one_sentence:
             # Exclude citation destinations and decimals when checking boundaries.

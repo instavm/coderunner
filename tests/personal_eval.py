@@ -151,7 +151,7 @@ def matches(answer, expected, periods=()):
         return False
     if periods and len(periods) != len(wanted):
         return False
-    for i, (value, target) in enumerate(zip(actual, wanted)):
+    for i, (value, target) in enumerate(zip(actual, wanted, strict=True)):
         money = re.fullmatch(r"(?:usd |\$)(\d+)", target)
         if money:
             # Only the requested column's own denominator is redundant.
@@ -297,7 +297,7 @@ async def desk(args, case):
                 observations.append(dict(status=status, deliveries=deliveries.copy()))
                 if status != ("changed", "unchanged", "changed")[phase]:
                     problems.append(f"tick {phase+1}: unexpected delivery status")
-            if len(deliveries) != 2 or not all(matches(a, b) for a, b in zip(deliveries, case.expected[::2])):
+            if len(deliveries) != 2 or not all(matches(a, b) for a, b in zip(deliveries, case.expected[::2], strict=True)):
                 problems.append("incorrect alerts")
 
         try:
@@ -403,7 +403,7 @@ async def main(args):
                           [TITLES[k] for k in names])
             args.action_done = history.action_done
 
-            def record(row):
+            def record(row, rows=rows, history=history, meta=meta):
                 if row["name"] not in names or any(old["name"] == row["name"] for old in rows):
                     raise ValueError("Unexpected or repeated workflow")
                 rows.append(row)

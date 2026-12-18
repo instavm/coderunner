@@ -31,7 +31,10 @@ def verified_files(root):
             raise ValueError("Unexpected Gaia2 filesystem entry")
         if path.is_file():
             with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                checksum = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    checksum.update(block)
+                digest = checksum.hexdigest()
             entries.append((path.relative_to(root).as_posix(), path.stat().st_size, digest))
     inventory = json.dumps(sorted(entries), separators=(",", ":")).encode()
     if hashlib.sha256(inventory).hexdigest() != FILES_SHA256:
@@ -59,7 +62,7 @@ def public_result(value):
                 and 0 <= span[0] <= span[1] <= total and span[1] - span[0] == count == len(rows)):
             rendered = [repr(row) for row in rows]
             parts = ["[" + ", ".join(rendered) + "]", repr(span), str(count), str(total)]
-            body = ", ".join(f"{k}={v}" for k, v in zip(names, parts))
+            body = ", ".join(f"{k}={v}" for k, v in zip(names, parts, strict=True))
             if str(value) == f"{type(value).__qualname__}({body})":
                 return {"metadata": {"range": span, "total": total}, key: rendered}
     return value

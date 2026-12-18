@@ -89,7 +89,7 @@ def comparison(cases, replies=...):
     if not isinstance(replies, list) or len(replies) != len(sheet):
         raise ValueError("Expected one response per sample.")
     scores = []
-    for row, blank, (_, _, expected) in zip(replies, sheet, cases):
+    for row, blank, (_, _, expected) in zip(replies, sheet, cases, strict=True):
         if not isinstance(row, dict) or {**row, "answer": None} != blank or not isinstance(row.get("answer"), str):
             raise ValueError("Keep all samples and prompts in order and supply one text answer per row.")
         scores.append({"sample": row["sample"], "prompt_sha256": hashlib.sha256(row["prompt"].encode()).hexdigest(),

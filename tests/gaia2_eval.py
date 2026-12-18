@@ -89,12 +89,12 @@ async def run(args):
                       source="simulation")
         complete = False
         try:
-            for label, (_, name) in zip(labels, group):
+            for label, (_, name) in zip(labels, group, strict=True):
                 print(name, flush=True)
 
                 actions = 0
 
-                def progress(kind, value):
+                def progress(kind, value, history=history):
                     nonlocal actions
                     actions += int(kind == "action")
                     print(kind, value, flush=True)

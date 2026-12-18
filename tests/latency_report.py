@@ -39,7 +39,7 @@ def report(rounds: list[dict], speeds: list[float]) -> str:
         values = [measure(rows, key)
                   for key in ("requests", "initial_prompt", "largest_prompt", "first_request_s", "seconds", "wrote_tokens")]
         cells = [str(name), f"{sum(r.get('passed') is True for r in rows)}/{len(rows)}"]
-        for value, fmt in zip(values, ("g", "g", "g", ".2f", ".1f", "g")):
+        for value, fmt in zip(values, ("g", "g", "g", ".2f", ".1f", "g"), strict=True):
             cells.append(format(value, fmt) + ("s" if fmt != "g" else "") if value is not None else "—")
         written = values[-1]
         cells.extend(f"{written / s:.1f}s" if written is not None else "—" for s in speeds)

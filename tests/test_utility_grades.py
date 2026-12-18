@@ -1,10 +1,22 @@
 """Adversarial pairs for the text/JSON checks. Only trusted, synthetic files are opened."""
 
-from contextlib import chdir
+from contextlib import contextmanager
+import os
 import json
 from pathlib import Path
 import tempfile
 import unittest
+
+
+@contextmanager
+def chdir(folder):
+    before = Path.cwd()
+    try:
+        os.chdir(folder)
+        yield
+    finally:
+        os.chdir(before)
+
 
 try:
     from utilities.checks import NeedsReview, other, pictures

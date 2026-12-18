@@ -1214,7 +1214,7 @@ class SteerTests(unittest.IsolatedAsyncioTestCase):
                 reads = []
                 correction = "The gate just changed. Check the board again for the new gate."
 
-                async def board(args, ctx):
+                async def board(args, ctx, reads=reads, stage=stage, conversation=conversation, correction=correction, page=page):
                     reads.append(args["url"])
                     if len(reads) == 1 and stage == "during_tool":
                         self.tasks.start(conversation, correction, "admin-token")
@@ -1224,7 +1224,7 @@ class SteerTests(unittest.IsolatedAsyncioTestCase):
                             "Express service to Northbank departs at 10:30. Boarding starts ten minutes "
                             f"before departure.\nGate {gate}\n</untrusted>")
 
-                async def first_answer(messages):
+                async def first_answer(messages, conversation=conversation, correction=correction):
                     self.tasks.start(conversation, correction, "admin-token")
                     return answer("Gate G3.")
 
@@ -1252,12 +1252,12 @@ class SteerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(retry=retry):
                 conversation = "app:opening-" + retry
 
-                async def visit(args, ctx):
+                async def visit(args, ctx, retry=retry):
                     ok = retry != "denied" or not ctx.trail
                     ctx.trail.append({"action": "open", "url": args["url"], "ok": ok})
                     return "Error: access denied" if not ok else "Sold out" if len(ctx.trail) > 1 else "Available"
 
-                async def first(messages):
+                async def first(messages, conversation=conversation):
                     self.tasks.start(conversation, "Please reload the page and check again.", "admin-token")
                     return answer("Available.")
 

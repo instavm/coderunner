@@ -969,47 +969,51 @@ class OwnTabsTests(BrokerTestCase):
 
     async def test_pending_numeric_tab_beats_edited_tabs_without_expanding_the_limit(self):
         token = self.as_task("app:forms")
-        self.addCleanup(current_run.reset, token)
-        await self.broker.open("https://index.example/")
-        first = self.broker._active
-        current_run.get()._pending_browser_tabs = {self.broker._tab_id(first)[1:]}
-        for host in ("notes", "schedule"):
-            await self.broker.open(f"https://{host}.example/")
-            self.broker._edited.add(self.broker._active)
-        await self.broker.open("https://lookup.example/")
-        self.assertIn(first, self.launcher.browser.pages)
-        self.assertIn("P1", self.launcher.browser.pages)
-        self.assertEqual(len(self.broker._edited), 1)
-        self.assertEqual(len(self.broker._opened), 3)
-        self.broker.release("app:forms")
-        self.assertFalse(self.broker._edited)
+        try:
+            await self.broker.open("https://index.example/")
+            first = self.broker._active
+            current_run.get()._pending_browser_tabs = {self.broker._tab_id(first)[1:]}
+            for host in ("notes", "schedule"):
+                await self.broker.open(f"https://{host}.example/")
+                self.broker._edited.add(self.broker._active)
+            await self.broker.open("https://lookup.example/")
+            self.assertIn(first, self.launcher.browser.pages)
+            self.assertIn("P1", self.launcher.browser.pages)
+            self.assertEqual(len(self.broker._edited), 1)
+            self.assertEqual(len(self.broker._opened), 3)
+            self.broker.release("app:forms")
+            self.assertFalse(self.broker._edited)
+        finally:
+            current_run.reset(token)
 
     async def test_grouped_tabs_have_distinct_stable_controls_and_route_to_their_owner(self):
         token = self.as_task("app:compare")
-        self.addCleanup(current_run.reset, token)
-        await self.broker.open("https://fares.example/")
-        self.launcher.browser.ax = SHOP_AX
-        await self.broker.snapshot()
-        first = self.broker._active
-        original = set(self.broker._refs[first])
-        self.assertTrue(original)
-        ref = min(original)
-        label = self.broker._label(ref, None)
-        self.assertTrue(label)
-        await self.broker.open("https://shop.example/")
-        second = self.broker._active
-        self.assertNotEqual(first, second)
-        self.assertFalse(original & set(self.broker._refs[second]))
-        self.assertEqual(self.broker._label(ref, None), label)
-        self.assertEqual(await self.broker._target_for_ref(None, ref), first)
-        await self.broker.snapshot()
-        self.assertEqual(original, set(self.broker._refs[first]))
-        other = self.as_task("app:other")
         try:
-            self.assertEqual(self.broker._label(ref, None), "")
-            self.assertEqual(self.broker.link_destination(ref), "")
+            await self.broker.open("https://fares.example/")
+            self.launcher.browser.ax = SHOP_AX
+            await self.broker.snapshot()
+            first = self.broker._active
+            original = set(self.broker._refs[first])
+            self.assertTrue(original)
+            ref = min(original)
+            label = self.broker._label(ref, None)
+            self.assertTrue(label)
+            await self.broker.open("https://shop.example/")
+            second = self.broker._active
+            self.assertNotEqual(first, second)
+            self.assertFalse(original & set(self.broker._refs[second]))
+            self.assertEqual(self.broker._label(ref, None), label)
+            self.assertEqual(await self.broker._target_for_ref(None, ref), first)
+            await self.broker.snapshot()
+            self.assertEqual(original, set(self.broker._refs[first]))
+            other = self.as_task("app:other")
+            try:
+                self.assertEqual(self.broker._label(ref, None), "")
+                self.assertEqual(self.broker.link_destination(ref), "")
+            finally:
+                current_run.reset(other)
         finally:
-            current_run.reset(other)
+            current_run.reset(token)
 
     async def test_each_task_keeps_to_its_own_tabs(self):
         from coderunner.browser import broker as broker_module
@@ -1870,7 +1874,7 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
         tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
         ctx = SimpleNamespace(tainted=True, trail=[])
         for role, second, clicks in (("textbox", 3, 0), ("searchbox", 3, 0), ("button", 3, 1), ("textbox", 4, 1)):
-            broker._visible_ref = lambda ref, tab=None: {"role": role}
+            broker._visible_ref = lambda ref, tab=None, role=role: {"role": role}
             steps = [{"action": "click", "ref": 3}, {"action": "type", "ref": second, "text": "West"}]
             await tools["browser_batch"].handler({"steps": steps, "tab": "m2"}, ctx)
             self.assertEqual(broker.click.await_count, clicks)
@@ -2464,7 +2468,7 @@ class ApprovalContentTests(BrokerTestCase):
         self.answers["browser.sensitive"] = True
         for changed in (["/other", "post", "", ["USD 41"]], ["/pay", "post", "", ["USD 49"]]):
             browser.labels[111]["binding"] = ["/pay", "post", "", ["USD 41"]]
-            self.while_asking = lambda: browser.labels[111].update(binding=changed)
+            self.while_asking = lambda changed=changed: browser.labels[111].update(binding=changed)
             result = await self.broker.click(4)
             self.assertFalse(result["ok"])
             self.assertIn("nothing was clicked", result["error"])

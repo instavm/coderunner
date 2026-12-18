@@ -503,12 +503,12 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         record = dict(ok=True, suite=tasks.SUITE, repeats=1, total=1, passed=1,
                       tasks=[dict(name="library", requests=1, passed=True)])
 
-        async def child(*args, **kwargs):
-            return await spawn(sys.executable, "-c",
-                               "import sys; sys.stdin.read(); open(sys.argv[1], 'w').write(sys.argv[2]); sys.exit(int(sys.argv[3]))",
-                               args[args.index("--out")+1], json.dumps(result), str(code), **kwargs)
-
         for code, result, ok in ((9, record, False), (0, dict(record, tasks=[]), False), (0, record, True)):
+            async def child(*args, result=result, code=code, **kwargs):
+                return await spawn(sys.executable, "-c",
+                                   "import sys; sys.stdin.read(); open(sys.argv[1], 'w').write(sys.argv[2]); sys.exit(int(sys.argv[3]))",
+                                   args[args.index("--out")+1], json.dumps(result), str(code), **kwargs)
+
             with mock.patch.object(asyncio, "create_subprocess_exec", child), mock.patch.object(tasks, "save") as save:
                 outcome = await suites.tier2_combo_tasks(cfg, names=["library"])
                 self.assertIs(outcome["ok"], ok, outcome)

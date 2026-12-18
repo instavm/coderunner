@@ -17,7 +17,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.load = Mock()
         ct = SimpleNamespace(models=SimpleNamespace(CompiledMLModel=self.load),
                              ComputeUnit=SimpleNamespace(CPU_AND_NE="ane", CPU_ONLY="cpu"))
-        self.enterContext(patch.dict("sys.modules", {"coremltools": ct}))
+        modules = patch.dict("sys.modules", {"coremltools": ct})
+        modules.start()
+        self.addCleanup(modules.stop)
 
     def test_accelerator_fallback_keeps_the_same_function_and_isolated_package(self):
         self.load.side_effect = [RuntimeError("unavailable"), 1, 2, 3]
@@ -44,7 +46,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_index_is_not_a_ranking_failure(self):
         for failed in (0, 2):
             index = SimpleNamespace(index_once=AsyncMock(return_value={"more": False, "failed": failed}),
-                                    status=lambda: {"chunks": 23, "waiting_for_power": int(not failed)})
+                                    status=lambda failed=failed: {"chunks": 23, "waiting_for_power": int(not failed)})
             self.assertEqual(await measure(index), 2)
 
     async def test_empty_index_is_an_infrastructure_failure(self):

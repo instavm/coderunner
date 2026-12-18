@@ -77,7 +77,7 @@ class Shop(sites.Sites):
         self.models = ("Fjord", "Cedar", "Dune")
         self.item = self.models[i]
         self.other = self.models[(i+1) % 3]
-        self.drawbacks = dict(zip(self.models, ("stiff dial", "short cable", "dim display")))
+        self.drawbacks = dict(zip(self.models, ("stiff dial", "short cable", "dim display"), strict=True))
         self.price = 38 + 7*i
         self.shipping = 5 + i
         self.limit = self.price + self.shipping + 2
@@ -313,7 +313,7 @@ async def trial(args, shop, config):
                         problems.append(f"tick {i+1}: missing fresh price")
                     observations.append(dict(deliveries=deliveries.copy()))
                 expected = [shop.price, shop.price - 6]
-                if len(deliveries) != 2 or not all(price_only(v, p) for v, p in zip(deliveries, expected)):
+                if len(deliveries) != 2 or not all(price_only(v, p) for v, p in zip(deliveries, expected, strict=True)):
                     problems.append("incorrect price notifications")
             if issue := shop.grade(answer, clicks):
                 problems.append(issue)

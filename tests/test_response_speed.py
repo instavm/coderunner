@@ -36,7 +36,7 @@ class ResponseSpeedTests(unittest.IsolatedAsyncioTestCase):
                                 llm=SimpleNamespace(model="local"))
         for extra, valid in [({"reasoning_content": "private"}, True), ({"reasoning": "private"}, True),
                              ({"tool_calls": [{"id": "x"}]}, False)]:
-            def respond(request):
+            def respond(request, extra=extra):
                 events = [{"choices": [{"delta": delta, "finish_reason": end}]} for delta, end in
                           [(extra, None), ({"content": "O"}, None), ({"content": "K"}, "stop")]]
                 events.append({"usage": {"completion_tokens": 109}})
@@ -53,7 +53,7 @@ class ResponseSpeedTests(unittest.IsolatedAsyncioTestCase):
         agent = SimpleNamespace(_schemas=lambda: [], _system=lambda: "", skill="text",
                                 llm=SimpleNamespace(model="local"))
         for tokens, measured in [(list(range(40)), True), (["bad"] * 40, False), ([0] * 102, False), (None, False)]:
-            async def respond(request):
+            async def respond(request, tokens=tokens):
                 if request.url.path == "/tokenize":
                     self.assertEqual(json.loads(request.content), {"content": "hello world", "add_special": False})
                     return httpx.Response(200, json={"tokens": tokens})
@@ -171,7 +171,7 @@ class ResponseSpeedTests(unittest.IsolatedAsyncioTestCase):
             rows = json.loads(output.getvalue())
             self.assertEqual(len(rows), 6)
             self.assertTrue(all(row["answer"] is None for row in rows))
-            for row, (_, _, expected) in zip(rows, speed.DECISIONS):
+            for row, (_, _, expected) in zip(rows, speed.DECISIONS, strict=True):
                 row["answer"] = expected
             self.assertTrue(all(r["passed"] for r in speed.comparison(speed.DECISIONS, rows)))
             rows[0]["answer"] = "unverified private answer"

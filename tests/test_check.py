@@ -204,7 +204,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         for case in ("unfinished", "failed", "wrong id", "wrong tool", "no status", "retry"):
             with self.subTest(case=case):
                 conversation = "check:" + case
-                def record(kind, call_id, name="run_python", **kwargs):
+                def record(kind, call_id, name="run_python", conversation=conversation, **kwargs):
                     self.daemon.tasks.bus.publish(dict(conversation=conversation, type=kind,
                                                        name=name, id=call_id, **kwargs))
                 record("tool", "one")

@@ -377,7 +377,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reasoning_that_consumes_the_summary_cap_is_not_retried_on_every_trim(self):
         for used, count in ((compaction.SUMMARY_TOKENS, 1), (80, compaction.SUMMARY_FAILS)):
-            def cut(messages, number):
+            def cut(messages, number, used=used):
                 return dict(content="discarded summary", tool_calls=[], finish_reason="length",
                             reasoning_used=True, usage={"completion_tokens": used})
             model = Model(16384, [opened(n) for n in range(30)], summary=cut)

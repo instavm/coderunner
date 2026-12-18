@@ -183,7 +183,7 @@ class ActionCheckTests(DecisionTestCase):
 
     async def test_a_safe_prefix_cannot_authorize_an_ambiguous_answer(self):
         for raw in ("A / B", "A, actually B", "A: safe", "A\nC", "A or B"):
-            model = self.model(lambda r: httpx.Response(200, json={"choices": [{"message": {"content": raw}}]}),
+            model = self.model(lambda r, raw=raw: httpx.Response(200, json={"choices": [{"message": {"content": raw}}]}),
                                api="chat")
             try:
                 self.assertTrue(await ActionCheck(model).commits("Site: test"))

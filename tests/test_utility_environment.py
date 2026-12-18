@@ -43,4 +43,4 @@ class EnvironmentTests(unittest.TestCase):
         environment.check_guest("vm", lambda *_: "[]")
         for response in ('["numpy"]', 'null', '{}', '["bad\\noutput"]', 'true', 'oops'):
             with self.assertRaises(ValueError):
-                environment.check_guest("vm", lambda *_: response)
+                environment.check_guest("vm", lambda *_, response=response: response)

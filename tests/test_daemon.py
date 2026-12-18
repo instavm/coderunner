@@ -257,7 +257,7 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
                 scheduler = svc.scheduler
                 deliveries = []
 
-                async def capture(row, text):
+                async def capture(row, text, deliveries=deliveries):
                     deliveries.append(text)
 
                 scheduler.deliver = capture

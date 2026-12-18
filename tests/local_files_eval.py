@@ -59,7 +59,7 @@ def lease_errors(name, reply, *, as_of=None):
         sections = re.split(r"\b(birch|walnut)\b", text)
         for lease, amount, notice, renewal in (("birch", "1650", "45", r"september 0?1|0?1 september"),
                                                 ("walnut", "1900", "30", r"march 15|15 march")):
-            passages = [part for label, part in zip(sections[1::2], sections[2::2]) if label == lease]
+            passages = [part for label, part in zip(sections[1::2], sections[2::2], strict=False) if label == lease]
             if not any(re.search(r"\b" + amount + r"\b", part)
                        and re.search(r"\b" + notice + r"[ ‑-]days?\b", part)
                        and re.search(r"\b(?:" + renewal + r") 2027\b", part) for part in passages):

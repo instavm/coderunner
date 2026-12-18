@@ -12,7 +12,9 @@ from utility_workflow import load_run
 
 class RoundTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.check_host = self.enterContext(patch("utility_round.check_host"))
+        check_host = patch("utility_round.check_host")
+        self.check_host = check_host.start()
+        self.addCleanup(check_host.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.args = SimpleNamespace(
@@ -30,7 +32,9 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
                     destination="haiku", request_id=f"{row['name']}-{row['attempt']}"
                 )
         self.calls = []
-        self.space = self.enterContext(patch("utility_round.shutil.disk_usage"))
+        space = patch("utility_round.shutil.disk_usage")
+        self.space = space.start()
+        self.addCleanup(space.stop)
         self.space.return_value = SimpleNamespace(free=2**30)
 
     async def generate(self, args, names):
