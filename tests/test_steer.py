@@ -516,6 +516,36 @@ class DocumentTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.llm.requests), 5)
         self.assertIn("overlapping durations", self.llm.requests[3][-1]["content"])
 
+    async def _rechecked_dates(self, last):
+        async def read(args, ctx):
+            self.reads.append(args["path"])
+            ctx.emit({"type": "document_read", "path": args["path"]})
+            return "Access lasts 12 months from 2027-06-10. An extra 5 months run concurrently."
+
+        tool = self.agent.registry.tools["file_read"]
+        tool.handler, tool.untrusted = read, True
+        self.ctx.events = mock.Mock(spec=["files_only"], files_only=True)
+        start = {"start": "2027-06-10", "unit": "months"}
+        self.llm.script = [
+            call("file_read", {"path": "/dates.txt"}),
+            call("calendar_term", dict(start, lengths=[5]), "short"),
+            answer("2027-11-10"),
+            call("calendar_term", dict(start, lengths=[5, 12], timing="concurrent"), "both"),
+            answer("2027-11-10"), last,
+        ]
+        with mock.patch.object(self.llm, "chat", wraps=self.llm.chat) as chat:
+            reply = await self.agent.run(self.ctx, 'When does access end? Give only the exclusive end date.\n• "/dates.txt"')
+        self.assertEqual(len(self.llm.requests), 6)
+        self.assertEqual(chat.await_args.kwargs["tool_choice"], "none")
+        self.assertEqual(self.reads, ["/dates.txt"])
+        return reply
+
+    async def test_recalculated_period_has_one_tool_free_transcription_check(self):
+        self.assertEqual(await self._rechecked_dates(answer("2028-06-10")), "2028-06-10")
+
+    async def test_unresolved_period_conflict_still_withholds_the_answer(self):
+        self.assertIn("couldn’t verify", await self._rechecked_dates(answer("2027-11-10")))
+
     async def test_denied_follow_up_cannot_borrow_the_previous_read(self):
         self.llm.script = [
             call("file_read", {"path": "/north.txt"}),

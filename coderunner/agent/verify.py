@@ -1617,7 +1617,7 @@ def competing_start(request: str, draft: str, messages: Iterable[dict]) -> str:
     return ""
 
 
-def _verified_periods(messages: Iterable[dict]) -> list[dict]:
+def verified_periods(messages: Iterable[dict]) -> list[dict]:
     """Validate each result against the corresponding tool call, including older saved results."""
     calls, results = {}, []
     for message in messages:
@@ -1648,7 +1648,7 @@ def _verified_periods(messages: Iterable[dict]) -> list[dict]:
 def _period_dates(messages: Iterable[dict]) -> tuple[set[date], set[date]]:
     """Separate inputs and intermediate dates from actual returned boundaries."""
     dates, boundaries = set(), set()
-    for result in _verified_periods(messages):
+    for result in verified_periods(messages):
         dates.add(date.fromisoformat(result["start"]))
         boundaries.add(date.fromisoformat(result["boundary_date"]))
         if result["timing"] == "consecutive":
@@ -1682,7 +1682,7 @@ def boundary_review(request: str, answer: str, messages: Iterable[dict]) -> str:
            and re.search(r"\b(?:concurrent(?:ly)?|overlapping|in parallel)\b", str(m["content"]), re.I)
            for m in messages):
         ends = {}
-        for result in _verified_periods(messages):
+        for result in verified_periods(messages):
             ends.setdefault(result["start"], set()).add(date.fromisoformat(result["boundary_date"]))
         if any(len(group) > 1 and max(group) not in dates and group.intersection(dates) for group in ends.values()):
             return ("Two calculated periods start together. A shorter boundary is reported while a later one "
@@ -1699,7 +1699,7 @@ def boundary_review(request: str, answer: str, messages: Iterable[dict]) -> str:
 
 def calendar_claim(answer: str, messages: Iterable[dict]) -> str:
     """An intermediate anniversary can be valid without being the result the tool returned."""
-    results = _verified_periods(messages)
+    results = verified_periods(messages)
     boundaries = {date.fromisoformat(r["boundary_date"]) for r in results}
     # Detect the specific arithmetic inconsistency, not merely an extra date.
     # A later independent calculation or an overlapping term can be legitimate.

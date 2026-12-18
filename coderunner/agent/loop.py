@@ -1830,6 +1830,7 @@ class Agent:
         retried_docs = retried_math = retried_order = False
         review_draft = ""
         review_only = False
+        periods_before_review = None
         reviewed_coverage = False
         lookup_draft = ""
         reminded_lookup = False
@@ -1948,7 +1949,8 @@ class Agent:
             # Keep conversation history, action guards, denials and the step budget.
             # A repeated lookup after an owner correction is a new observation.
             nonlocal words, repeats, late_repeats, reload_url, retried_reload
-            nonlocal review_draft, reviewed_coverage, reviewed_reads, review_only
+            nonlocal review_draft, reviewed_coverage, reviewed_reads, review_only, periods_before_review
+            periods_before_review = None
             review_only = False
             ctx.interim = ""
             reviewed_reads = False
@@ -2326,6 +2328,7 @@ class Agent:
                         and "calendar_term" in monitor.tools_used and not ctx.denied_documents
                         and not ctx.wrap_now and not ctx.inbox and not ctx.heard and step + 2 < turn_limit
                         and verify.period_review(messages)):
+                    periods_before_review = len(verify.verified_periods(messages))
                     retried_math = True
                     messages.append({"role": "user", "content":
                                      "The records mention overlapping durations. One may be missing from your "
@@ -2348,7 +2351,14 @@ class Agent:
                     if unread_page and ctx.documents_read:
                         unread_page += " Omit contact details from discarded records unless requested."
                 conflict = contradiction(candidate)
-                response_check = ""
+                # A missing input and a miscopied result are distinct errors.
+                # Only a new verified calculation can earn one tool-free check.
+                recheck_boundary = (periods_before_review is not None and bool(conflict)
+                                    and not ctx.heard and not ctx.denied_documents
+                                    and len(verify.verified_periods(messages)) > periods_before_review
+                                    and conflict == verify.boundary_review(text, candidate, messages))
+                periods_before_review = None
+                response_check = conflict if recheck_boundary else ""
                 if (contract and not conflict and not retried_math and not ctx.heard and not ctx.denied_documents
                         and ctx.documents_read and text == ctx.request):
                     response_check = output_format.check_draft(contract, candidate, len(ctx.documents_read), messages)
@@ -2382,7 +2392,7 @@ class Agent:
                                 and not ctx.denied_documents and not ctx.heard
                                 and verify.calculation_unavailable(text, candidate))
                 if (not gap and not unread_page and (ctx.documents_read or conflict)
-                        and (not retried_math or order_issue) and not ctx.wrap_now and not ctx.inbox
+                        and (not retried_math or order_issue or recheck_boundary) and not ctx.wrap_now and not ctx.inbox
                         and (conflict or new_evidence or verify.unresolved_calculation(self._asked(ctx, text), candidate))
                         and step + 2 < max_steps * STEP_BUDGETS):
                     if order_issue:
