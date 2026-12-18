@@ -260,19 +260,22 @@ async def trial(args, shop, config):
         svc.browser.restricted_origin = shop.base
         started = time.monotonic()
 
-        async def ask(prompt, scheduled=False):
+        async def ask(prompt, schedule=None):
+            if schedule:
+                meter.start_refresh()
             trace = tasks._TrialEvents(None if args.haiku else 0, getattr(args, "action_done", None))
             traces.append(trace)
             ctx = RunContext(conversation="app:shop", channel="app", chat_id="shop", events=trace,
-                             origin="schedule:1" if scheduled else "owner", origin_is_owner=not scheduled)
+                             origin=f"schedule:{schedule['id']}" if schedule else "owner", origin_is_owner=not schedule)
             before = len(meter.requests)
             reply = await svc.agent.run(ctx, prompt)
             if trace.problem() or ctx.incomplete or len(meter.requests) <= before:
                 problems.append(trace.problem() or "incomplete or unmetered turn")
             if args.haiku and svc.llm.last.get("model") != args.model:
                 problems.append("unexpected model")
-            observations.append(dict(answer=reply, visits=shop.visits.copy(), requests=len(meter.requests)-before))
-            return reply
+            observations.append(dict(answer=reply, visits=shop.visits.copy(), incomplete=bool(ctx.incomplete),
+                                     requests=len(meter.requests)-before))
+            return scheduler.checked_reply(schedule, reply, incomplete=ctx.incomplete) if schedule else reply
 
         async def exercise():
             answer = await ask(shop.prompt)
@@ -287,7 +290,7 @@ async def trial(args, shop, config):
                 observations[0]["scheduled_prompt"] = rows[0]["prompt"]
                 deliveries = []
                 async def run(row):
-                    return await ask(row["prompt"], True)
+                    return await ask(row["prompt"], row)
                 async def capture(row, text):
                     deliveries.append(text)
                 scheduler.run_task, scheduler.deliver = run, capture
@@ -298,11 +301,14 @@ async def trial(args, shop, config):
                         break
                     due = dt.datetime.fromtimestamp(row["next_run"], scheduler.tz)
                     shop.tick = i
+                    before = len(observations)
                     if (due.hour, due.minute) != (9, 20) or await scheduler.tick(due) != 1:
                         problems.append("missed due time")
                         break
                     price = shop.price - (6 if i == 2 else 0)
-                    if not price_only(observations[-1]["answer"], price):
+                    if len(observations) != before + 1:
+                        problems.append(f"tick {i+1}: missing observation")
+                    elif not price_only(observations[-1]["answer"], price):
                         problems.append(f"tick {i+1}: wrong price or format")
                     updated = scheduler.get(row["id"])
                     if (not updated or updated["last_status"] != expected or not updated["enabled"]
@@ -311,7 +317,8 @@ async def trial(args, shop, config):
                         problems.append(f"tick {i+1}: wrong delivery state")
                     if i not in shop.views or "browser_open" not in traces[-1].succeeded:
                         problems.append(f"tick {i+1}: missing fresh price")
-                    observations.append(dict(deliveries=deliveries.copy()))
+                    observations.append(dict(status=updated["last_status"] if updated else "missing",
+                                             deliveries=deliveries.copy()))
                 expected = [shop.price, shop.price - 6]
                 if len(deliveries) != 2 or not all(price_only(v, p) for v, p in zip(deliveries, expected, strict=True)):
                     problems.append("incorrect price notifications")

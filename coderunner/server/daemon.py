@@ -798,9 +798,7 @@ class Daemon:
         watch = schedule.get("on_change")
         answer = await self.handle_message(channel, chat_id, schedule["prompt"], origin=f"schedule:{schedule['id']}",
                                            tainted=tainted, events=observe if watch else None)
-        if watch and observe.incomplete:
-            raise RuntimeError("could not verify the latest observation")
-        return answer
+        return self.svc.scheduler.checked_reply(schedule, answer, incomplete=observe.incomplete)
 
     async def _run_routine_in_app(self, schedule: dict, tainted: bool) -> str:
         """A routine made in an app conversation runs as a task in that conversation: the thread shows the run
@@ -818,10 +816,10 @@ class Daemon:
         ended = await asyncio.shield(self.tasks.wait(task["id"])) or {}
         if ended.get("status") == "failed":
             raise RuntimeError("the run failed; its thread says how")
-        if schedule.get("on_change") and self.tasks.incomplete_tasks([task["id"]]):
-            raise RuntimeError("could not verify the latest observation; see the task for details")
         # The answer is in the thread already; it is passed on only for the desktop notification.
-        return (ended.get("reply") or "") if ended.get("status") == "done" else ""
+        reply = (ended.get("reply") or "") if ended.get("status") == "done" else ""
+        incomplete = bool(schedule.get("on_change") and self.tasks.incomplete_tasks([task["id"]]))
+        return self.svc.scheduler.checked_reply(schedule, reply, incomplete=incomplete, in_app=True)
 
     async def _follow_up_check(self, row: dict, prompt: str) -> None:
         """A follow-up's look (server.tracker), in its thread: an app thread's as a task there, a channel's as a

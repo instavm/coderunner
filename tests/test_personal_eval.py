@@ -110,6 +110,81 @@ class PersonalChecks(unittest.TestCase):
 
 
 class PersonalRunner(unittest.IsolatedAsyncioTestCase):
+    async def test_incomplete_check_cannot_alert_or_replace_a_routine_baseline(self):
+        from coderunner.agent import Agent
+        from fakes import FakeOpenAI, tool_call
+
+        case = next(c for c in bench.desk_cases(2) if c.name == "watch")
+        original = Agent.run
+        checks = iter(enumerate(case.expected))
+        with FakeOpenAI() as fake:
+            args = argparse.Namespace(haiku=False, model="test", context=32768, port=fake.port)
+
+            async def scripted(agent, ctx, prompt):
+                tick = None
+                if ctx.origin_is_owner:
+                    fake.script = [tool_call("schedule_create", dict(name="Departures", spec="weekdays 08:15",
+                                   prompt="Read Gate board.txt and report only the gate for YM18.", on_change=True)),
+                                   dict(role="assistant", content="Scheduled.")]
+                else:
+                    tick, answer = next(checks)
+                    path = ctx.events.root / "Gate board.txt"
+                    fake.script = [tool_call("file_read", dict(path=str(path))),
+                                   dict(role="assistant", content=answer)]
+                reply = await original(agent, ctx, prompt)
+                if tick == 1:
+                    ctx.incomplete = True
+                    return "Could not verify the board."
+                return reply
+
+            with mock.patch.object(Agent, "run", scripted):
+                result = await bench.desk(args, case)
+
+        self.assertFalse(result["passed"])
+        ticks = [o for o in result["observations"] if "deliveries" in o]
+        self.assertEqual(len(ticks), 3, result["why"])
+        self.assertEqual(ticks[0]["deliveries"], case.expected[:1])
+        self.assertTrue(ticks[1]["status"].startswith("error:"), ticks)
+        self.assertEqual(ticks[1]["deliveries"], ticks[0]["deliveries"])
+        self.assertEqual(ticks[2]["deliveries"], case.expected[::2])
+
+    async def test_wrong_item_on_refresh_is_a_failed_check_without_an_alert(self):
+        from coderunner.browser.broker import BrowserBroker
+        from fakes import FakeOpenAI, tool_call
+
+        shop = bench.personal_shop.Shop("price-watch", 3)
+
+        async def navigate(browser, url, **kwargs):
+            self.assertEqual(url, shop.base + "/shop/quote")
+            shop.views.append(shop.tick)
+            shop.visits.append("/shop/quote")
+            price = shop.price - (6 if shop.tick == 2 else 0)
+            body = f"{shop.other} radio: USD {20 + shop.tick}\n{shop.item} radio: USD {price}"
+            return dict(ok=True, url=url, title="Prices", content=body)
+
+        def create(_):
+            return tool_call("schedule_create", dict(name="Radio", spec="daily 09:20", on_change=True,
+                             prompt=f"Open {shop.base}/shop/quote and report only the price of the {shop.item} radio in USD."))
+
+        def visit(_):
+            return tool_call("browser_open", dict(url=shop.base + "/shop/quote"))
+
+        with FakeOpenAI() as fake, mock.patch.object(BrowserBroker, "navigate", navigate):
+            args = argparse.Namespace(haiku=False, model="test", context=32768, port=fake.port)
+            price = dict(role="assistant", content=f"USD {shop.price}")
+            wrong = dict(role="assistant", content="USD 22")
+            fake.script = [create, dict(role="assistant", content="Scheduled."), visit, price, visit, price,
+                           visit, wrong, wrong]
+            result = await bench.personal_shop.trial(args, shop, bench.configuration(args))
+
+        self.assertFalse(result["passed"])
+        ticks = [o for o in result["observations"] if "deliveries" in o]
+        self.assertEqual(shop.views, [0, 1, 2], result["why"])
+        self.assertEqual([t["status"] for t in ticks[:2]], ["changed", "unchanged"])
+        self.assertTrue(ticks[-1]["status"].startswith("error:"), ticks)
+        self.assertEqual(ticks[-1]["deliveries"], [f"USD {shop.price}"])
+        self.assertIn("tick 3: wrong price or format", result["why"])
+
     async def test_duplicate_variant_cannot_stand_in_for_fresh_data(self):
         with self.assertRaises(SystemExit):
             await bench.main(argparse.Namespace(variant=[1, 1]))

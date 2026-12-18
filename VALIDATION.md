@@ -243,6 +243,12 @@ short shopping format separately from the total. Keep older results separate.
 
 ### Price alerts across repeated checks
 
+Assistant workflows v9 uses the same completion check as the daemon for scheduled document and storefront reads.
+Run `PYTHONPATH=.:tests python -m unittest test_personal_eval.PersonalRunner` with the scripted model and simulated browser.
+An incomplete reading must still fail the benchmark. The recorded answer explains the failure, while the last verified
+value stays in place and no alert is sent. Earlier versions could count the failure message itself as a change in
+their simulated deliveries. Keep those traces separate when comparing alert behavior.
+
 Run `PYTHONPATH=.:tests python -m unittest test_daemon.DaemonTests.test_price_watch_keeps_last_verified_observation_through_a_wrong_row test_output_format` for an offline replay. It uses a scripted model and a simulated catalog with the real agent, scheduler and task store. Delivery is captured locally for both the app and a channel.
 
 The four checks establish a price, repeat a different item's price even after review, recover the unchanged original price, and correct a wrong draft after the requested price drops. Only the first and fourth readings should be delivered. The failed check must preserve the previous baseline and the app thread must explain the gap. These checks cover named items and explicit currency values on the same row. A watch can miss a real change when the page layout does not establish that relationship.

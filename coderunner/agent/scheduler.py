@@ -166,6 +166,14 @@ def _zone(name: str | None) -> tzinfo:
 
 
 class Scheduler:
+    @staticmethod
+    def checked_reply(row: dict, reply: str, *, incomplete: bool, in_app: bool = False) -> str:
+        """Incomplete watches must reach _run as failures, never as new observations."""
+        if row.get("on_change") and incomplete:
+            detail = "; see the task for details" if in_app else ""
+            raise RuntimeError("could not verify the latest observation" + detail)
+        return reply
+
     def __init__(self, store, audit, run_task: RunTask, deliver: Deliver, tz: str | None = None,
                  run_timeout: float | None = 900):
         self.store = store

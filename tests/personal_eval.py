@@ -21,7 +21,7 @@ from coderunner.eval.workflow_history import Run, measured_cuts
 
 import personal_shop
 
-VERSION = 8
+VERSION = 9
 DAYS = ("2029-05-14", "2030-09-18", "2032-02-21")
 BROWSER = ("rewards-chat", "rewards-draft", "basket", "booking")
 
@@ -224,13 +224,13 @@ async def desk(args, case):
         scheduler = svc.scheduler
         started = time.monotonic()
 
-        async def ask(prompt, phase, scheduled=False):
-            if scheduled:
+        async def ask(prompt, phase, schedule=None):
+            if schedule:
                 meter.start_refresh()
             trace = tasks._DocumentReads(root, None if args.haiku else 0, getattr(args, "action_done", None))
             traces.append(trace)
             ctx = RunContext(conversation="app:personal", channel="app", chat_id="personal", events=trace,
-                             origin="schedule:1" if scheduled else "owner", origin_is_owner=not scheduled)
+                             origin=f"schedule:{schedule['id']}" if schedule else "owner", origin_is_owner=not schedule)
             count = len(meter.requests)
             reply = await svc.agent.run(ctx, prompt)
             observations.append(dict(answer=reply, lines=trace.ranges, incomplete=bool(ctx.incomplete),
@@ -245,7 +245,7 @@ async def desk(args, case):
                 required = case.required[phase]
                 if missing(trace.ranges, required) or (required and "file_read" not in trace.succeeded):
                     problems.append(f"turn {phase+1}: missing source lines")
-            return reply
+            return scheduler.checked_reply(schedule, reply, incomplete=ctx.incomplete) if schedule else reply
 
         async def exercise():
             if bool(getattr(svc.llm, "remote", False)) != args.haiku:
@@ -270,7 +270,7 @@ async def desk(args, case):
                 return
             deliveries = []
             async def run(row):
-                return await ask(row["prompt"], phase, True)
+                return await ask(row["prompt"], phase, row)
             async def capture(row, text):
                 deliveries.append(text)
             scheduler.run_task, scheduler.deliver = run, capture
