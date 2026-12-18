@@ -154,7 +154,12 @@ class PersonalRunner(unittest.IsolatedAsyncioTestCase):
 
         shop = bench.personal_shop.Shop("price-watch", 3)
 
-        async def navigate(browser, url, **kwargs):
+        # Each scheduled browser_open gets a fresh tab. Patching navigate()
+        # here would start a real browser and make this scripted test depend on it.
+        refreshes = []
+
+        async def open_page(browser, url, *, fresh=False, **kwargs):
+            refreshes.append(fresh)
             self.assertEqual(url, shop.base + "/shop/quote")
             shop.views.append(shop.tick)
             shop.visits.append("/shop/quote")
@@ -169,7 +174,7 @@ class PersonalRunner(unittest.IsolatedAsyncioTestCase):
         def visit(_):
             return tool_call("browser_open", dict(url=shop.base + "/shop/quote"))
 
-        with FakeOpenAI() as fake, mock.patch.object(BrowserBroker, "navigate", navigate):
+        with FakeOpenAI() as fake, mock.patch.object(BrowserBroker, "open", open_page):
             args = argparse.Namespace(haiku=False, model="test", context=32768, port=fake.port)
             price = dict(role="assistant", content=f"USD {shop.price}")
             wrong = dict(role="assistant", content="USD 22")
@@ -180,6 +185,7 @@ class PersonalRunner(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["passed"])
         ticks = [o for o in result["observations"] if "deliveries" in o]
         self.assertEqual(shop.views, [0, 1, 2], result["why"])
+        self.assertEqual(refreshes, [True, True, True])
         self.assertEqual([t["status"] for t in ticks[:2]], ["changed", "unchanged"])
         self.assertTrue(ticks[-1]["status"].startswith("error:"), ticks)
         self.assertEqual(ticks[-1]["deliveries"], [f"USD {shop.price}"])
