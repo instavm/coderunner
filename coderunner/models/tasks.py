@@ -850,7 +850,7 @@ class Meter:
         for r in self.requests:
             yield {k: round(r[k], 3) for k in ("seconds", "prompt", "read", "cached", "wrote", "prefill_ms",
                                                "decode_ms", "actions", "repeats", "truncated", "max_tokens",
-                                               "direct_requested", "reasoning_used", "retries")
+                                               "direct_requested", "reasoning_used", "retries", "reasoning_budget")
                    if type(r.get(k)) in (float, int) and 0 <= r[k] < float("inf")}
 
     def start_refresh(self):
@@ -931,6 +931,7 @@ class Meter:
                               "repeats": sum(self.reuse.values()) - previous,
                               "truncated": int(reply.get("finish_reason") in ("length", "max_tokens")),
                               "direct_requested": int(kwargs.get("think", args[1] if len(args) > 1 else None) is False),
+                              "reasoning_budget": reply.get("reasoning_budget"),
                               "max_tokens": kwargs.get("max_tokens"), "reasoning_used": int(reply.get("reasoning_used") is True),
                               "prefill_ms": timings.get("prompt_ms"), "decode_ms": timings.get("predicted_ms"),
                               "prompt": int(usage.get("prompt_tokens") or 0),

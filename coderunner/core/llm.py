@@ -208,7 +208,7 @@ class SlotKeeper:
                 self.on = False
 
 
-LLAMA_ONLY = ("id_slot", "cache_prompt", "chat_template_kwargs", "n_probs", "slot_id")
+LLAMA_ONLY = ("id_slot", "cache_prompt", "chat_template_kwargs", "n_probs", "slot_id", "reasoning_budget_tokens")
 
 
 def hosted_payload(payload: dict) -> dict:
@@ -234,6 +234,7 @@ class LLM:
         self.model = model
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout, headers=headers, trust_env=False)
+        self._budget_direct: bool | None = None  # None until the runtime demonstrates reasoning in direct mode
         self._always_thinks = False     # the runtime refused a request to answer without reasoning
         # Restarts a local runtime that crashed or got stuck (a GPU out of memory leaves llama.cpp unable to
         # compute until it is restarted); returns whether it is serving again. Set by the daemon.
@@ -328,6 +329,11 @@ class LLM:
         if quiet:
             # Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
             payload.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+            # Some local templates emit reasoning even at zero effort. Reserve
+            # space for the actual answer or action within the existing cap.
+            limit = payload.get("max_tokens")
+            if self._budget_direct and not self.hosted and type(limit) is int and limit >= 128:
+                payload.setdefault("reasoning_budget_tokens", limit - min(512, limit // 2))
         elif self.think_kwargs:
             payload["chat_template_kwargs"] = dict(self.think_kwargs)
         if tools:
@@ -344,10 +350,21 @@ class LLM:
             name = await self.rename()
             if name and name != self.model:
                 self.model = payload["model"] = name
+                self._budget_direct = None
+                if "reasoning_budget_tokens" not in options:
+                    payload.pop("reasoning_budget_tokens", None)
                 if self.renamed is not None:
                     self.renamed(name)
                 retries.append("rename")
                 response = await self._post(payload, retries)
+        if (response.status_code in (400, 422) and "reasoning_budget_tokens" in payload
+                and "reasoning_budget_tokens" not in options and "reasoning_budget_tokens" in response.text):
+            # Retry only an explicit option rejection. Keep the model, slot,
+            # direct mode and action contract identical.
+            self._budget_direct = False
+            payload.pop("reasoning_budget_tokens")
+            retries.append("options")
+            response = await self._post(payload, retries)
         if response.status_code == 400 and quiet:
             self._always_thinks = True
             retries.append("options")
@@ -368,9 +385,16 @@ class LLM:
         # Some compatible servers ignore the thinking switch. Keep only the
         # fact of reasoning, never the private text, for a bounded length retry.
         reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
+        timings = data.get("timings")
+        if (quiet and reasoning and not self.hosted and self._budget_direct is None
+                and isinstance(timings, dict) and all(type(timings.get(k)) is int
+                                                      for k in ("prompt_n", "predicted_n", "cache_n"))):
+            self._budget_direct = True
         return {"content": content.strip(), "tool_calls": tool_calls, "usage": data.get("usage", {}),
                 **({"inference_retries": retries} if retries else {}),
                 **({"reasoning_used": True} if reasoning else {}),
+                **({"reasoning_budget": payload["reasoning_budget_tokens"]}
+                   if not self.hosted and "reasoning_budget_tokens" in payload else {}),
                 "timings": data.get("timings", {}), "finish_reason": choice.get("finish_reason")}
 
     async def ask(self, system: str, turns: list[dict], max_tokens: int = 16, slot: int | None = None,
