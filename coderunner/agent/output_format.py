@@ -680,8 +680,15 @@ def check_draft(contract: str, draft: str, sources: int, messages: list[dict] | 
         return ""
     rows = [line for line in _plain(draft).splitlines() if "|" in line]
     if len(rows) != 1:
-        # A single-selection question can compare many inputs. Keep all source
-        # rows for review, since an extra candidate might be a tie or a caveat.
+        # A time pair or a numeric template is not a plain label. Review
+        # competing candidates against the same evidence as a single row.
+        if len(rows) > 1 and not re.search(
+                r"\b(?:list all|each|one per|every|all matching|top \d+|ranked|ties|alternatives)\b"
+                r"|\b(?:earliest|latest|lowest|highest|cheapest|fastest) (?:\d+|two|three|four|five)\b"
+                r"(?![- ](?:minute|hour|day|week|month|year)s?\b)",
+                contract, re.I):
+            if review := _review_optimum(contract, sources, messages):
+                return review
         first = labels[0]
         if (sources and len(rows) > 1 and re.fullmatch(r"[A-Za-z]{3,30}", first)
                 and not first.lower().endswith("s")
@@ -768,6 +775,10 @@ def check_draft(contract: str, draft: str, sources: int, messages: list[dict] | 
             return ("The draft contains extra text around a requested data row. Check the values in the "
                     "existing records. If they are supported, return only the row in the requested order "
                     "with its units. Keep any real uncertainty or conflicting evidence visible.")
+    return _review_optimum(contract, sources, messages)
+
+
+def _review_optimum(contract: str, sources: int, messages: list[dict] | None) -> str:
     if sources > 1 and re.search(r"\b(?:earliest|latest|highest|lowest|largest|smallest|shortest|fastest|cheapest)\b",
                                  contract, re.I):
         if messages and re.search(r"\b(?:earliest|latest)\b", contract, re.I):

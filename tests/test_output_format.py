@@ -4,6 +4,19 @@ from coderunner.agent import output_format as fmt
 
 
 class FormatTests(unittest.TestCase):
+    def test_multiple_candidates_still_get_the_same_availability_check(self):
+        request = "Find the latest 45-minute slot. Reply only HH:MM UTC | HH:MM local time."
+        draft = "07:00 UTC | 10:00 local time\n08:00 UTC | 11:00 local time"
+        sources = [dict(role="tool", content=f'<untrusted source="file_read">\n{text}\n</untrusted>')
+                   for text in ("UTC. Open hours. Available 06:30 to 09:00.",
+                                "UTC+03:00. Free 10:00 to 12:00 except 10:45 to 11:00.")]
+        review = fmt.check_draft(request, draft, 2, sources)
+        self.assertIn("07:00–07:45, 08:00–09:00", review)
+        self.assertEqual(review, fmt.check_draft(request, draft.splitlines()[0], 2, sources))
+        for plural in ("latest two slots", "latest 3 slots", "latest slot for each location"):
+            self.assertEqual(fmt.check_draft(request.replace("latest 45-minute slot", plural), draft, 2, sources), "")
+        self.assertEqual(fmt.compact(request, draft, sources), draft)
+
     def test_date_review_checks_the_row_before_unrelated_prose(self):
         contract = "Reply only Event ID | D Month."
         draft = "EX-72 | June\n\nThe year is unconfirmed."
