@@ -87,12 +87,298 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
         self.app = admin_app(self.svc, self.daemon)
         self.headers = {"Authorization": f"Bearer {self.token}", "X-CodeRunner": "1"}
 
+    def test_diagnostics_use_the_running_low_memory_model_without_changing_defaults(self):
+        from coderunner.server.settings_api import BenchJob, diagnostic_target
+        cfg = self.daemon.config
+        cfg.run.update({"models.chat": "smaller", "models.context": 8192,
+                        "models.base_url": "http://127.0.0.1:9000/v1"})
+        target = diagnostic_target(cfg)
+        self.assertEqual(target, {"model": "smaller", "host": ""})
+        job = BenchJob(self.daemon)
+        with mock.patch("coderunner.eval.suites.tier2_combo_tasks", return_value={"ok": False, "error": "stopped"}) as run:
+            job._run("diagnostics", {"target": target})
+            work = run.call_args.args[0]
+            self.assertEqual(work.saved("models.chat"), "smaller")
+            self.assertEqual(work.saved("models.context"), 8192)
+            self.assertEqual(cfg.saved("models.chat"), "coderunner-qwen3.5-9b")
+        cfg.set("models.remote", {"provider": "openai", "model": "other",
+                                  "base_url": "https://person:secret@custom.example/v1?key=secret"})
+        self.assertEqual(diagnostic_target(cfg), {"model": "other", "host": "custom.example"})
+
+    def test_remote_diagnostics_require_matching_destination_and_save_no_answer(self):
+        from coderunner.server.settings_api import BenchJob, diagnostic_target
+        from coderunner.models import tasks
+
+        cfg = self.daemon.config
+        cfg.set("models.remote", {"provider": "anthropic", "model": "test", "api_key": "not-for-ui"})
+        target = diagnostic_target(cfg)
+        self.assertEqual(target, {"model": "test", "host": "api.anthropic.com"})
+        job = BenchJob(self.daemon)
+        result = {"ok": True, "suite": tasks.SUITE, "total": len(tasks.DIAGNOSTICS),
+                  "build": "test-r2", "runtime": "anthropic", "runtime_version": "v3",
+                  "passed": len(tasks.DIAGNOSTICS) - 1,
+                  "tasks": [{"name": name, "passed": name != "basket", "why": "test", "seconds": 1,
+                             "answer": "excluded", "browser_failures": 2} for name in tasks.DIAGNOSTICS]}
+        with mock.patch("coderunner.eval.suites.tier2_combo_tasks", return_value=result) as run, \
+                mock.patch("coderunner.eval.save_run", side_effect=lambda r: r) as save:
+            for payload in ({"target": target}, {"target": target, "confirm_remote": "false"},
+                            {"target": {**target, "model": "old"}, "confirm_remote": True}):
+                job._run("diagnostics", payload)
+                self.assertEqual(job.state, "failed")
+            run.assert_not_called()
+            save.assert_not_called()
+            job._run("diagnostics", {"target": target, "confirm_remote": True})
+            self.assertEqual(job.state, "done", job.result)
+            self.assertEqual(run.call_args.kwargs["names"], list(tasks.DIAGNOSTICS))
+            record = job.result["runs"][0]
+            self.assertEqual(record["suite"], "diagnostics")
+            self.assertEqual((record["build"], record["runtime"], record["runtime_version"]),
+                             ("test-r2", "anthropic", "v3"))
+            self.assertFalse(record["complete_suite"])
+            self.assertEqual(record["tasks"][0]["browser_failures"], 2)
+            self.assertNotIn("excluded", str(record))
+            self.assertNotIn("not-for-ui", str(record))
+
+    def test_retry_uses_failed_tasks_and_original_day_only_after_fresh_consent(self):
+        from coderunner import eval as evaluation
+        from coderunner.models import tasks
+        from coderunner.server.settings_api import BenchJob, diagnostic_target
+
+        cfg = self.daemon.config
+        cfg.set("models.remote", {"provider": "anthropic", "model": "test"})
+        target = diagnostic_target(cfg)
+        job = BenchJob(self.daemon)
+        original = evaluation.save_run({"suite": "diagnostics", "task_suite": tasks.SUITE, "run_id": "original",
+            "fixture_date": "2027-01-08", "signature": "diagnostics|test|api.anthropic.com",
+            "tasks": [{"name": "basket", "passed": True}, {"name": "pending", "passed": False}]})
+        payload = {"target": target, "retry_of": original["run_id"], "confirm_remote": True}
+        result = {"ok": True, "suite": tasks.SUITE, "passed": 1, "total": 1, "fixture_date": "2027-01-08",
+                  "tasks": [{"name": "pending", "passed": True, "why": "verified", "seconds": 2}]}
+        with mock.patch("coderunner.eval.suites.tier2_combo_tasks", return_value=result) as run:
+            for changes in ({"confirm_remote": False}, {"retry_of": ""}, {"retry_of": "expired"},
+                            {"target": {"model": "other", "host": target["host"]}}):
+                job._run("diagnostics", {**payload, **changes})
+                self.assertEqual(job.state, "failed")
+            run.assert_not_called()
+            job._run("diagnostics", {**payload, "names": ["other"], "fixture_date": "2028-01-01"})
+            self.assertEqual(job.state, "done", job.result)
+            self.assertEqual(run.call_args.kwargs["names"], ["pending"])
+            self.assertEqual(run.call_args.kwargs["fixture_date"].isoformat(), "2027-01-08")
+            history = evaluation.load_history(suite="diagnostics")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0], original)
+            self.assertEqual(history[1]["retry_of"], "original")
+            job._run("diagnostics", {**payload, "retry_of": history[1]["run_id"]})
+            self.assertEqual(job.state, "failed")
+            self.assertEqual(run.call_count, 1)
+
     def test_an_infinite_step_time_is_sent_as_null(self):
         import json
         from coderunner.server.settings_api import json_safe
         plan = {"rejected": [{"id": "big", "step_s": float("inf")}, {"id": "ok", "step_s": 12.5}], "nan": float("nan")}
         self.assertEqual(json.loads(json.dumps(json_safe(plan), allow_nan=False)),
                          {"rejected": [{"id": "big", "step_s": None}, {"id": "ok", "step_s": 12.5}], "nan": None})
+
+    async def test_automatic_setup_uses_the_planner_and_requires_owner(self):
+        self.daemon.setup.start = mock.Mock(return_value=True)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+            body = dict(action="automatic", model="stale-selection")
+            self.assertEqual((await c.post("/api/models", json=body)).status_code, 401)
+            self.daemon.setup.start.assert_not_called()
+            with mock.patch("coderunner.models.profiles.ensure") as preserve:
+                response = await c.post("/api/models", headers=self.headers, json=body)
+            self.assertEqual(response.status_code, 200)
+            preserve.assert_called_once_with(self.svc.config)
+            self.daemon.setup.start.assert_called_once_with(model=None, local=True, accept_license=False)
+            self.assertEqual((await c.post("/api/models", headers=self.headers,
+                                           json={"action": "switch"})).status_code, 400)
+
+    def test_history_survives_full_disk_without_replaying_results(self):
+        import errno
+        from unittest.mock import patch
+        from coderunner.eval.workflow_history import Run, recent
+        live = Run(self.home, "Delivery", "Example", ["One", "Two"])
+        result = dict(passed=True, requests=1, seconds=2, browser_failures=0, tool_failures=0)
+        with self.assertLogs("coderunner.eval.workflow_history", level="WARNING") as logs:
+            with patch("coderunner.eval.workflow_history.os.replace", side_effect=OSError(errno.ENOSPC, "full")):
+                live.progress("working", 1)
+                live.add("One", result)
+                self.assertEqual(recent(self.home)[0]["results"], [])
+                self.assertEqual(len(list((self.home / "assistant" / "workflow-runs").iterdir())), 1)
+        self.assertEqual(len(logs.output), 1)
+        live.add("Two", result)
+        live.finish(True)
+        record, = recent(self.home)
+        self.assertEqual([row["title"] for row in record["results"]], ["One", "Two"])
+        self.assertEqual(record["state"], "finished")
+
+    def test_live_actions_accumulate_across_turns_and_reset_between_cases(self):
+        from coderunner.eval.workflow_history import Run, recent
+        from coderunner.models import tasks
+        run = Run(self.home, "Checks", "Example", ["One", "Two"])
+        for _ in range(2):
+            trace = tasks._TrialEvents(action_done=run.action_done)
+            trace(dict(type="tool", id="a", name="private", arguments="private"))
+            trace(dict(type="tool_done", id="a", name="private", ok=True, preview="private"))
+        summary = recent(self.home)[0]
+        self.assertEqual(summary["activity"], dict(stage="working", actions=2))
+        self.assertNotIn("private", str(summary))
+        run.add("One", dict(requests=2, passed=True, tool_failures=0, browser_failures=0, seconds=1))
+        run.action_done()
+        self.assertEqual(recent(self.home)[0]["activity"]["actions"], 1)
+
+    def test_live_simulation_history_only_keeps_aggregate_counts(self):
+        from coderunner.eval.workflow_history import Run, recent
+        live = Run(self.home, "Simulation", "Example", ["One"], source="simulation")
+        live.progress("working", 3)
+        newer = Run(self.home, "Web", "Example", ["One"], source="public")
+        newer.finish(False)
+        first, second = recent(self.home)
+        self.assertEqual((first["source"], second["source"]), ("simulation", "public"))
+        self.assertEqual(first["activity"], {"stage": "working", "actions": 3})
+        with self.assertRaises(ValueError):
+            live.progress("model response", 1)
+        live.add("One", dict(passed=False, requests=1, seconds=8, browser_failures=0, tool_failures=0))
+        live.finish(True)
+        self.assertTrue(all(r["activity"] is None for r in recent(self.home)))
+
+    def test_history_separates_a_verified_file_from_failed_execution_and_timeout(self):
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Report", "Example", ["File", "Scan", "Look up", "Retry"])
+        base = dict(mode="diagnostic-session", passed=True, requests=3, seconds=5,
+                    tool_failures=1, browser_failures=0)
+        failure = dict(error=True, dependency={"module": "private"})
+        run.add("File", dict(base, attempts=[failure], artifact="passed"))
+        run.add("Scan", dict(base, attempts=[failure], artifact="failed"))
+        run.add("Look up", dict(base, passed=False, why="still running after 900 s"))
+        run.add("Retry", dict(base, attempts=[failure, dict(error=False)], artifact="passed"))
+        run.finish(True)
+        report = recent(self.home)[0]
+        self.assertEqual([r.get("reason") for r in report["results"]], ["final_check", "dependency", "timeout", None])
+        self.assertEqual((report["passed"], report["clean"]), (1, 0))
+        self.assertNotIn("private", str(report))
+
+    def test_incomplete_replies_and_repeat_writes_do_not_look_clean(self):
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Report", "Example", ["File", "Format", "Output", "Review", "Read"])
+        base = dict(passed=True, requests=3, seconds=5, tool_failures=0, browser_failures=0)
+        run.add("File", dict(base, incomplete=True, artifact="passed"))
+        run.add("Format", dict(base, passed=False, why="values in the requested order"))
+        run.add("Output", dict(base, passed=False, feedback="Files after execution: {}\nprivate"))
+        run.add("Review", dict(base, repeated_calls={"write": 1}))
+        run.add("Read", dict(base, read_metrics={"pages_returned": 11, "pages_revisited": 3, "raw": "private",
+                                                 "positions_returned": 70, "positions_overlapping": 16},
+                             repeat_context={"visible": 3, "shortened": 1, "raw": "private"}))
+        run.finish(True)
+        report = recent(self.home)[0]
+        self.assertEqual((report["passed"], report["clean"]), (2, 1))
+        self.assertEqual([r["reason"] for r in report["results"][:3]], ["incomplete_reply", "answer", "no_output"])
+        self.assertEqual(report["results"][-1]["pages_revisited"], 3)
+        self.assertEqual(report["results"][-1]["positions_overlapping"], 16)
+        self.assertEqual(report["results"][-1]["repeat_visible"], 3)
+        self.assertEqual(report["results"][-1]["repeat_shortened"], 1)
+        self.assertNotIn("private", str(report))
+        from coderunner.eval.workflow_history import public
+        for key, value in (("positions_overlapping", 71), ("repeat_visible", True), ("repeat_absent", -1)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                public(dict(run.data, results=[*run.data["results"][:-1], dict(run.data["results"][-1], **{key: value})]))
+
+    def test_action_review_is_distinct_from_an_unverified_result(self):
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Checks", "Example", ["Rejected", "Unknown"], source="simulation")
+        for title, why in (("Rejected", "judge rejected action"), ("Unknown", "private details")):
+            run.add(title, dict(passed=False, requests=1, why=why, seconds=3, tool_failures=0, browser_failures=0))
+        run.finish(True)
+        report = recent(self.home)[0]
+        self.assertEqual([row["reason"] for row in report["results"]], ["rejected", "verification"])
+        self.assertNotIn("private", str(report))
+
+    def test_simulator_shutdown_is_not_a_connection_failure(self):
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Checks", "Example", ["Closed", "Action", "Network"], source="simulation")
+        common = dict(requests=2, passed=False, tool_failures=0, browser_failures=0, seconds=3,
+                      model_cancellations=1, why="action mismatch", repeated_calls={"read": 3, "private": "ignored"})
+        run.add("Closed", dict(common, closed_during_planning=True))
+        run.add("Action", common)
+        run.add("Network", dict(common, closed_during_planning=True, model_failures=1))
+        run.finish(True)
+        report = recent(self.home)[0]
+        self.assertEqual([row["reason"] for row in report["results"]], ["simulation_end", "actions", "connection"])
+        self.assertEqual(report["results"][0]["repeated_reads"], 3)
+        self.assertNotIn("private", str(report))
+        with self.assertRaises(ValueError):
+            run.add("Extra", dict(common, repeated_calls={"read": -1}))
+
+    def test_a_dead_worker_does_not_appear_live_next_to_its_replacement(self):
+        from coderunner.eval.workflow_history import Run, recent
+        with mock.patch("coderunner.eval.workflow_history.os.getpid", return_value=10001):
+            Run(self.home, "Checks", "Example", ["A"]).progress("connecting", 0)
+        Run(self.home, "Checks", "Example", ["A"]).progress("working", 1)
+
+        def alive(pid, signal):
+            self.assertEqual(signal, 0)
+            if pid == 10001:
+                raise ProcessLookupError()
+
+        with mock.patch("coderunner.eval.workflow_history.os.kill", side_effect=alive):
+            rows = recent(self.home)
+        self.assertEqual([r["state"] for r in rows], ["running", "interrupted"])
+        self.assertIsNone(rows[1]["activity"])
+        self.assertNotIn("writer_pid", str(rows))
+
+    def test_recovered_generation_cut_is_visible_without_saving_the_trace(self):
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Checks", "Example", ["Recovered"])
+        run.add("Recovered", dict(requests=2, tool_failures=0, browser_failures=0, seconds=3, passed=True,
+                                  request_trace=[dict(truncated=1, prompt="private"), dict(truncated=0)]))
+        run.finish(True)
+        report = recent(self.home)[0]
+        self.assertEqual((report["passed"], report["clean"]), (1, 0))
+        self.assertEqual(report["results"][0]["interruptions"], 1)
+        self.assertNotIn("private", str(report))
+        self.assertNotIn("request_trace", str(run.data))
+
+    async def test_model_interruptions_are_not_clean_or_exposed_as_raw_errors(self):
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Checks", "Example", ["Retry", "Failed", "Storage"])
+        base = dict(requests=2, tool_failures=0, browser_failures=0, seconds=3)
+        run.add("Retry", dict(base, passed=True, model_failures=1, model_cancellations=1))
+        run.add("Failed", dict(base, passed=False, model_failures=1, why="private exception"))
+        run.add("Storage", dict(base, passed=False, why="No space left on device: private path"))
+        run.finish(True)
+        report = recent(self.home)[0]
+        self.assertEqual((report["passed"], report["clean"]), (1, 0))
+        self.assertEqual(report["results"][0]["interruptions"], 2)
+        self.assertEqual([r["reason"] for r in report["results"][1:]], ["connection", "storage"])
+        self.assertNotIn("private", str(report))
+        with self.assertRaises(ValueError):
+            run.add("Extra", dict(base, passed=True, model_failures=-1))
+
+    async def test_workflow_history_is_owner_only_and_excludes_raw_content(self):
+        import json
+        from coderunner.eval.workflow_history import Run, recent
+        run = Run(self.home, "Workflow tests", "Example", ["Read", "Write", "Check"])
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+            url = "/api/bench?workflows=1"
+            self.assertEqual((await c.get(url)).status_code, 401)
+            row = dict(passed=True, tool_failures=0, browser_failures=0, seconds=1, requests=2,
+                       answer="private text", why="private explanation")
+            run.add("Read", row)
+            run.add("Write", dict(row, tool_failures=1))
+            run.finish(True)
+            self.assertEqual(recent(self.home)[0]["state"], "interrupted")
+            run.add("Check", dict(row, passed=False))
+            run.finish(True)
+            response = await c.get(url, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            report = response.json()["workflows"][0]
+            self.assertEqual((report["clean"], report["passed"], report["state"]), (1, 2, "finished"))
+            self.assertNotIn("private", response.text)
+            file = self.home / "assistant" / "workflow-runs" / run.name
+            self.assertNotIn("private", file.read_text())
+            report["results"][1]["title"] = "Read"
+            file.write_text(json.dumps(report))
+            self.assertEqual(recent(self.home), [])
 
     async def test_settings_allowlist_and_restart_flag(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
@@ -122,6 +408,19 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
             r4 = await c.post("/api/restart", headers=self.headers, json={})
             self.assertEqual(r4.status_code, 200)
             self.assertEqual(self.daemon.restarts, 1)
+
+    async def test_manual_remote_routine_needs_consent_for_this_prompt(self):
+        self.svc.remote = {"provider": "anthropic"}
+        sid = self.svc.scheduler.add("Brief", "weekdays 08:00", "Read my calendar")["id"]
+        path = f"/api/schedules/{sid}/run"
+        with mock.patch.object(self.daemon.tasks, "start", return_value={"id": "test"}) as start:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+                check = await c.post(path, headers=self.headers, json={})
+                self.assertEqual(check.status_code, 409)
+                start.assert_not_called()
+                body = {"remote_review": check.json()["remote_review"], "confirm_remote": True}
+                self.assertEqual((await c.post(path, headers=self.headers, json=body)).status_code, 200)
+                start.assert_called_once()
 
     async def test_connectors_browser_memories_schedules_and_focus(self):
         self.svc.store.execute("INSERT INTO memories(text, tags, source, created) VALUES (?, ?, ?, ?)",
@@ -175,6 +474,9 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rbench.status_code, 200)
             self.assertIn("candidates", rbench.json())
             self.assertIn("history", rbench.json())
+            from coderunner.models import tasks
+            self.assertEqual(rbench.json()["diagnostic_suite"], tasks.SUITE)
+            self.assertEqual(rbench.json()["diagnostic_tasks"], list(tasks.DIAGNOSTICS))
 
             # Connector test awaits async macos.check (must return JSON string, not coroutine error)
             from unittest import mock

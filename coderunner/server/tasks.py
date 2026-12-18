@@ -11,6 +11,7 @@ import asyncio
 import logging
 import contextlib
 import errno
+import hashlib
 import json
 import secrets
 import shutil
@@ -111,6 +112,56 @@ def _run_ids() -> dict:
     """The task an audit record is written in, when it is one of the app's (its trace reads them by it)."""
     task = getattr(getattr(current_run.get(), "events", None), "task", None)
     return {"task": task} if isinstance(task, str) and task else {}
+
+
+def remote_route(svc, one_off: str = "") -> tuple[str, str]:
+    """Display name and opaque destination stamp for app sends. Loopback needs no review."""
+    from urllib.parse import urlsplit
+    llm = getattr(svc, "llm", None)
+    active = getattr(svc, "remote", None) or {}
+    provider = active.get("provider") or getattr(llm, "provider", "")
+    url = active.get("base_url") or getattr(llm, "base_url", "")
+    url = url if isinstance(url, str) else ""
+    model = active.get("model") or getattr(llm, "model", "")
+    if one_off or provider == "anthropic":
+        host, provider, url, model = "Anthropic", "anthropic", "", one_off or model
+    else:
+        try:
+            host = urlsplit(url).hostname or str(active.get("host") or "").rsplit("@", 1)[-1]
+        except ValueError:
+            host = ""
+        if host in {"localhost", "::1", "127.0.0.1", "host.docker.internal"} or host.endswith(".localhost"):
+            return "", ""
+        if not host and not active and getattr(llm, "remote", False) is not True:
+            return "", ""
+        host = host or "the configured remote model server"
+    return host, hashlib.sha256(repr((provider, host, url, model)).encode()).hexdigest()
+
+
+def follow_up_error(svc, active) -> str:
+    """A new message has consent only for the current default, never a previous retry."""
+    if active is None:
+        return ""
+    if (isinstance(getattr(active, "retry_target", None), dict)
+            or isinstance(getattr(active, "remote", None), str) and active.remote):
+        return "A remote retry is running. Wait for it or start a new local task."
+    route = getattr(active, "route", None)
+    if isinstance(route, str) and route != remote_route(svc)[1]:
+        return "The model destination changed. Start a new task or wait for this one to finish."
+    return ""
+
+
+def remote_review(svc, body, request_data, one_off=""):
+    """Check the actual recipient and payload before any model call or task creation."""
+    host, route = remote_route(svc, one_off)
+    if route:
+        stamp = hashlib.sha256(json.dumps([route, request_data]).encode()).hexdigest()
+        if body.get("confirm_remote") is not True or body.get("remote_review") != stamp:
+            return {"error": "Review this remote request before sending.",
+                    "remote_review": stamp, "destination": host}
+    elif body.get("remote_review"):
+        return {"error": "The model changed. Review your message and send again."}
+    return None
 
 
 def limit(svc) -> int:
@@ -232,7 +283,8 @@ class Tasks:
     # ---- starting and stopping -------------------------------------------
 
     def start(self, conversation: str, prompt: str, origin: str, attachments: list[str] | None = None,
-              remote: str = "", time_limit: float = 0, tainted: bool = False, routine: dict | None = None) -> dict:
+              remote: str = "", time_limit: float = 0, tainted: bool = False, routine: dict | None = None,
+              depth: str = "auto", files_only: bool = False, retry_target: dict | None = None) -> dict:
         """attachments: ids of files the owner attached in the app (files/attached.py). remote: the name of the
         Anthropic model this one task runs on, when the owner asked for it (a retry of a task the local model
         did not finish); empty for the assistant's own model. time_limit: seconds from when it starts running
@@ -258,12 +310,25 @@ class Tasks:
                            "VALUES (?, ?, ?, ?, '', ?, NULL)",
                            (task_id, conversation, prompt, "queued" if queued else "running", now))
         emit = self._emitter(task_id, conversation, origin, remote, time_limit, tainted)
+        emit.depth = depth
+        emit.files_only = files_only
+        emit.retry_target = retry_target
+        emit.route = remote_route(self.daemon.svc)[1] if not remote else ""
         files = [info for info in map(attached.describe, (attachments or [])[:attached.MAX_PER_TASK]) if info]
         if emit.journal is not None:
             # What it was asked with, kept before it starts: a restart from here on does not lose it.
-            emit.journal.begin({"origin": origin, "remote": remote, "time_limit": emit.time_limit, "tainted": tainted,
+            emit.journal.begin({"origin": origin, "depth": depth, "files_only": files_only, "remote": remote,
+                                "retry_target": retry_target, "route": emit.route,
+                                "time_limit": emit.time_limit, "tainted": tainted,
                                 "routine": routine, "attachments": [info["id"] for info in files], "steers": []})
-        emit({"type": "started", "prompt": prompt, **({"attachments": files} if files else {}),
+        # Record where this request went, without storing keys, headers or full endpoint URLs.
+        destination = ({k: retry_target[k] for k in ("provider", "host")} if retry_target else self.model_destination())
+        emit({"type": "started", "prompt": prompt,
+              **({"background": True} if origin.startswith(("schedule:", "followup:")) else {}),
+              **({"destination": destination} if destination and (not remote or retry_target) else {}),
+              **({"destination_stamp": emit.route} if emit.route else {}),
+              **({"files_only": True} if files_only else {}),
+              **({"depth": depth} if depth != "auto" else {}), **({"attachments": files} if files else {}),
               **({"remote": remote} if remote else {}), **({"routine": routine} if routine else {}),
               **({"time_limit": emit.time_limit} if emit.time_limit else {})})
         job = (task_id, conversation, prompt, origin, emit, [info["id"] for info in files])
@@ -290,11 +355,12 @@ class Tasks:
         emit.task, emit.conversation = task_id, conversation
         emit.shots = {"count": 0, "page": "", "at": 0.0, "since": 0, "busy": False}
         emit.remote, emit.incomplete, emit.tainted = remote, False, tainted
+        emit.retry_target = None
         emit.time_limit = max(0.0, float(time_limit or 0))
         emit.run = None                 # the run's context, set by the agent loop once it starts
         emit.interim = ""               # its latest interim answer
         emit.origin = origin
-        # The owner's messages sent while it works: all of them, the ones ready for the run (RunContext.inbox, None
+        # The owner's messages sent while it works: all of them, the ones pending for the run (RunContext.inbox, None
         # once it has ended), and the ones it has read.
         emit.steers, emit.inbox, emit.taken = [], [], set()
         # Its journal (agent/journal.py; none for the check's tasks, which are not resumed: the check that waits
@@ -324,6 +390,10 @@ class Tasks:
             job, state = kept["job"], kept["state"] or {}
             emit = self._emitter(row["id"], row["conversation"], job.get("origin") or "owner", job.get("remote") or "",
                                  job.get("time_limit") or 0, bool(job.get("tainted")))
+            emit.depth = job.get("depth", "auto")
+            emit.files_only = bool(job.get("files_only"))
+            emit.retry_target = job.get("retry_target")
+            emit.route = job.get("route", "")
             emit.steers = [item for item in job.get("steers") or [] if isinstance(item, dict) and item.get("id")]
             emit.taken = set(state.get("taken") or [])
             if row["status"] == "running":
@@ -333,10 +403,7 @@ class Tasks:
                 emit({"type": "note", "text": RESUMED, "restarted": times})
             for item in emit.steers:            # what the owner sent that the run had not read yet
                 if item["id"] not in emit.taken:
-                    if item.get("files"):
-                        asyncio.get_running_loop().create_task(self._post(emit, item))
-                    else:
-                        emit.inbox.append({"id": item["id"], "text": item.get("prompt") or ""})
+                    self._queue_steer(emit, item)
             task = (row["id"], row["conversation"], self.get(row["id"])["prompt"], emit.origin, emit,
                     list(job.get("attachments") or []))
             if len(self.running) < self.limit():
@@ -353,6 +420,8 @@ class Tasks:
         """The daemon is stopping (an update, the owner's restart): its running tasks are stopped where they are
         and keep their journals, so they go on when it starts again; nothing is said in their threads."""
         self.closing = True
+        for job in self.waiting:
+            self._close_inbox(job[4])
         for task_id, task in list(self.running.items()):
             emit = self._emits.get(task_id)
             if emit is not None and emit.journal is not None:
@@ -374,17 +443,32 @@ class Tasks:
         and read by the run before its next model request. One it never reads (it ended first) starts a task of
         its own when it ends (_follow_up)."""
         from ..files import attached
+        if reason := follow_up_error(self.daemon.svc, emit):
+            raise ValueError(reason)
         files = [info for info in map(attached.describe, (attachments or [])[:attached.MAX_PER_TASK]) if info]
         item = {"id": secrets.token_hex(4), "prompt": prompt, "files": [info["id"] for info in files]}
         emit.steers.append(item)
         if emit.journal is not None:            # kept, so a restart before the run reads it does not lose it
             emit.journal.update_job(steers=emit.steers)
         emit({"type": "steer", "id": item["id"], "text": prompt, **({"attachments": files} if files else {})})
-        if files:
-            asyncio.get_running_loop().create_task(self._post(emit, item))
-        else:
-            emit.inbox.append({"id": item["id"], "text": prompt})
+        self._queue_steer(emit, item)
         return {**(self.get(emit.task) or {}), "steer": item["id"]}
+
+    def _queue_steer(self, emit, item: dict) -> None:
+        # Reserve the message's place before starting any I/O. Only the transient
+        # inbox has tasks and image data, never the event or the restart journal.
+        entry = {"id": item["id"], "text": item.get("prompt") or ""}
+        emit.inbox.append(entry)
+        if item.get("files"):
+            entry["ready"] = asyncio.create_task(self._post(emit, item["files"], entry))
+
+    @staticmethod
+    def _close_inbox(emit) -> None:
+        for entry in emit.inbox or []:
+            pending = entry.get("ready")
+            if pending is not None and not pending.done():
+                pending.cancel()
+        emit.inbox = None
 
     def talked(self, conversation: str, say: str, started: dict | None = None, heard: str = "") -> None:
         """A Talk turn in the thread, kept with its events so a reopened app shows it: what was said back, under
@@ -407,18 +491,22 @@ class Tasks:
             task, event = rows[-1]["id"], {"heard": heard, **({"say": say} if say else {})}
         self.bus.publish({"task": task, "conversation": conversation, "type": "talk", **event})
 
-    async def _post(self, emit, item: dict) -> None:
+    async def _post(self, emit, files: list[str], entry: dict) -> None:
         """A message with files: the model is told where each is, and shown the pictures, as with a request."""
         from ..files import attached
         svc = self.daemon.svc
-        note, images = "", []
-        with contextlib.suppress(Exception):
-            note, images, _ = await attached.for_the_model(
-                item["files"], getattr(getattr(svc, "files", None), "media", None), bool(getattr(svc, "vision", False)),
-                sandbox=svc.config.get("sandbox.driver") != "none")
-        if emit.inbox is not None:          # still running: else it has become a task of its own
-            emit.inbox.append({"id": item["id"], "text": f"{item['prompt']}\n\n{note}".strip(),
-                               **({"images": images} if images else {})})
+        try:
+            note, images, shown = await attached.for_the_model(
+                files, getattr(getattr(svc, "files", None), "media", None), bool(getattr(svc, "vision", False)),
+                sandbox=not emit.files_only and svc.config.get("sandbox.driver") != "none",
+                ocr=svc.config.get("files.ocr", True))
+        except Exception:
+            note, images, shown = "", [], []
+        if len(shown) < len(files):
+            note += "\nAn attachment is unavailable. Ask for it again if needed."
+        entry["text"] = f"{entry['text']}\n\n{note.strip()}".strip()
+        if images:
+            entry["images"] = images
 
     def _follow_up(self, emit, status: str) -> None:
         """What the owner sent that the task ended without reading: a task of its own in the thread, so nothing
@@ -426,8 +514,15 @@ class Tasks:
         left = [item for item in emit.steers if item["id"] not in emit.taken]
         if not left or status == "cancelled":
             return
+        # Unread messages keep their original destination even when a task
+        # finishes while its owner changes providers. Keep them in the thread.
+        if follow_up_error(self.daemon.svc, emit):
+            emit({"type": "note", "text": "I didn’t send your follow-up because the model destination changed. "
+                                         "Review the message and send it again."})
+            return
         for item in left:
-            started = self.start(emit.conversation, item["prompt"], emit.origin, attachments=item["files"])
+            started = self.start(emit.conversation, item["prompt"], emit.origin, attachments=item["files"],
+                                 files_only=emit.files_only)
             emit({"type": "steer_moved", "id": item["id"], "to": started.get("id", "")})
 
     def _launch(self, job: tuple) -> None:
@@ -481,6 +576,12 @@ class Tasks:
                 emit.hard = loop.call_at(when, me.cancel)
             emit.extend = extend
         try:
+            # Recheck after queuing or a daemon restart with a different model.
+            if emit.files_only and (emit.remote or self.model_destination() or getattr(self.daemon.svc.llm, "remote", False)):
+                raise ModelNotStarted("Files only requires a local model. Switch back to the local model to continue.")
+            if not emit.remote and emit.route != remote_route(self.daemon.svc)[1]:
+                emit.steers = []
+                raise ModelNotStarted("The model destination changed. Review your request and send it again.")
             channel, _, chat_id = conversation.partition(":")
             text, images = prompt, None
             if attachments:
@@ -489,7 +590,8 @@ class Tasks:
                 svc = self.daemon.svc
                 note, images, _ = await attached.for_the_model(
                     attachments, getattr(getattr(svc, "files", None), "media", None), bool(getattr(svc, "vision", False)),
-                    sandbox=svc.config.get("sandbox.driver") != "none")
+                    sandbox=not emit.files_only and svc.config.get("sandbox.driver") != "none",
+                    ocr=svc.config.get("files.ocr", True))
                 text = f"{prompt}\n\n{note}".strip() if note else prompt
             await self._fresh_slot(emit.slot)
             reply = await self.daemon.handle_message(channel, chat_id, text, origin=origin, events=emit,
@@ -514,7 +616,7 @@ class Tasks:
                 status, reply = "failed", ("I couldn't finish this: something went wrong on my side partway through. "
                                            "Anything said above still stands. You can ask again.")
         finally:
-            emit.inbox = None                   # it reads no more: what the owner sends now is a new task
+            self._close_inbox(emit)
             if emit.hard is not None:
                 emit.hard.cancel()
                 emit.hard = None
@@ -552,6 +654,7 @@ class Tasks:
         steps = int(getattr(run_ctx, "steps", 0) or 0)
         slowed = bool(getattr(run_ctx, "slowed", False))
         emit({"type": status, "reply": reply, **({"incomplete": True} if undone else {}),
+              **({"files_only": True} if emit.files_only else {}),
               **({"remote": emit.remote} if emit.remote else {}),
               **({"model": model_id} if model_id else {}),
               **({"steps": steps} if steps else {}),
@@ -641,12 +744,20 @@ class Tasks:
     async def _name(self, conversation: str) -> None:
         if self.store.one("SELECT 1 AS x FROM conversation_titles WHERE conversation = ?", (conversation,)):
             return                              # named meanwhile (another of its tasks ended while it was named)
-        first =self.store.one("SELECT prompt FROM tasks WHERE conversation = ? ORDER BY created LIMIT 1",
+        first = self.store.one("SELECT id, prompt FROM tasks WHERE conversation = ? ORDER BY created LIMIT 1",
                                (conversation,))
+        event = self.store.one("SELECT data FROM task_events WHERE task = ? ORDER BY seq LIMIT 1",
+                               ((first or {}).get("id"),))
+        started = json.loads(event["data"]) if event else {}
+        # The display host can serve multiple models or accounts at distinct
+        # endpoints. Older remote tasks without a stamp get a local title.
+        local_title = (started.get("files_only") or started.get("remote") or started.get("background") or
+                       started.get("destination_stamp", "") != remote_route(self.daemon.svc)[1] or
+                       (started.get("destination") or {}) != self.model_destination())
         prompt = str((first or {}).get("prompt") or "")
         title, source = "", "model"
         llm = getattr(self.daemon.svc, "llm", None)
-        if prompt.strip() and llm is not None and hasattr(llm, "ask"):
+        if not local_title and prompt.strip() and llm is not None and hasattr(llm, "ask"):
             try:
                 title = await asyncio.wait_for(titles.from_model(llm, prompt, self._name_slot(llm)), titles.TIMEOUT_S)
             except Exception as exc:        # away, too slow, an error: the name made from the request stays
@@ -714,7 +825,7 @@ class Tasks:
             if job is None:
                 return False
             self.waiting.remove(job)            # stopped before it started
-            job[4].inbox = None
+            self._close_inbox(job[4])
             if job[4].journal is not None:
                 job[4].journal.end()
             from ..agent.loop import stopped_reply
@@ -840,6 +951,13 @@ class Tasks:
     def get(self, task_id: str) -> dict | None:
         return self.store.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
 
+    def incomplete_tasks(self, completed: list[str]) -> set[str]:
+        """A task can finish successfully while its answer remains unverified."""
+        return {r["task"] for r in self.store.query(
+            f"SELECT task FROM task_events WHERE task IN ({','.join('?' * len(completed))}) "
+            "AND data LIKE '%\"incomplete\": true%' AND json_extract(data, '$.type') = 'done' "
+            "AND json_extract(data, '$.incomplete') = 1", completed)} if completed else set()
+
     def conversations(self, prefix: str = "app:", limit: int = 100) -> list[dict]:
         """Newest first, with each one's latest task and whether that task waits for the owner (an approval or
         a turn on the computer): a task asking from another thread showed "Working…" in the list."""
@@ -848,6 +966,10 @@ class Tasks:
         named = {r["conversation"]: r["title"] for r in self.store.query(
             f"SELECT conversation, title FROM conversation_titles WHERE conversation IN ({','.join('?' * len(own))})",
             own)} if own else {}
+        # Keep the persisted terminal state compatible with the scheduler and resume protocol.
+        # A finished run can still have an incomplete answer.
+        completed = [r["task"] for r in rows if r["status"] == "done"]
+        partial = self.incomplete_tasks(completed)
         with contextlib.suppress(RuntimeError):        # listed from outside the event loop: nothing queued
             asyncio.get_running_loop()
             self._name_recent(rows)
@@ -855,6 +977,8 @@ class Tasks:
             # A short name (titles.py), the whole first request kept as prompt. The check's threads, and those
             # not named yet, are named from the request itself.
             row["title"] = named.get(row["conversation"]) or titles.heuristic(row["prompt"] or "")
+            if row["task"] in partial:
+                row["incomplete"] = True
             row["waiting"] = False
             if row["status"] == "running":
                 asked: set = set()
@@ -868,6 +992,24 @@ class Tasks:
                         asked.discard(e.get("id"))
                 row["waiting"] = bool(asked)
         return rows
+
+    def model_destination(self) -> dict:
+        """The provider and host are enough for history and tray labels. Never retain a server URL or keys."""
+        from urllib.parse import urlsplit
+        svc = self.daemon.svc
+        active = getattr(svc, "remote", None) or {}
+        if isinstance(active, dict) and active:
+            item = {k: active[k] for k in ("provider", "hosted") if k in active}
+            if active.get("host"):
+                item["host"] = active["host"].rsplit("@", 1)[-1]
+            return item
+        url = getattr(getattr(svc, "llm", None), "base_url", None)
+        if isinstance(url, str):
+            with contextlib.suppress(ValueError):
+                host = urlsplit(url).hostname
+                if host and host not in {"localhost", "::1", "127.0.0.1", "host.docker.internal"} and not host.endswith(".localhost"):
+                    return {"host": host}
+        return {}
 
     def tray(self, limit: int = 12) -> dict:
         """The menu bar's view of the owner's threads (the check's left out): those that need the owner first,
@@ -902,10 +1044,11 @@ class Tasks:
                     line = line if len(line) <= 90 else line[:89] + "…"
             reply = " ".join(str(task.get("reply") or "").split())
             threads.append({"conversation": row["conversation"], "title": row["title"], "status": row["status"],
+                            **({"incomplete": True} if row.get("incomplete") else {}),
                             "waiting": row["waiting"], "line": line, "task": row["task"], "computer": computer,
                             "started": task.get("created"), "finished": task.get("finished"),
                             "reply": reply if len(reply) <= 160 else reply[:159] + "…"})
-        return {"threads": threads,
+        return {"threads": threads, "destination": self.model_destination() or None,
                 "running": sum(1 for row in rows if row["status"] in ("running", "queued")),
                 "waiting": sum(1 for row in rows if row["waiting"]),
                 "computer": any(thread["computer"] for thread in threads)}

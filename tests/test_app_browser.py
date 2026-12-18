@@ -281,8 +281,9 @@ class FakeBroker:
         self.calls.append(("navigate", url))
         return self.result(url)
 
-    async def open(self, url, tainted=False):
+    async def open(self, url, tainted=False, *, fresh=False):
         self.calls.append(("open", url))
+        self.last_fresh = fresh
         self.alive = True
         return self.result(url)
 
@@ -310,6 +311,16 @@ class FakeBroker:
 
 
 class SwitchTests(HomeCase):
+    async def test_fresh_visit_follows_an_approved_browser_switch(self):
+        url = "https://shop.example/stock"
+        await self.switch.open(url, fresh=True)
+        self.assertTrue(self.vm.last_fresh)
+        self.assertTrue(self.mac.last_fresh)
+        await self.switch.open(url)
+        self.assertFalse(self.mac.last_fresh)
+        await self.switch.open(url, fresh=True)
+        self.assertTrue(self.mac.last_fresh)
+
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.config = Config({}, path=self.tmp / "config.json")

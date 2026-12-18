@@ -7,6 +7,7 @@
 // JSON line on stdout.
 "use strict";
 const {app, BrowserWindow} = require("electron");
+const {once} = require("node:events");
 const fs = require("fs");
 const path = require("path");
 
@@ -28,6 +29,25 @@ app.whenReady().then(() => {
   browser.onState = (state) => { browser.last = state; };
   browser.connect();
   const say = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+  let stopping = false;
+  async function shutdown(acknowledge) {
+    if (stopping) return;
+    stopping = true;
+    process.stdin.pause();
+    // Do not tear down Node while Chromium still owns views and the bridge
+    // has open handles. Observe their final events before asking Electron to quit.
+    const closed = [];
+    if (browser.socket && !browser.socket.destroyed) closed.push(once(browser.socket, "close"));
+    for (const {view} of browser.tabs.values()) {
+      if (!view.webContents.isDestroyed()) closed.push(once(view.webContents, "destroyed"));
+    }
+    browser.stop();
+    await Promise.all(closed);
+    if (!win.isDestroyed()) win.destroy();
+    if (acknowledge) say({ok: true});
+    app.quit();
+  }
+  process.stdin.once("end", () => shutdown(false));
   let buffer = "";
   process.stdin.on("data", async (chunk) => {
     buffer += chunk;
@@ -59,8 +79,8 @@ app.whenReady().then(() => {
           for (const [id, tab] of browser.tabs) attached[id] = Boolean(!tab.view.webContents.isDestroyed() && tab.view.webContents.debugger.isAttached());
           say({ok: true, attached});
         } else if (command === "quit") {
-          say({ok: true});
-          setTimeout(() => process.exit(0), 100);
+          await shutdown(true);
+          return;
         }
       } catch (error) {
         say({ok: false, error: String(error?.message || error)});

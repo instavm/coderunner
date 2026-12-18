@@ -87,7 +87,7 @@ def pages_seen(visited: list[str], events: list[dict] | None) -> set[str]:
             urls += [event.get("url") or "", event.get("asked") or ""]
         elif kind == "shot":
             urls.append(event.get("page") or "")
-        elif (kind == "activity" and event.get("ok") is not False and str(event.get("event", "")).startswith("browser.")
+        elif (kind == "activity" and event.get("ok") is True and str(event.get("event", "")).startswith("browser.")
               and event.get("event") != "browser.blocked"):
             urls += [event.get("url") or "", event.get("page") or ""]
     return {page_key(url) for url in urls if url.startswith(("http://", "https://")) and not is_search_url(url)}

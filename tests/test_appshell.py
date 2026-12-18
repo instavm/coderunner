@@ -1,10 +1,10 @@
-import subprocess
-import shutil
 """`coderunner app`: Electron from the checkout or CodeRunner's own pinned copy, and the app opened with it."""
 
 import json
 import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,19 +48,19 @@ class AppShellTests(unittest.TestCase):
         # The Browser tab's: where the browser goes, the owner's buttons, what it shows (main window only).
         asks = ["pick-folder", "start-assistant", "show-in-finder", "open-system-settings", "app-settings",
                 "open-thread", "open-app", "open-computer", "open-settings", "hide-panel", "task-started",
-                "thread-open", "developer-mode", "browser-view", "browser-act", "browser-state"]
+                "thread-open", "developer-mode", "recipe-timers", "browser-view", "browser-act", "browser-state"]
         self.assertEqual(re.findall(r'ipcMain\.(?:handle|on)\("([\w-]+)"', main), asks)
         self.assertEqual(re.findall(r'ipcRenderer\.(?:invoke|send)\("([\w-]+)"', preload), asks)
         # What the shell says to the pages: which thread to open, that a panel was shown, developer mode turned on or off.
         self.assertEqual(re.findall(r'ipcRenderer\.on\("([\w-]+)"', preload),
                          ["show-thread", "show-computer", "open-settings", "panel-shown", "test-this-mac", "developer-mode",
-                          "browser-state", "browser-front"])
+                          "timers-changed", "browser-state", "browser-front"])
         self.assertIn('ipcMain.handle("developer-mode", (event) => fromDaemon(event) && developerMode());', main)
         asks.remove("developer-mode")
         # The Browser tab's asks are heard from the main window's own page only, the daemon's.
         self.assertIn("const mainPage = (event) => fromDaemon(event) && mainWindow && !mainWindow.isDestroyed() && "
                       "event.sender === mainWindow.webContents;", main)
-        for ask in ("browser-act", "browser-state"):
+        for ask in ("recipe-timers", "browser-act", "browser-state"):
             self.assertRegex(main, r'ipcMain\.handle\("%s", \(event[^)]*\) => \(mainPage\(event\)' % ask)
             asks.remove(ask)
         self.assertEqual(re.findall(r'exposeInMainWorld\("(\w+)"', preload), ["coderunnerShell"])
@@ -170,11 +170,13 @@ console.log(JSON.stringify([
         root = appshell.app_dir().parent
         web = root / "coderunner" / "server" / "web" / "app"
         page, style, markup = ((web / name).read_text() for name in ("app.js", "app.css", "index.html"))
-        # Composed tabs in the workspace header: sandbox screen, terminal, Mac browser, and system overview.
+        # Composed tabs in the workspace header: sandbox screen, terminal, Mac browser and task code.
         self.assertIn('<button id="viewScreen" class="ctab on" type="button" role="tab" aria-selected="true" title="Sandbox screen">', markup)
         self.assertIn('<button id="viewTerminal" class="ctab" type="button" role="tab" aria-selected="false" title="Sandbox terminal">', markup)
         self.assertIn('<button id="viewBrowser" class="ctab" type="button" role="tab" aria-selected="false" hidden', markup)
-        self.assertIn('<button id="viewMac" class="ctab ctab-icon" type="button" role="tab" aria-selected="false" title="System and models"', markup)
+        self.assertNotIn('id="viewMac"', markup)
+        self.assertIn('id="followTask"', markup)
+        self.assertIn("Advanced model settings", (web / "settings.js").read_text())
         self.assertIn('<div id="term" hidden><div id="termNote" class="term-note">Connecting…</div></div>', markup)
         # xterm.js from the app's own files, never a CDN, loaded only when the tab opens.
         for name in ("xterm.js", "addon-fit.js", "xterm.css", "LICENSE.txt"):
@@ -188,8 +190,10 @@ console.log(JSON.stringify([
         self.assertIn('attributeFilter: ["data-theme"]', page)
         self.assertIn('fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12.5', page)
         self.assertIn("#term { position: absolute; inset: 0; background: var(--surface); }", style)
-        # The tab is remembered where storage works, and the page works where it does not.
-        self.assertRegex(page, r"try \{ localStorage\.setItem\(VIEW_KEY, view\); \} catch")
+        # Resizing preferences survive, but the sandbox is always first on launch.
+        self.assertNotIn("VIEW_KEY", page)
+        self.assertIn('let view = "screen";', page)
+        self.assertIn("localStorage.setItem(WIDTH_KEY,", page)
 
     def test_the_thread_renderer_makes_messages_marks_and_cards_and_never_html(self):
         root = appshell.app_dir().parent
@@ -201,6 +205,13 @@ console.log(JSON.stringify([
         self.assertNotIn("innerHTML", page)
         code = "\n".join(line for line in page.splitlines() if not line.strip().startswith("//"))
         self.assertNotRegex(code, r"favicon|googleusercontent|icons\.duckduckgo")     # no icon service is asked
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node")
+    def test_one_visible_mac_app_and_recoverable_workflow_updates(self):
+        root = appshell.app_dir().parent
+        done = subprocess.run(["node", "tests/js/workflow_lifecycle.mjs"], cwd=root,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr[-800:])
 
     def test_the_code_tab_turns_to_the_first_write_and_never_shows_an_older_read_over_a_newer_write(self):
         root = appshell.app_dir().parent
@@ -218,10 +229,11 @@ console.log(JSON.stringify([
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr[-800:])
         page, markup = (web / "app.js").read_text(), (web / "index.html").read_text()
         self.assertIn('placeholder="Search tasks and files…" aria-label="Search tasks and files"', markup)
-        # A found file opens the way a file an answer links to does, and the search never trips the offline line.
-        self.assertIn('new CustomEvent("open-file", {detail: {path: f.path}})', page)
-        self.assertIn('settingsUI.open("files")', page[page.index("function drawFileMatches"):])
-        self.assertIn("fileSearch({get: askQuietly,", page)
+        library = (web / "library.js").read_text()
+        self.assertIn('new CustomEvent("open-file", {detail: {path: f.path}})', library)
+        self.assertIn('get: askQuietly, conversations:', page)
+        self.assertIn('openSettings: () => settingsUI.open("files")', page)
+        self.assertIn('fileSearch({get, changed: draw, expanded: true})', library)
 
     def test_the_checkouts_own_electron_is_used_before_coderunners_copy(self):
         app = self.home / "checkout" / "app"
@@ -367,6 +379,12 @@ console.log(JSON.stringify([
         self.assertEqual(run(), {"app": str(own.resolve()), "home": str(appshell.paths.home())})
         self.assertEqual(run(str(other)), {"app": str(other.resolve()), "home": str(appshell.paths.home())})
         self.assertEqual(run("--hidden", home="/elsewhere")["home"], "/elsewhere")
+        out.unlink()
+        result = subprocess.run(["node", str(opener / "main.js"), "tests/js/run_hidden.js"],
+                                env={**os.environ, "OUT": str(out)}, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"development Electron", result.stderr)
+        self.assertFalse(out.exists())
 
     def test_a_zip_is_unpacked_with_its_links_and_executable_bits(self):
         import stat

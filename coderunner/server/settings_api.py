@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
+import uuid
 import pathlib
 import shutil
 import sys
@@ -53,6 +55,22 @@ RESTART_SETTINGS = {
     "voice.stt": str,
     "voice.language": str,
 }
+
+
+def diagnostic_target(config) -> dict:
+    """Describe exactly the model used by the isolated diagnostic child, without credentials."""
+    from urllib.parse import urlsplit
+    from ..models import remote
+
+    chosen = config.get("models.remote") or {}
+    provider = chosen.get("provider")
+    if provider == remote.PROVIDER:
+        return {"model": chosen.get("model") or remote.DEFAULT, "host": "api.anthropic.com"}
+    url = chosen.get("base_url") if provider else config.get("models.base_url")
+    host = urlsplit(url or "").hostname or ""
+    if host in ("localhost", "127.0.0.1", "::1", "host.docker.internal") or host.endswith(".localhost"):
+        host = ""
+    return {"model": (chosen.get("model") if provider else config.get("models.chat")) or "", "host": host}
 
 
 class BenchJob:
@@ -102,6 +120,55 @@ class BenchJob:
             elif kind == "ane":
                 res = asyncio.run(eval_pkg.run_stack(cfg, eval_pkg.stack_from_config(cfg), suite="ane",
                                                      progress=self._say, setup_model=False))
+            elif kind == "diagnostics":
+                from ..core.config import Config
+                from ..eval.suites import tier2_combo_tasks
+                from ..models import tasks as samples
+
+                # Snapshot the configuration. A model change during a confirmation must not redirect a run.
+                work = Config(cfg.data, path=cfg.path)
+                # The child receives JSON, so materialize temporary low-memory model overrides
+                # in its private copy only. The saved setup on disk stays unchanged.
+                for key, value in cfg.run.copy().items():
+                    if key.startswith(("models.", "agent.")):
+                        work.set(key, value)
+                target = diagnostic_target(work)
+                if payload.get("target") != target or not target["model"]:
+                    raise ValueError("The benchmark model changed or is unavailable. Reopen Settings to check it.")
+                if target["host"] and payload.get("confirm_remote") is not True:
+                    raise ValueError("Confirm the remote destination before running diagnostics.")
+                busy = getattr(self.daemon, "_tasks_busy", None)
+                if callable(busy) and busy():
+                    raise ValueError("Wait for running tasks to finish before testing the assistant.")
+                signature = "diagnostics|" + target["model"] + "|" + target["host"]
+                names = list(samples.DIAGNOSTICS)
+                day = None
+                retry = payload.get("retry_of")
+                if "retry_of" in payload:
+                    # Only the saved run can choose a subset or scenario. A stale
+                    # retry must never fall back to starting all six paid tasks.
+                    old = next((run for run in eval_pkg.load_history(suite="diagnostics")
+                                if retry and run.get("run_id") == retry and run.get("signature") == signature
+                                and run.get("task_suite") == samples.SUITE), None)
+                    if not old or not old.get("fixture_date"):
+                        raise ValueError("This run is unavailable or the checks have changed. Start a new run.")
+                    day = datetime.date.fromisoformat(old["fixture_date"])
+                    names = [t["name"] for t in old["tasks"] if t.get("passed") is False]
+                    if not names or len(set(names)) != len(names) or not set(names) <= samples.DIAGNOSTICS.keys():
+                        raise ValueError("This run has no valid failed checks to retry.")
+                result = asyncio.run(tier2_combo_tasks(work, names=names, progress=self._say, fixture_date=day))
+                if not result.get("ok"):
+                    raise RuntimeError(result.get("error") or "Could not run diagnostics.")
+                # This tests the configured assistant, without running the local stack comparison or ranking.
+                record = {k: result.get(k) for k in ("machine", "model", "build", "runtime", "runtime_version",
+                                                     "context", "thinking", "seconds", "passed", "total",
+                                                     "fixture_date", "provider_usage")}
+                record.update(ok=True, suite="diagnostics", task_suite=result["suite"], complete_suite=False,
+                              signature=signature, run_id=uuid.uuid4().hex, retry_of=retry,
+                              stack={"label": target["model"]}, task_names=[t["name"] for t in result["tasks"]],
+                              tasks=[{k: t[k] for k in ("name", "passed", "why", "seconds", "browser_failures")
+                                      if k in t} for t in result["tasks"]])
+                res = {"ok": True, "runs": [eval_pkg.save_run(record)]}
             elif kind == "compare":
                 busy_fn = getattr(self.daemon, "_tasks_busy", None)
                 if callable(busy_fn) and busy_fn():
@@ -277,9 +344,10 @@ def settings_routes(svc, daemon) -> list[Route]:
                 if res.get("ok") and daemon is not None:
                     daemon.restart_soon()
                 return JSONResponse(res, status_code=200 if res.get("ok") else 400)
-            if action == "switch":
-                model_id = str(body.get("model") or "")
-                if not model_id:
+            if action in ("switch", "automatic"):
+                # Leave the model unpinned so the planner can select a compatible low-memory fallback.
+                model_id = None if action == "automatic" else str(body.get("model") or "")
+                if action == "switch" and not model_id:
                     return JSONResponse({"error": "model is required"}, status_code=400)
                 from ..models import profiles
                 profiles.ensure(cfg)            # the setup in use now is kept before this one replaces it
@@ -317,6 +385,10 @@ def settings_routes(svc, daemon) -> list[Route]:
         }))
 
     async def bench_api(request: Request):
+        from ..core import paths
+        from ..eval.workflow_history import recent
+        if request.method == "GET" and request.query_params.get("workflows") == "1":
+            return JSONResponse({"workflows": await asyncio.to_thread(recent, paths.home())})
         from .. import eval as eval_pkg
         from ..models import manager, probe
 
@@ -330,11 +402,20 @@ def settings_routes(svc, daemon) -> list[Route]:
 
         hw = manager._hardware(cfg, None)
         history = eval_pkg.load_history(hw=hw)
+        from ..models import tasks as sample_tasks
+        # Quick gates, subsets and older benchmark versions stay visible in history only.
+        comparable = [r for r in history if r.get("ok") and r.get("suite") == "tier2"
+                      and r.get("complete_suite") and r.get("task_suite") == sample_tasks.SUITE
+                      and r.get("thinking") == str(cfg.get("agent.thinking", "auto"))]
         return JSONResponse({
             **bench_job.snapshot(),
+            "workflows": await asyncio.to_thread(recent, paths.home()),
+            "diagnostic_target": diagnostic_target(cfg),
+            "diagnostic_suite": sample_tasks.SUITE,
+            "diagnostic_tasks": list(sample_tasks.DIAGNOSTICS),
             "probe": probe.load(hw),
             "history": history,
-            "summary": eval_pkg.plain_summary([r for r in history if r.get("ok")]),
+            "summary": eval_pkg.plain_summary(comparable),
             "candidates": [s.to_dict() for s in eval_pkg.default_candidates(cfg, hw=hw)],
         })
 
@@ -462,6 +543,10 @@ def settings_routes(svc, daemon) -> list[Route]:
         if row is None:
             return JSONResponse({"error": "no such routine"}, status_code=404)
         if daemon is not None and hasattr(daemon, "tasks"):
+            from .tasks import remote_review
+            body = await request.json() if await request.body() else {}
+            if review := remote_review(svc, body, ["routine", sid, row["prompt"]]):
+                return JSONResponse(review, status_code=409)
             task = daemon.tasks.start(f"app:routine-{sid}", row["prompt"], origin="owner",
                                       routine={"id": sid, "name": row["name"], "spec": row["spec"]})
             return JSONResponse({"ok": True, "task": task})

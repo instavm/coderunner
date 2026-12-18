@@ -1,6 +1,7 @@
 // The quick ask in the desktop app (a global shortcut): one line, Return starts the task in a new thread and the
 // window goes away; Escape puts it away. Files chosen or dropped go with the task, uploaded as in the app
 // (/api/uploads). The menu bar icon says the task is working; there is nothing more to confirm here.
+import {destination, reviewRemote} from "./destination.js";
 import {el} from "./render.js";
 
 const $ = (id) => document.getElementById(id);
@@ -112,6 +113,8 @@ $("ask").onsubmit = async (event) => {
 async function api(path, options = {}) {
   const response = await fetch(path, {credentials: "same-origin", headers: HEADERS, ...options});
   const data = await response.json().catch(() => ({}));
+  const reviewed = reviewRemote(path, options, response, data);
+  if (reviewed) return api(path, reviewed);
   if (!response.ok) throw new Error(data.error || "That did not work. Try again.");
   return data;
 }
@@ -119,13 +122,14 @@ async function api(path, options = {}) {
 async function refreshMode() {
   try {
     const st = await api("/api/status");
-    const remote = st.remote;
-    const badge = $("modeBadge");
-    if (badge) {
-      const notPrivate = Boolean(remote && remote.provider && remote.provider !== "openai");
-      badge.hidden = !notPrivate;
-    }
-  } catch { /* daemon restarting */ }
+    const dest = destination(st), badge = $("modeBadge");
+    badge.hidden = !dest.target;
+    badge.textContent = dest.cloud ? `Cloud · ${dest.target}` : dest.label;
+    badge.title = dest.target ? `Requests and task context go to ${dest.target}.` : "";
+  } catch {
+    $("modeBadge").hidden = false;
+    $("modeBadge").textContent = "Model unavailable";
+  }
 }
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") shell.hidePanel?.(); });
 shell.onShown?.(() => { refreshMode(); $("askInput").focus(); $("askInput").select(); });

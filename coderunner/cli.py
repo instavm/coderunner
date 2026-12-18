@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import datetime
 import getpass
 import json
 import os
@@ -482,14 +483,16 @@ def _prompt_key(approval: dict) -> str:
     return f"{approval['id']}:{(approval.get('detail') or {}).get('tries', 0)}"
 
 
-def _chat_once(config: Config, message: str, conversation: str) -> str:
+def _chat_once(config: Config, message: str, conversation: str, *, reviewed: str = "") -> str:
     result: dict = {}
+    body = {"message": message, "conversation": conversation}
+    if reviewed:
+        body.update(confirm_remote=True, remote_review=reviewed)
 
     def worker():
         try:
             # Long tasks (a browser search with a local model) can take far longer than an API call.
-            result["reply"] = _admin(config, "POST", "/api/chat", {"message": message, "conversation": conversation},
-                                     timeout=CHAT_TIMEOUT)["reply"]
+            result.update(_admin(config, "POST", "/api/chat", body, timeout=CHAT_TIMEOUT))
         except Exception as exc:
             result["reply"] = f"Error: {exc}"
 
@@ -509,7 +512,14 @@ def _chat_once(config: Config, message: str, conversation: str) -> str:
         except Exception:
             pass
         thread.join(1)
-    return result.get("reply", "")
+    if result.get("remote_review") and not reviewed:
+        target = result["destination"]
+        warning = (f"Send this message and relevant history to {target}? Files, recognized text, web pages "
+                   "and tool results may also be shared for this task. API charges may apply.")
+        if sys.stdin.isatty() and input(warning + " [y/N] ").strip().lower() in {"y", "yes"}:
+            return _chat_once(config, message, conversation, reviewed=result["remote_review"])
+        return f"Nothing sent to {target}. Remote requests require confirmation in an interactive session."
+    return result.get("reply", result.get("error", ""))
 
 
 def _record(voice) -> str | None:
@@ -667,6 +677,25 @@ def cmd_claude(args, config: Config) -> int:
 
 def cmd_models(args, config: Config) -> int:
     from .models import manager
+    limit = getattr(args, "max_requests", None)
+    if limit is not None and (limit <= 0 or not getattr(args, "haiku", False)):
+        print("--max-requests needs --haiku and a positive integer.")
+        return 1
+    if getattr(args, "haiku", False):
+        from .models import remote
+        if args.action != "bench" or not args.tasks or args.candidates or args.embedding or args.model:
+            print("--haiku requires models bench --tasks without model selection or embedding tests.")
+            return 1
+        if not remote.key() or not remote.sdk_installed():
+            print("Haiku tests need a saved Anthropic key and the Anthropic client in this profile.")
+            return 1
+        print("Anthropic will receive synthetic benchmark prompts, page text and test documents. "
+              "API charges may apply. Your assistant settings will stay unchanged.", flush=True)
+        config = Config(config.data, path=config.path)
+        config.set("models.remote", {"provider": remote.PROVIDER, "model": remote.DEFAULT})
+    if getattr(args, "fixture_date", None) and (args.action != "bench" or not args.tasks or args.candidates):
+        print("--fixture-date requires models bench --tasks with the served model. Omit --candidates.")
+        return 1
     if args.action == "plan":
         _print(manager.plan(config))
     elif args.action == "setup":
@@ -733,7 +762,13 @@ def cmd_models(args, config: Config) -> int:
         return 0
     elif args.action == "bench" and args.tasks and args.candidates:
         from .models import tasks
-        result = manager.bench_candidates(config, count=args.candidates, progress=print)
+        if args.only:
+            print("Candidate selection needs the full suite. Omit --only.")
+            return 1
+        result = manager.bench_candidates(config, count=args.candidates, progress=print, repeat=args.repeat)
+        if not result.get("ok"):
+            print(result["error"])
+            return 1
         machine = tasks.fingerprint(tasks.hardware.detect(config=config))
         print(tasks.report([r for r in tasks.load() if r["machine"] == machine and r["suite"] == tasks.SUITE]))
         print(f"Assistant model: {(result['model'] or {}).get('id', 'none')}")
@@ -741,10 +776,25 @@ def cmd_models(args, config: Config) -> int:
     elif args.action == "bench" and args.tasks:
         import asyncio
         from .models import tasks
-        result = asyncio.run(tasks.run(config, names=args.only, visible=args.visible))
+        from .core.claude import request_budget
+        from .core.llm import LLMError
+        with request_budget(limit) as budget:
+            try:
+                result = asyncio.run(tasks.run(config, names=args.only, visible=args.visible, repeat=args.repeat,
+                                               fixture_date=args.fixture_date))
+            except LLMError as exc:
+                print(str(exc))
+                return 1
+            finally:
+                if budget:
+                    print(f"Anthropic requests attempted including auxiliary calls: {budget.used}/{budget.limit}")
         if not result.get("ok"):
             print(result["error"])
             return 1
+        if usage := result.get("provider_usage"):
+            print(f"Anthropic main model usage including warm-up: {usage['requests']} requests, "
+                  f"{usage['input_tokens']} uncached input, {usage['cache_read_input_tokens']} cache read, "
+                  f"{usage['cache_creation_input_tokens']} cache write, {usage['output_tokens']} output tokens.")
         print(tasks.report([r for r in tasks.load() if r["machine"] == result["machine"] and r["suite"] == tasks.SUITE]))
         return 0 if result["passed"] == result["total"] else 1
     elif args.action == "bench":
@@ -936,7 +986,7 @@ def cmd_files(args, config: Config) -> int:
         # coderunner files sources [add|remove <mail|messages|notes|calendar>]
         words = args.target or []
         if len(words) == 2 and words[0] in ("add", "remove"):
-            _print(_admin(config, "POST", "/api/files", {f"source_{words[0]}": words[1]}))
+            _print(_admin(config, "POST", "/api/files", {f"source_{words[0]}": words[1], "search_only": words[0] == "add"}))
         elif words:
             print("Usage: coderunner files sources [add|remove mail|messages|notes|calendar]")
             return 2
@@ -1166,8 +1216,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--report", action="store_true", help="bench: print a summary to share (no names or paths)")
     p.add_argument("--tasks", action="store_true",
                    help="bench: run sample tasks end to end (local test sites and documents) with the served model")
+    p.add_argument("--max-requests", type=int, help="Cap Anthropic calls across all --haiku tasks and trials, including warm-up")
+    p.add_argument("--haiku", action="store_true",
+                   help="bench --tasks: send synthetic tasks to Anthropic for this run using the saved key")
+    p.add_argument("--fixture-date", type=datetime.date.fromisoformat, metavar="YYYY-MM-DD",
+                   help="bench --tasks: replay a scenario date for comparison, excluded from model selection")
+    p.add_argument("--repeat", type=int, default=1, choices=range(1, 11),
+                   help="bench --tasks: number of independent trials per model (default 1)")
     p.add_argument("--only", action="append", help="bench --tasks: run only this task (flights, evening, library, documents, "
-                   "appliance, groceries, rewards-chat, rewards-draft)")
+                   "appliance, groceries, rewards-chat, rewards-draft, booking, errands, basket, pending, reconcile, terms, flex, units)")
     p.add_argument("--visible", action="store_true", help="bench --tasks: show the browser window")
     p.add_argument("--embedding", action="store_true",
                    help="bench: time text embeddings on the Neural Engine (Core ML) against the GPU and use the faster")

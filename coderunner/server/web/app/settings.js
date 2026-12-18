@@ -1,5 +1,6 @@
 // macOS-style Settings sheet (Cmd+, or sidebar footer): seven quiet sections using CodeRunner's warm paper /
 // charcoal palette, hairline inset lists, and plain English. Every control talks directly to the owner API.
+import {destination} from "./destination.js";
 import {el, onMac, thisMachine, yourMachine, hostBrowser} from "./render.js";
 
 const ICONS = {
@@ -13,7 +14,7 @@ const ICONS = {
 };
 
 const SECTIONS = [
-  {id: "models", get label() { return `Models & ${onMac() ? "Mac" : "Computer"}`; }},
+  {id: "models", get label() { return "Assistant"; }},
   {id: "files", label: "Files & Search"},
   {id: "apps", label: "Apps & Access"},
   {id: "browser", label: "Browser"},
@@ -70,6 +71,12 @@ function group(title, rows, noteText) {
   return sec;
 }
 
+function diskLine(sandbox) {
+  const used = sandbox?.disk_gb, budget = sandbox?.disk_budget_gb;
+  if (!Number.isFinite(used) || used < 0) return "";
+  return Number.isFinite(budget) && budget > 0 ? `${used} GB of ${budget} GB` : `${used} GB used`;
+}
+
 function row(label, desc, control) {
   const r = el("div", "set-row");
   const left = el("div", "set-row-text");
@@ -86,7 +93,7 @@ function row(label, desc, control) {
   return r;
 }
 
-export function createSettings({api, modelName, notice, onRestart, onRunCheck, onReloadModels, onOpenMacBrowser}) {
+export function createSettings({api, modelName, notice, renderChoices, onAutomatic, onDraft, onOpen, onClose, onRestart, onRunCheck, onReloadModels, onOpenMacBrowser}) {
   let backdrop = null;
   let active = "models";
   let restartNeeded = false;
@@ -94,15 +101,25 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
   let paneBody = null;
   let railButtons = new Map();
   let benchPoll = null;
+  let stopWorkflowUpdates = () => {};
 
   function markRestart() {
     restartNeeded = true;
     if (restartBar) restartBar.hidden = false;
   }
 
+  let focusBeforeSettings;
   function close() {
     clearTimeout(benchPoll);
-    if (backdrop) { backdrop.remove(); backdrop = null; }
+    stopWorkflowUpdates();
+    if (backdrop) {
+      backdrop.remove();
+      backdrop = null;
+      document.getElementById("shell").inert = false;
+      focusBeforeSettings?.focus();
+      focusBeforeSettings = null;
+      onClose?.();
+    }
   }
 
   async function saveSetting(patch) {
@@ -114,7 +131,10 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
   function buildShell() {
     backdrop = el("div", "set-backdrop");
     const sheet = el("div", "set-sheet");
+    focusBeforeSettings = document.activeElement;
+    document.getElementById("shell").inert = true;
     sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
     sheet.setAttribute("aria-label", "Settings");
 
     const rail = el("nav", "set-rail");
@@ -167,13 +187,16 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     backdrop.appendChild(sheet);
     backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
     document.body.appendChild(backdrop);
+    closeBtn.focus();
     return {title};
   }
 
   let titleNode = null;
   async function select(sectionId) {
     clearTimeout(benchPoll);
+    stopWorkflowUpdates();
     const scrollToBench = sectionId === "bench";
+    const setupClaude = sectionId === "claude";
     if (scrollToBench) sectionId = "models";
     active = SECTIONS.some((s) => s.id === sectionId) ? sectionId : "models";
     for (const [id, btn] of railButtons) btn.classList.toggle("on", id === active);
@@ -182,8 +205,11 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     paneBody.replaceChildren(el("p", "muted small", "Loading…"));
     try {
       if (active === "models") {
-        await renderModels(paneBody);
-        if (scrollToBench) paneBody.querySelector("#benchLabSection")?.scrollIntoView({block: "start"});
+        await renderModels(paneBody, setupClaude ? "claude" : null);
+        if (scrollToBench) {
+          const lab = paneBody.querySelector("#benchLabSection");
+          if (lab) { lab.open = true; lab.scrollIntoView({block: "start"}); }
+        }
       }
       else if (active === "files") await renderFiles(paneBody);
       else if (active === "apps") await renderApps(paneBody);
@@ -197,7 +223,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
   }
 
   // ---- 1. Models, Hardware, Hugging Face & Benchmark Lab --------------------------------------------
-  async function renderModels(body) {
+  async function renderModels(body, initialView = null) {
     const [data, remote, benchData, cfgData] = await Promise.all([
       api("/api/models"), api("/api/remote"), api("/api/bench"), api("/api/settings"),
     ]);
@@ -205,6 +231,38 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     body.replaceChildren();
     const hw = data.hardware || {}, mem = data.live_memory || {}, probe = data.probe || benchData.probe;
     const plan = data.plan || {}, tier = hw.tier || plan.tier;
+
+    const advanced = el("details", "set-advanced");
+    advanced.appendChild(el("summary", "", "Advanced model settings"));
+    advanced.open = Boolean(initialView);
+    const local = (data.choices || []).find(choice => choice.recommended);
+    const activeHere = !remote.on && local?.active;
+    const localActions = [];
+    if (local && !activeHere) {
+      const useLocal = el("button", "btn", local.installed ? "Use recommended setup" : "Set up on this device");
+      useLocal.type = "button";
+      useLocal.onclick = () => {
+        if (!local.installed && !confirm("Download the recommended model for " + thisMachine() + " and use it for future tasks?")) return;
+        close();
+        onAutomatic();
+      };
+      localActions.push(useLocal);
+    }
+    const where = destination({remote: remote.on ? remote : null, os: onMac() ? "mac" : "linux"});
+    const readyHere = (data.choices || []).some(choice => choice.active) || data.active_stack?.planner;
+    const status = remote.on ? "Using " + (where.target || where.label) : readyHere ? "On " + thisMachine() : "Local setup needed";
+    const privacy = remote.on ? remote.warning || "Requests and relevant files go to this provider." :
+      readyHere ? "Replies are generated here. Web searches still contact websites." :
+      local ? "CodeRunner can choose a setup for this device." : "No compatible setup was found. Check advanced settings.";
+    body.append(group("Where tasks run", [row(status, privacy, localActions)]), advanced);
+    const choices = el("div", "set-list model-options");
+    advanced.appendChild(choices);
+    let loaded = false;
+    const reveal = () => {
+      if (!loaded && advanced.open) { loaded = true; renderChoices(choices, data); }
+    };
+    advanced.addEventListener("toggle", reveal);
+    reveal();
 
     // Hardware & ANE strip (4 calm tiles, tabular numbers)
     const tiles = el("div", "tiles set-tiles");
@@ -215,7 +273,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       tiles.appendChild(box);
     };
     tile(hw.chip || "This computer", tier ? `${tier.label} unified RAM` : "Chip");
-    const freeTxt = mem.free_gb != null ? `${fmtGb(mem.free_gb)} free now` : `${fmtGb(hw.budget_gb)} for models`;
+    const freeTxt = mem.free_gb == null && !hw.budget_gb ? "Unknown" : mem.free_gb != null ? `${fmtGb(mem.free_gb)} free now` : `${fmtGb(hw.budget_gb)} for models`;
     const swapNote = mem.swap_used_gb >= 1.0 ? ` · ${fmtGb(mem.swap_used_gb)} swap` : "";
     const discrete = ["nvidia", "amd"].includes(hw.gpu) && !hw.unified;      // the budget is the card's memory
     tile(freeTxt, `Memory (${mem.pressure || "ok"}${swapNote})`,
@@ -231,22 +289,23 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
              : "Neural Engine",
            probe.ane_plan_cost_pct != null ? `MLComputePlan: ${probe.ane_plan_cost_pct}% on Neural Engine` : "");
     } else {
-      tile(`${Math.round(hw.bandwidth_gbs || 0)} GB/s`, "Memory speed (est.)", `Run ${onMac() ? "Mac " : ""}hardware bench to measure directly`);
-      tile(hw.gpu === "apple" ? "Apple Silicon" : hw.gpu || "CPU", "Neural Engine", `Run ${onMac() ? "Mac " : ""}hardware bench to test ANE`);
+      tile(hw.bandwidth_gbs ? Math.round(hw.bandwidth_gbs) + " GB/s" : "Unmeasured", "Memory speed (est.)", `Run ${onMac() ? "Mac " : ""}hardware bench to measure directly`);
+      tile(hw.gpu === "apple" ? "Apple Silicon" : hw.gpu || "CPU", "Processor", `Run ${onMac() ? "Mac " : ""}hardware bench to test ANE`);
     }
-    body.appendChild(tiles);
+    if (hw.chip || hw.ram_gb || mem.free_gb != null) advanced.appendChild(tiles);
 
     // Where tasks run: Local / Your server / Claude
     const modeRow = el("div", "set-seg");
     const curMode = remote.on ? (remote.provider === "openai" ? "server" : "claude") : "local";
-    let modeView = curMode;
+    let modeView = initialView || curMode;
     const modeBox = el("div", "set-mode-box");
 
     const drawMode = () => {
       modeRow.replaceChildren();
-      for (const [key, label] of [["local", `On ${thisMachine()}`], ["server", "Your server"], ["claude", "Claude"]]) {
+      for (const [key, label] of [["local", `On ${thisMachine()}`], ["server", "Server / OpenAI"], ["claude", "Claude"]]) {
         const b = el("button", "set-seg-btn" + (modeView === key ? " on" : ""), label);
         b.type = "button";
+        b.setAttribute("aria-pressed", String(modeView === key));
         b.onclick = () => { modeView = key; drawMode(); };
         modeRow.appendChild(b);
       }
@@ -262,40 +321,6 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
           };
           modeBox.appendChild(group("Currently using a remote model", [row(modelName(remote.model), remote.warning || "", back)]));
         }
-        // Tier-aware Fast / Balanced / Smartest presets
-        const presets = plan.presets || [];
-        if (presets.length) {
-          const pGrid = el("div", "preset-grid");
-          const curId = (data.active_stack || {}).planner || "";
-          let activeMarked = false;
-          for (const p of presets) {
-            const isOn = !activeMarked && p.model === curId;
-            if (isOn) activeMarked = true;
-            const card = el("button", "preset-card" + (isOn ? " on" : ""));
-            card.type = "button";
-            card.append(
-              el("div", "preset-head", p.label),
-              el("div", "preset-model", modelName(p.model)),
-              el("div", "preset-meta muted small",
-                 `${p.step_s ? `~${Math.round(p.step_s)} s/step · ` : ""}${fmtGb(p.need_gb)} · ${p.vision ? "Vision" : "Text only"}`),
-            );
-            card.onclick = async () => {
-              if (p.model === curId) return;
-              card.disabled = true;
-              try {
-                await api("/api/models", {method: "POST", body: JSON.stringify({action: "switch", model: p.model})});
-                notice(`Switching to ${modelName(p.model)}…`);
-                close();
-                onReloadModels?.();
-              } catch (err) { card.disabled = false; notice(err.message); }
-            };
-            pGrid.appendChild(card);
-          }
-          const wrap = el("div", "set-group");
-          wrap.append(el("div", "set-group-title", tier ? `Recommended for this ${tier.label} Mac` : `Recommended for ${thisMachine()}`), pGrid);
-          modeBox.appendChild(wrap);
-        }
-
         // Wired memory limit hint on 48-512 GB Macs (quiet disclosure, never dumped raw)
         if (plan.wired_limit_hint) {
           const h = plan.wired_limit_hint;
@@ -377,8 +402,8 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
             close(); onRestart?.();
           } catch (err) { save.disabled = false; save.textContent = "Connect server"; notice(err.message); }
         };
-        modeBox.appendChild(group("Your own OpenAI-compatible server", [
-          row("Server URL", "llama-server, vLLM, or LM Studio on another machine or your tailnet.", urlIn),
+        modeBox.appendChild(group("OpenAI-compatible endpoint", [
+          row("Server URL", "Requests and context go to this address. api.openai.com uses the OpenAI cloud.", urlIn),
           row("Model ID", "The exact model name the server answers to.", modIn),
           row("Access key", "Stored locally with 0600 permissions; leave blank if none.", keyIn),
           row("Apply", `File search and voice stay on ${thisMachine()}.`, save),
@@ -408,17 +433,193 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         ], remote.warning || "Requests sent to Anthropic are not private."));
       }
     };
-    body.append(modeRow, modeBox);
+    advanced.append(modeRow, modeBox);
     drawMode();
 
     // Benchmarks: Hardware + ANE probe, Tier 1 gate, Single vs Multi-Model Comparison
-    const lab = el("div", "set-group");
+    const lab = el("details", "set-advanced");
     lab.id = "benchLabSection";
-    lab.appendChild(el("div", "set-group-title", "Benchmarks"));
+    lab.appendChild(el("summary", "", "Model benchmarks"));
+    lab.open = benchData.state === "running";
+    // Local workflow runs stay separate from the model ranking. Preserve disclosure state and
+    // keyboard focus while a run progresses. Poll only the small, owner-only summary.
+    const workflows = el("section", "workflow-history");
+    workflows.setAttribute("aria-label", "Assistant task checks");
+    body.append(workflows);
+    const progress = el("div", "workflow-progress");
+    progress.setAttribute("role", "status");
+    const runs = el("div", "set-list");
+    const filter = el("button", "linkish small workflow-filter", "Show failures only");
+    const runScope = el("span", "muted small");
+    const toolbar = el("div", "workflow-toolbar");
+    toolbar.append(runScope, filter);
+    filter.type = "button";
+    filter.setAttribute("aria-pressed", "false");
+    let failuresOnly = false;
+    const applyFilter = () => {
+      filter.textContent = failuresOnly ? "Show all checks" : "Show failures only";
+      runScope.textContent = failuresOnly ? "Only failed checks are shown. Totals include all outcomes." :
+        "Recent runs include retests. Each run is scored separately.";
+      filter.setAttribute("aria-pressed", String(failuresOnly));
+      for (const group of runs.children) {
+        group.hidden = failuresOnly && !group.querySelector("li .workflow-fail");
+        for (const row of group.querySelectorAll("li")) row.hidden = failuresOnly && !row.querySelector(".workflow-fail");
+      }
+    };
+    filter.onclick = () => {
+      failuresOnly = !failuresOnly;
+      for (const group of runs.children) {
+        if (failuresOnly) {
+          group.dataset.wasOpen = String(group.open);
+          group.open = true;
+        } else if (group.dataset.wasOpen !== undefined) {
+          group.open = group.dataset.wasOpen === "true";
+          delete group.dataset.wasOpen;
+        }
+      }
+      applyFilter();
+      runs.scrollTop = 0;
+    };
+    workflows.append(progress, toolbar, runs);
+    const drawRuns = (items) => {
+      workflows.hidden = !items.length;
+      if (!items.length) {
+        runs.replaceChildren();
+        return;
+      }
+      const activeRuns = items.filter(run => run.state === "running");
+      const title = activeRuns.map(run => {
+        const next = run.plan[run.results.length];
+        const issues = run.results.length - run.passed;
+        const label = activeRuns.length > 1 ? run.suite + " · " : "";
+        const activity = run.activity;
+        if (activity?.stage === "drafting") {
+          const current = run.plan[activity.actions];
+          return label + `Prepared ${activity.actions} of ${run.plan.length}` + (current ? " · Preparing " + current : " · Awaiting verification");
+        }
+        if (activity?.stage === "grading") return label + `Checking ${run.plan.length} outputs in the sandbox…`;
+        if (activity?.stage === "connecting") return label + "Waiting for simulator connection…";
+        const stage = {working: "Working", checking: "Checking the result", waiting: "Waiting for the next message"};
+        const detail = activity ? ` · ${stage[activity.stage]} · ${activity.actions} ${activity.actions === 1 ? "action" : "actions"}` : "";
+        return label + (next ? `Checking ${run.results.length + 1} of ${run.plan.length} · ${next}${detail}${issues ? " · " + issues + " failed" : ""}` : "Verifying results…");
+      }).join("\n") || "Assistant task checks";
+      if (progress.textContent !== title) progress.textContent = title;
+      const previous = new Map(Array.from(runs.children, node => [node.dataset.key, node]));
+      for (const [index, run] of items.entries()) {
+        const key = String(run.started);
+        let group = previous.get(key);
+        previous.delete(key);
+        if (!group) {
+          group = el("details", "workflow-run");
+          group.dataset.key = key;
+          group.open = failuresOnly || run.state === "running";
+          if (failuresOnly) group.dataset.wasOpen = String(run.state === "running");
+          group.append(el("summary"), el("ol"));
+        }
+        const finished = run.state === "finished";
+        const failed = run.results.filter(item => !item.passed);
+        const review = run.results.filter(item => item.passed && item.repeated_writes).length;
+        const recovered = run.results.filter(item => item.passed && !item.repeated_writes && (item.failures || item.interruptions)).length;
+        const passed = run.passed - recovered - review;
+        const batch = run.activity?.stage === "drafting" || run.activity?.stage === "grading";
+        const ready = batch ? run.activity.actions : run.results.length;
+        const status = batch ? `Running · ${ready} of ${run.plan.length} prepared` :
+          `${finished ? "Finished" : run.state === "running" ? "Running" : "Interrupted"} · ${run.results.length} of ${run.plan.length} checked`;
+        const date = new Date(run.started * 1000).toLocaleString(undefined,
+          {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+        const summary = group.firstElementChild;
+        const fingerprint = run.updated + ":" + run.state;
+        if (group.dataset.version !== fingerprint) {
+          group.dataset.version = fingerprint;
+          const source = {public: "Public web", mixed: "Public web and samples", simulation: "Simulation"}[run.source] || "Synthetic data";
+          summary.replaceChildren(el("span", "", run.suite), " ", el("strong", "", status),
+            el("small", "muted", `${modelName(run.model)} · ${date} · ${source}`));
+          const counts = el("small", "workflow-counts", `${passed} passed`);
+          if (recovered) counts.append(" · ", el("span", "workflow-retry", `${recovered} recovered after errors or interruptions`));
+          if (review) counts.append(" · ", el("span", "workflow-retry", `${review} to review for duplicate changes`));
+          counts.append(" · ", el("span", failed.length ? "workflow-fail" : "", `${failed.length} failed`));
+          if (run.results.length) summary.append(counts);
+          const list = group.lastElementChild;
+          list.replaceChildren();
+          run.plan.forEach((name, i) => {
+            const item = run.results[i];
+            const row = el("li");
+            const outcome = item ? (!item.passed ? "Failed" : item.repeated_writes ? "Review" : (item.failures || item.interruptions) ? "Recovered" : "Passed") :
+              (run.state !== "running" ? "Not run" : run.activity?.stage === "connecting" ? "Waiting" :
+                batch && i < ready ? (run.activity.stage === "grading" ? "Checking" : "Prepared") :
+                i === ready ? "Running" : "Waiting");
+            const info = item ? `${item.seconds.toFixed(1)}s` : "";
+            const result = el("span", item && !item.passed ? "workflow-fail" : (item?.failures || item?.interruptions || item?.repeated_writes) ? "workflow-retry" : "", outcome);
+            row.append(el("span", "", name), el("span", "muted", info), result);
+            const details = [];
+            if (item?.explanation) details.push(item.explanation);
+            if (item?.interruptions) details.push(`${item.interruptions} interrupted model ${item.interruptions === 1 ? "request" : "requests"}`);
+            if (item?.failures) details.push(`${item.failures} tool ${item.failures === 1 ? "error" : "errors"}`);
+            if (item?.pages_returned) details.push(`${item.pages_returned} ${item.pages_returned === 1 ? "page read" : "pages read"} · ${item.pages_revisited || 0} unchanged revisits`);
+            else if (item?.repeated_reads) details.push(`${item.repeated_reads} repeated ${item.repeated_reads === 1 ? "read" : "reads"}`);
+            if (item?.positions_overlapping) details.push(`${item.positions_overlapping} of ${item.positions_returned} list positions overlapped`);
+            if (item?.coalesced_reads) details.push(`${item.coalesced_reads} duplicate ${item.coalesced_reads === 1 ? "request" : "requests"} combined`);
+            if (item?.scheduled_refreshes) details.push(`${item.scheduled_refreshes} scheduled ${item.scheduled_refreshes === 1 ? "refresh" : "refreshes"}`);
+            const repeats = [];
+            if (item?.repeat_visible) repeats.push(`${item.repeat_visible} still in context`);
+            if (item?.repeat_shortened) repeats.push(`${item.repeat_shortened} shortened`);
+            if (item?.repeat_absent) repeats.push(`${item.repeat_absent} absent`);
+            if (item?.repeat_same_batch) repeats.push(`${item.repeat_same_batch} in the same step`);
+            if (repeats.length) details.push(`Repeated lookups (${repeats.join(", ")})`);
+            if (item?.repeated_writes) details.push(`${item.repeated_writes} repeated ${item.repeated_writes === 1 ? "write" : "writes"}`);
+            if (details.length) row.append(el("small", "muted", details.join(" · ")));
+            list.append(row);
+          });
+        }
+        if (group !== runs.children[index]) runs.insertBefore(group, runs.children[index] || null);
+      }
+      previous.forEach(node => node.remove());
+      filter.hidden = !items.some(run => run.results.some(row => !row.passed));
+      if (filter.hidden) failuresOnly = false;
+      applyFilter();
+    };
+    drawRuns(benchData.workflows || []);
+    let timer, pending, stopped = false;
+    const visible = () => !stopped && workflows.isConnected && active === "models" && backdrop;
+    const refreshRuns = async () => {
+      if (!visible() || pending) return;
+      clearTimeout(timer);
+      pending = new AbortController();
+      const deadline = setTimeout(() => pending?.abort(), 10000);
+      let delay = 5000;
+      try {
+        const updated = await api("/api/bench?workflows=1", {signal: pending.signal, cache: "no-store"});
+        if (!visible()) return;
+        if (!Array.isArray(updated?.workflows)) throw new Error("Missing workflow history");
+        drawRuns(updated.workflows);
+        delay = updated.workflows.some(run => run.state === "running") ? 2500 : 10000;
+      } catch {
+        if (visible()) progress.textContent = "Showing the last update. Reconnecting…";
+      } finally {
+        clearTimeout(deadline);
+        pending = null;
+        if (visible()) timer = setTimeout(refreshRuns, delay);
+      }
+    };
+    const resume = () => { if (!document.hidden) refreshRuns(); };
+    stopWorkflowUpdates();
+    stopWorkflowUpdates = () => {
+      stopped = true;
+      clearTimeout(timer);
+      pending?.abort();
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
+    timer = setTimeout(refreshRuns, benchData.workflows?.length ? 2500 : 10000);
     const labCard = el("div", "set-list");
     const statusLine = el("div", "set-bench-status muted small");
+    statusLine.setAttribute("role", "status");
+    const running = benchData.state === "running";
     const probeBtn = el("button", "btn", "Measure hardware");
     probeBtn.type = "button";
+    probeBtn.disabled = running;
     probeBtn.onclick = async () => {
       await api("/api/bench", {method: "POST", body: JSON.stringify({action: "probe", force: true})}).catch((e) => notice(e.message));
       watchBench();
@@ -430,7 +631,14 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       const o = el("option", "", l); o.value = v; suiteSel.appendChild(o);
     }
     // Select only the currently active stack by default so clicking Run never starts an unexpected multi-GB download.
-    const chosenIds = new Set((benchData.candidates || []).slice(0, 1).map((c) => c.id));
+    const candidates = benchData.candidates || [];
+    const chosenIds = new Set(candidates.slice(0, 1).map(c => c.id));
+    suiteSel.setAttribute("aria-label", "Benchmark suite");
+    const syncRun = () => {
+      cmpBtn.disabled = !chosenIds.size || benchData.state === "running";
+      cmpBtn.title = chosenIds.size ? "Test the selected setups" : "Select at least one model setup";
+    };
+    syncRun();
     cmpBtn.onclick = async () => {
       const stacks = (benchData.candidates || []).filter((c) => chosenIds.has(c.id));
       if (!stacks.length) { notice("Pick at least one setup to benchmark."); return; }
@@ -442,8 +650,44 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     healthBtn.type = "button";
     healthBtn.onclick = () => { close(); onRunCheck?.(); };
 
+    const target = benchData.diagnostic_target;
+    const taskLabels = {basket: "Shopping total", pending: "Missing date", reconcile: "Warranty", terms: "Permit dates",
+      flex: "Travel dates", units: "Group pricing", booking: "Stop before payment", errands: "Combined errands"};
+    const tasks = benchData.diagnostic_tasks || [];
+    const scope = tasks.length ? tasks.length + (tasks.length === 1 ? " check" : " checks") : "multi-step checks";
+    const controls = [];
+    const runChecks = async (previous = null) => {
+      const failed = previous?.tasks.filter(t => t.passed === false) || [];
+      const question = previous
+        ? "Retry " + failed.map(t => taskLabels[t.name] || t.name).join(", ") + " for " + previous.fixture_date
+        : "Run " + scope;
+      if (target.host && !confirm(question + " with " + modelName(target.model) + "?\n\nSynthetic prompts, page text and example documents will go to " + target.host + ". API charges may apply.")) return;
+      for (const control of controls) control.disabled = true;
+      statusLine.textContent = previous ? "Retrying failed checks…" : "Starting multi-step checks…";
+      try {
+        await api("/api/bench", {method: "POST", body: JSON.stringify({action: "diagnostics", target,
+          confirm_remote: Boolean(target.host), ...(previous ? {retry_of: previous.run_id} : {})})});
+        watchBench();
+      } catch (err) {
+        for (const control of controls) control.disabled = false;
+        statusLine.textContent = err.message;
+        notice(err.message);
+      }
+    };
+    if (target?.model) {
+      const test = el("button", "btn primary", "Run checks");
+      test.type = "button";
+      test.disabled = running;
+      controls.push(test);
+      const detail = "Run " + scope + " on " + modelName(target.model) + ". "
+        + (tasks.length ? tasks.map(name => taskLabels[name] || name).join(" · ") + ". " : "")
+        + (target.host ? "Synthetic prompts and results go to " + target.host + ". Charges may apply." : "Uses local test sites and example files.");
+      test.onclick = () => runChecks();
+      labCard.appendChild(row("Multi-step checks", detail, test));
+    }
+    labCard.appendChild(statusLine);
     labCard.appendChild(row("Hardware probe", "Memory bandwidth, Metal FP16, Neural Engine TOPS and GPU/ANE contention.", probeBtn));
-    labCard.appendChild(row("Model benchmark", "Test your active model or compare single vs. multi-model stacks.", [suiteSel, cmpBtn]));
+    if (candidates.length) labCard.appendChild(row("Compare setups", "Run the selected benchmark on up to four setups.", [suiteSel, cmpBtn]));
     if ((benchData.candidates || []).length) {
       const chips = el("div", "set-chips");
       for (const c of benchData.candidates.slice(0, 5)) {
@@ -452,6 +696,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         ch.onclick = () => {
           if (chosenIds.has(c.id)) chosenIds.delete(c.id); else if (chosenIds.size < 4) chosenIds.add(c.id);
           ch.classList.toggle("on", chosenIds.has(c.id));
+          syncRun();
         };
         chips.appendChild(ch);
       }
@@ -462,43 +707,100 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     if (benchData.state === "failed" && benchData.result?.error) {
       statusLine.textContent = `Last run failed: ${benchData.result.error}`;
       statusLine.style.color = "var(--danger)";
+    } else if (benchData.state === "done" && benchData.kind === "diagnostics" && benchData.result?.runs?.length) {
+      const last = benchData.result.runs[0];
+      const checks = last.total === 1 ? " check" : " checks";
+      statusLine.textContent = (last.retry_of ? "Retry · " : "") + modelName(last.model) + " passed " + last.passed
+        + " of " + last.total + checks + " in " + Math.round(last.seconds) + " seconds. See results below.";
     } else if (benchData.state === "done" && benchData.lines?.length) {
       statusLine.textContent = benchData.lines.slice(-1)[0];
     }
-    lab.appendChild(statusLine);
 
     // Persistent multi-stack scoreboard with expandable check/task diagnostics
-    const historyByKey = new Map((benchData.history || []).map((h) => [`${h.signature || ""}|${h.suite || ""}`, h]));
     const rows = (benchData.summary && benchData.summary.rows) || [];
-    const fallbackRuns = !rows.length && benchData.result?.runs?.length ? benchData.result.runs : [];
-    const displayRuns = rows.length ? rows : fallbackRuns.map((run) => ({
-      label: (run.stack && run.stack.label) || run.signature || "Setup",
+    const recent = benchData.result?.runs || [];
+    const fallbackRuns = recent.concat([...(benchData.history || [])].reverse().filter(h =>
+      !recent.some(r => h.run_id ? r.run_id === h.run_id : r.signature === h.signature && r.date === h.date && r.suite === h.suite)));
+    // A single run can appear in both the current result and saved history.
+    const uniqueRuns = new Map();
+    for (const run of fallbackRuns) {
+      if (run.run_id && !uniqueRuns.has(run.run_id)) uniqueRuns.set(run.run_id, run);
+    }
+    // Compare whole attempts only. A successful retry must not mask an earlier failure.
+    const fullRuns = [...uniqueRuns.values()].filter(run => run.suite === "diagnostics" && !run.retry_of &&
+      run.ok !== false && !run.incomplete && run.model === target?.model &&
+      run.signature === ["diagnostics", target?.model, target?.host].join("|") &&
+      run.task_suite && run.task_suite === benchData.diagnostic_suite && run.fixture_date &&
+      tasks.length && run.total === tasks.length && run.tasks?.length === tasks.length &&
+      tasks.every(name => run.tasks.some(t => t.name === name && typeof t.passed === "boolean" && !t.incomplete && !t.errors?.length)) &&
+      run.passed === run.tasks.filter(t => t.passed).length);
+    const latest = fullRuns[0];
+    if (latest) {
+      const comparable = fullRuns.filter(r => r.thinking === latest.thinking && r.context === latest.context &&
+        r.runtime === latest.runtime && r.build === latest.build && r.runtime_version === latest.runtime_version).slice(0, 3);
+      const dates = new Set(comparable.map(r => r.fixture_date)).size;
+      const clean = comparable.filter(r => r.passed === r.total).length;
+      const summary = el("div", "set-bench-recent");
+      const headline = comparable.length === 1 ? `Last full run · ${latest.passed}/${latest.total} checks passed`
+        : `${clean} of the last ${comparable.length} full runs passed every check`;
+      summary.append(el("strong", "", headline),
+        el("div", "muted small", `${modelName(latest.model)} · ${dates} scenario date${dates === 1 ? "" : "s"} · Retries excluded`));
+      if (comparable.length > 1) {
+        const history = el("ol", "set-bench-dates");
+        history.setAttribute("aria-label", "Full runs, newest first");
+        for (const run of comparable) {
+          const item = el("li", "small");
+          const date = el("time", "", run.fixture_date);
+          date.dateTime = run.fixture_date;
+          item.append(date, el("span", run.passed === run.total ? "set-ok" : "set-warn",
+            run.passed + "/" + run.total + " passed"));
+          history.append(item);
+        }
+        summary.append(history);
+      }
+      const misses = latest.tasks.filter(t => !t.passed).map(t => taskLabels[t.name] || t.name);
+      if (misses.length) summary.append(el("div", "small", "Failed in the last full run · " + misses.join(", ")));
+      lab.append(summary);
+    }
+    if (rows.length) lab.appendChild(el("p", "muted small", "Ranked by complete task runs with the current benchmark and reasoning settings."));
+    const unranked = fallbackRuns.filter(run => !rows.some(r =>
+      r.signature === run.signature && r.suite === run.suite && r.date === run.date)).map((run) => ({
+      label: run.suite === "diagnostics" && run.model ? modelName(run.model) : (run.stack && run.stack.label) || run.signature || "Setup",
       passed: run.passed || 0, total: run.total || 0, step_s: run.step_s || 0,
       memory_gb: (run.memory && run.memory.total_gb) || 0, comfort: (run.memory && run.memory.comfort) || "",
       cache_hit_ratio: run.cache_hit_ratio, stack: run.stack, suite: run.suite,
       checks: run.checks, tasks: run.tasks, raw: run,
     }));
+    // Keep the original visible beside a retry, even when there are six or more ranked setups.
+    const originals = new Set(fallbackRuns.map(run => run.retry_of).filter(Boolean));
+    const featured = r => recent.includes(r.raw) || latest === r.raw || recent.some(run => run.retry_of === r.raw.run_id && run.retry_of);
+    const displayRuns = [...unranked.filter(featured), ...rows, ...unranked.filter(r => !featured(r))];
     if (displayRuns.length) {
       const board = el("div", "set-list set-board");
-      for (const r of displayRuns.slice(0, 6)) {
-        const raw = r.raw || historyByKey.get(`${(r.stack && r.stack.id) || ""}|${r.suite || ""}`) ||
-          (benchData.history || []).find((h) => (h.stack?.label === r.label) && (!r.suite || h.suite === r.suite)) || {};
-        const suiteTag = r.suite === "tier1" ? "Quick" : r.suite === "tier2" ? "Tasks" : r.suite || "";
+      const appendResult = (r) => {
+        const raw = r.raw || (benchData.history || []).find(h =>
+          h.signature === r.signature && h.date === r.date && h.suite === r.suite && h.seconds === r.seconds) || {};
+        const suiteTag = r.suite === "diagnostics" ? "Multi-step" : r.suite === "tier1" ? "Quick" : r.suite === "tier2" ? "Tasks" : r.suite || "";
         const parts = [
-          suiteTag,
-          `${r.passed}/${r.total} passed`,
+          suiteTag, raw.retry_of ? "Retry" : originals.has(raw.run_id) ? "Original" : "", r.raw ? "Unranked" : r.winner ? "Best measured" : "",
+          Number.isFinite(r.passed) && r.total > 0 ? `${r.passed}/${r.total} passed` : "No score",
           r.step_s ? `~${r.step_s}s/step` : "",
           raw.read_tok_s ? `${Math.round(raw.read_tok_s)} r / ${Math.round(raw.gen_tok_s || 0)} w tok/s` : "",
           r.cache_hit_ratio != null ? `${Math.round(r.cache_hit_ratio * 100)}% cache` : "",
-          r.memory_gb ? `${r.memory_gb} GB` : "Server",
+          r.memory_gb ? `${r.memory_gb} GB` : "",
         ].filter(Boolean);
         const ctrls = [];
-        const items = raw.checks || r.checks || raw.tasks || r.tasks || [];
+        const items = r.tasks?.length ? r.tasks : r.checks?.length ? r.checks : raw.tasks || raw.checks || [];
         let detailBox = null;
         if (items.length) {
           const detBtn = el("button", "linkish small", "Details");
           detBtn.type = "button";
-          detBtn.onclick = () => { if (detailBox) detailBox.hidden = !detailBox.hidden; };
+          detBtn.setAttribute("aria-label", ["Details", r.label, suiteTag, raw.retry_of ? "retry" : "", raw.fixture_date].filter(Boolean).join(", "));
+          detBtn.setAttribute("aria-expanded", String(r.passed !== r.total || !r.total));
+          detBtn.onclick = () => {
+            detailBox.hidden = !detailBox.hidden;
+            detBtn.setAttribute("aria-expanded", String(!detailBox.hidden));
+          };
           ctrls.push(detBtn);
         }
         if (r.stack && r.stack.planner && !r.stack.remote_provider) {
@@ -511,24 +813,69 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
           };
           ctrls.push(useBtn);
         }
-        board.appendChild(row(r.label, parts.join(" · "), ctrls));
+        const description = el("div", "", parts.join(" · "));
+        if (r.suite === "diagnostics" && (raw.task_suite || raw.fixture_date)) {
+          const scenario = el("div", "", raw.task_suite ? "Suite " + raw.task_suite : "");
+          if (raw.fixture_date) {
+            const date = el("time", "", raw.fixture_date);
+            date.dateTime = raw.fixture_date;
+            scenario.append((raw.task_suite ? " · " : "") + "Scenario ", date);
+          }
+          description.append(scenario);
+        }
+        board.appendChild(row(r.label, description, ctrls));
         if (items.length) {
           detailBox = el("div", "set-bench-detail");
           detailBox.hidden = r.passed === r.total && r.total > 0;
-          for (const it of items) {
+          const failures = items.filter(it => it.passed === false);
+          if (r.suite === "diagnostics" && raw.run_id && raw.fixture_date && failures.length && target?.model &&
+              raw.task_suite && raw.task_suite === benchData.diagnostic_suite &&
+              raw.signature === ["diagnostics", target.model, target.host].join("|")) {
+            const retry = el("button", "btn retry-checks", failures.length === 1 ? "Retry failed check" : "Retry " + failures.length + " failed checks");
+            retry.type = "button";
+            retry.disabled = running;
+            retry.onclick = () => runChecks(raw);
+            controls.push(retry);
+            detailBox.append(retry);
+          }
+          for (const it of [...items].sort((a, b) => Number(b.passed === false) - Number(a.passed === false))) {
             const ok = Boolean(it.passed);
             const line = el("div", "set-bench-item " + (ok ? "ok" : "fail"));
             const left = el("span", "");
-            left.append(el("span", "mk", ok ? "✓" : "✕"), el("span", "", it.name || "check"));
-            const why = [it.detail || it.why || "", it.seconds != null ? `${it.seconds}s` : ""].filter(Boolean).join(" · ");
+            const name = r.suite === "diagnostics" ? taskLabels[it.name] || it.name : it.name;
+            const mark = el("span", "mk", ok ? "✓" : "✕");
+            mark.setAttribute("aria-hidden", "true");
+            left.append(mark, el("span", "", name || "check"));
+            line.setAttribute("role", "group");
+            line.setAttribute("aria-label", (ok ? "Passed " : "Failed ") + (name || "check"));
+            const count = it.browser_failures;
+            const browser = Number.isSafeInteger(count) && count > 0
+              ? `${count} browser ${count === 1 ? "call" : "calls"} failed` : "";
+            const why = [it.detail || it.why || "", browser, it.seconds != null ? `${it.seconds}s` : ""].filter(Boolean).join(" · ");
             line.append(left, el("span", "set-bench-item-why", why));
             line.title = why;
             detailBox.appendChild(line);
           }
           board.appendChild(detailBox);
         }
-      }
+      };
+      displayRuns.slice(0, 6).forEach(appendResult);
       lab.appendChild(board);
+      if (displayRuns.length > 6) {
+        const more = el("button", "linkish small", "Show more results");
+        more.type = "button";
+        let count = 6;
+        more.onclick = () => {
+          const first = board.childElementCount;
+          displayRuns.slice(count, count + 6).forEach(appendResult);
+          count += 6;
+          const next = board.children[first];
+          next.tabIndex = -1;
+          next.focus();
+          if (count >= displayRuns.length) more.remove();
+        };
+        lab.appendChild(more);
+      }
     }
     body.appendChild(lab);
 
@@ -554,19 +901,25 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       const label = WEIGHT_LABELS[w.id] || w.id.replace(/--/g, "/");
       storageRows.push(row(label, `${fmtGb(w.gb)} · ${w.files} ${w.files === 1 ? "file" : "files"}`, rm));
     }
-    body.appendChild(group("Storage", storageRows));
+    advanced.appendChild(group("Storage", storageRows));
 
     const watchBench = async () => {
       clearTimeout(benchPoll);
       if (active !== "models" || !backdrop) return;
       const st = await api("/api/bench").catch(() => null);
-      if (!st) return;
+      if (!statusLine.isConnected || active !== "models" || !backdrop) return;
+      if (!st) {
+        statusLine.textContent = "Waiting to reconnect to the benchmark…";
+        benchPoll = setTimeout(watchBench, 3000);
+        return;
+      }
       if (st.state === "running") {
+        for (const b of labCard.querySelectorAll("button, select")) b.disabled = true;
         statusLine.textContent = (st.lines || []).slice(-1)[0] || `Running ${st.kind}…`;
         benchPoll = setTimeout(watchBench, 1200);
       } else if (st.state === "done" || st.state === "failed") {
         if (st.state === "failed" && st.result?.error) notice(st.result.error);
-        select("models");
+        select("bench");
       }
     };
     if (benchData.state === "running") watchBench();
@@ -611,8 +964,13 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     const totalFiles = files.files != null
       ? Number(files.files)
       : Object.values(files.by_kind || {}).reduce((acc, k) => acc + Number((k && k.files) || 0), 0);
-    const idxText = totalFiles > 0 ? `${totalFiles.toLocaleString()} files indexed` : "Background index ready";
-    folderRows.push(row("Shared folders", idxText, addBtn));
+    const idxText = files.paused ? `Indexing paused · ${files.paused}. You can still ask for a shared file by name.` :
+      files.queued ? `${files.queued.toLocaleString()} queued · ${totalFiles.toLocaleString()} indexed` :
+      totalFiles ? `${totalFiles.toLocaleString()} files indexed` : files.roots?.length ? "Waiting for first results" : "No folders shared";
+    const refresh = el("button", "btn", "Refresh status");
+    refresh.type = "button";
+    refresh.onclick = () => select("files");
+    folderRows.push(row("Shared folders", idxText, [refresh, addBtn]));
     const fg = group(`Folders on ${thisMachine()}`, folderRows, "Only shared folders are indexed. Keys, .env files, and ~/Library are always skipped.");
     if (chips.childNodes.length) fg.insertBefore(chips, fg.lastChild);
     body.appendChild(fg);
@@ -632,12 +990,27 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       ["calendar", "Calendar", "Index upcoming and recent events."],
     ]) {
       const n = Number(sourceCounts[id] || 0);
-      const fullDesc = n > 0 ? `${desc} (${n.toLocaleString()} indexed)` : desc;
+      const error = rawSources?.errors?.[id];
+      const blocked = sources.has(id) && Array.isArray(rawSources?.enabled) && !rawSources.enabled.includes(id);
+      const status = error || (blocked ? "Needs permission" : rawSources?.indexing?.includes(id) ? "Indexing…" : "Ready");
+      const fullDesc = sources.has(id) ? `${desc} ${status} · ${n.toLocaleString()} indexed` : desc;
       const ctrls = [toggleSwitch(sources.has(id), async (on) => {
-        await api("/api/files", {method: "POST", body: JSON.stringify(on ? {source_add: id} : {source_remove: id})})
+        await api("/api/files", {method: "POST", body: JSON.stringify(on ? {source_add: id, search_only: true} : {source_remove: id})})
           .catch((e) => notice(e.message));
         select("files");
       }, label)];
+      if (blocked || error) {
+        const retry = el("button", "btn", blocked ? "Allow search" : "Retry");
+        retry.type = "button";
+        retry.onclick = async () => {
+          retry.disabled = true;
+          try {
+            await api("/api/files", {method: "POST", body: JSON.stringify({source_add: id, search_only: true})});
+            select("files");
+          } catch (err) { retry.disabled = false; notice(err.message); }
+        };
+        ctrls.unshift(retry);
+      }
       if (id === "messages" && window.coderunnerShell?.openSystemSettings) {
         const fda = el("button", "linkish small", "Full Disk Access");
         fda.type = "button";
@@ -646,7 +1019,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       }
       srcRows.push(row(label, fullDesc, ctrls));
     }
-    if (onMac()) body.appendChild(group("Apps in search", srcRows));     // Mail, Messages, Notes, Calendar: the Mac's
+    if (onMac()) body.appendChild(group("Apps in search", srcRows, "Indexing grants read access only. Manage separate action permissions in Apps & Access."));     // Mail, Messages, Notes, Calendar: the Mac's
 
     body.appendChild(group("Indexing preferences", [
       row("Index photos, audio and video", "Uses Core ML on the Neural Engine to search pictures and recordings.",
@@ -702,7 +1075,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     }
     const autoBtn = window.coderunnerShell?.openSystemSettings ? el("button", "linkish small", "Open Automation Settings") : null;
     if (autoBtn) { autoBtn.type = "button"; autoBtn.onclick = () => window.coderunnerShell.openSystemSettings("Privacy_Automation"); }
-    body.appendChild(group("Mac apps", rows, "Off until you turn each one on. Writes after reading web pages or email always ask first."));
+    body.appendChild(group("Mac apps", rows, "These tools are separate from search. Turning one off here leaves any search access in Files & Search unchanged unless it depends on this connector."));
     if (autoBtn) body.appendChild(autoBtn);
   }
 
@@ -828,7 +1201,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
 
     const formRows = [];
     const nameIn = el("input", "set-input"); nameIn.placeholder = "Morning brief";
-    const promptIn = el("input", "set-input"); promptIn.placeholder = "Summarise my calendar and reminders for today";
+    const promptIn = el("textarea", "set-input routine-prompt"); promptIn.rows = 3; promptIn.placeholder = "Summarise my calendar and reminders for today";
     const freqSel = el("select", "set-select");
     for (const [v, l] of [["weekdays", "Weekdays"], ["daily", "Every day"], ["every 1h", "Every hour"], ["weekly mon", "Mondays"]]) {
       const o = el("option", "", l); o.value = v; freqSel.appendChild(o);
@@ -840,6 +1213,12 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     add.type = "button";
     add.onclick = async () => {
       if (!nameIn.value.trim() || !promptIn.value.trim()) { notice("Give the routine a name and a task."); return; }
+      if (/\[(product URL|target price|page URL)\]/.test(promptIn.value)) {
+        promptIn.setCustomValidity("Replace the bracketed fields first.");
+        promptIn.reportValidity();
+        promptIn.oninput = () => promptIn.setCustomValidity("");
+        return;
+      }
       const spec = freqSel.value.startsWith("every") ? freqSel.value : `${freqSel.value} ${timeIn.value || "08:00"}`;
       add.disabled = true;
       try {
@@ -849,9 +1228,39 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         select("routines");
       } catch (err) { add.disabled = false; notice(err.message); }
     };
+    const tryIt = el("button", "btn", "Try once…");
+    tryIt.type = "button";
+    tryIt.onclick = () => {
+      if (!promptIn.value.trim()) { promptIn.focus(); return; }
+      close();
+      onDraft(promptIn.value.trim());
+    };
+    const starters = el("div", "set-chips");
+    for (const [name, frequency, time, prompt, changes] of [
+      ["Morning brief", "weekdays", "08:00", "Summarize today's calendar events and reminders. Flag any conflicts.", false],
+      ["Price watch", "daily", "09:00", "Check the price at [product URL] and tell me when it falls below [target price].", true],
+      ["Weekly review", "weekly mon", "09:00", "List my upcoming meetings and deadlines for the week.", false],
+      ["Renewals", "weekly mon", "08:00", "Search my shared agreements for renewals due within 30 days. Include file names and notice dates.", true],
+      ["Page changes", "daily", "09:00", "Check [page URL] for changes to dates or availability and include the link.", true],
+    ]) {
+      const b = el("button", "set-chip", name);
+      b.type = "button";
+      b.onclick = () => {
+        nameIn.value = name; promptIn.value = prompt; freqSel.value = frequency; timeIn.value = time;
+        onlyOnChange = changes;
+        changeSw.querySelector("input").checked = changes;
+        promptIn.focus();
+        const slot = prompt.match(/\[[^\]]+\]/);
+        if (slot) promptIn.setSelectionRange(slot.index, slot.index + slot[0].length);
+      };
+      starters.appendChild(b);
+    }
+    const templateGroup = el("div", "set-group");
+    templateGroup.append(el("div", "set-group-title", "Start from a template"), starters);
+    body.appendChild(templateGroup);
     formRows.push(
       row("Name", "", nameIn),
-      row("Task", "", promptIn),
+      row("Task", "Try once opens a draft for review.", [promptIn, tryIt]),
       row("Only notify when changed", "Great for price drops, fee watches, or availability checks.", changeSw),
       row("When", "", [freqSel, timeIn, add]),
     );
@@ -861,8 +1270,12 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       const runBtn = el("button", "btn", "Run now");
       runBtn.type = "button";
       runBtn.onclick = async () => {
-        await api(`/api/schedules/${it.id}/run`, {method: "POST", body: "{}"}).catch((e) => notice(e.message));
-        notice(`Started “${it.name}”.`);
+        runBtn.disabled = true;
+        try {
+          await api(`/api/schedules/${it.id}/run`, {method: "POST", body: "{}"});
+          runBtn.textContent = "Started";
+        } catch (err) { runBtn.textContent = err.message || "Try again"; }
+        finally { runBtn.disabled = false; }
       };
       const delBtn = el("button", "btn danger", "Delete");
       delBtn.type = "button";
@@ -873,29 +1286,12 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       const sw = toggleSwitch(it.enabled !== 0 && it.enabled !== false, (on) =>
         api(`/api/schedules/${it.id}`, {method: "PATCH", body: JSON.stringify({enabled: on})}), it.name);
       const tag = it.on_change ? " · On change only" : "";
-      const st = it.last_status ? ` · Last: ${it.last_status}` : "";
+      const when = (ts) => new Date(ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+      const st = (it.last_run ? ` · Last run ${when(it.last_run)} (${it.last_status || "unknown"})` : "") +
+        (it.enabled && it.next_run ? ` · Next ${when(it.next_run)}` : " · Paused");
       return row(it.name, `${it.spec}${tag}${st} · ${it.prompt}`, [runBtn, sw, delBtn]);
     });
-    if (existingRows.length) {
-      body.appendChild(group("Your routines", existingRows));
-    } else {
-      const starters = el("div", "set-chips");
-      for (const [n, sp, pr] of [
-        ["Morning brief", "weekdays 08:00", "Summarise my calendar and reminders for today."],
-        ["Weekly review", "weekly mon 09:00", "List my upcoming meetings and deadlines for the week."],
-      ]) {
-        const b = el("button", "set-chip", `+ ${n} (${sp})`);
-        b.type = "button";
-        b.onclick = async () => {
-          await api("/api/schedules", {method: "POST", body: JSON.stringify({name: n, spec: sp, prompt: pr})});
-          select("routines");
-        };
-        starters.appendChild(b);
-      }
-      const empty = el("div", "set-group");
-      empty.append(el("div", "set-group-title", "Quick starters"), starters);
-      body.appendChild(empty);
-    }
+    if (existingRows.length) body.appendChild(group("Your routines", existingRows));
   }
 
   // ---- 6. Privacy & Safety -------------------------------------------------------------------------
@@ -909,20 +1305,39 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     body.replaceChildren();
     const s = cfgData.settings || {};
 
+    const [status, index] = await Promise.all([api("/api/status").catch(() => null), api("/api/files").catch(() => null)]);
+    if (active !== "privacy") return;
+    const manage = (text, section) => {
+      const button = el("button", "btn", text);
+      button.type = "button";
+      button.onclick = () => select(section);
+      return button;
+    };
+    const dest = status && destination(status);
+    const folderCount = index?.roots?.length || 0;
+    const folders = folderCount === 1 ? "1 folder" : `${folderCount} folders`;
+    body.appendChild(group("Where your data goes", [
+      row("Replies", dest ? (dest.target ? `Messages, file excerpts and tool results may be sent to ${dest.target}.` :
+        `Generated on ${thisMachine()}.`) : "Status unavailable", manage("Models", "models")),
+      row("Search", index ? `${folders} · ${index.sources?.enabled?.join(", ") || "No apps included"}` : "Search unavailable", manage("Files", "files")),
+      row("Connected apps", status ? status.connectors?.join(", ") || "None connected" : "Status unavailable", manage("Access", "apps")),
+      row("Messaging", status ? status.channels?.join(", ") || "None enabled" : "Status unavailable", manage("Channels", "voice")),
+    ], "Even when replies are generated on this computer, search engines and websites receive web requests. Open Task details below a reply to see what CodeRunner did."));
     // Editable About You profile (persistent personal context)
     const prof = (profData && profData.profile) || {};
     const profInputs = {};
     const profFields = [
-      ["city", "Home city", "Bengaluru, San Francisco…"],
-      ["home_airport", "Home airport", "BLR, SFO, LHR…"],
-      ["currency", "Preferred currency", "INR, USD, EUR…"],
-      ["dietary", "Dietary preferences", "Vegetarian, vegan, allergies…"],
-      ["travel_prefs", "Travel & booking", "Non-stop preferred, economy…"],
-      ["notes", "Other lasting notes", "Preferred shops, languages, etc."],
+      ["city", "Home city", "Bengaluru"],
+      ["home_airport", "Home airport", "BLR"],
+      ["currency", "Preferred currency", "INR"],
+      ["dietary", "Dietary preferences", "Vegetarian"],
+      ["travel_prefs", "Travel & booking", "Direct flights"],
+      ["notes", "Other preferences", "Shops or languages"],
     ];
     const profRows = profFields.map(([k, lbl, ph]) => {
       const inp = el("input", "set-input");
       inp.placeholder = ph;
+      inp.setAttribute("aria-label", lbl);
       inp.value = prof[k] || "";
       profInputs[k] = inp;
       return row(lbl, "", inp);
@@ -939,7 +1354,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       } catch (err) { notice(err.message); }
       finally { saveProf.disabled = false; }
     };
-    profRows.push(row("Personal context", "Stored only in your local database so you don't repeat defaults.", saveProf));
+    profRows.push(row("Personal context", "Saved locally. Your model may receive these preferences when answering.", saveProf));
     body.appendChild(group("About you", profRows));
 
     // App & Mac behavior
@@ -981,6 +1396,8 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     }
     vmSel.onchange = () => saveSetting({"sandbox.on_demand": vmSel.value});
     appRows.push(row("Sandbox VM startup", "On-demand startup saves ~2 GB RAM on 8-18 GB Macs.", vmSel));
+    const disk = diskLine(status?.sandbox);
+    if (disk) appRows.push(row("Sandbox storage", disk));
     body.appendChild(group(`${thisMachine(true)} & sandbox`, appRows));
 
     // Standing grants
@@ -1181,6 +1598,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     if (!backdrop) {
       const built = buildShell();
       titleNode = built.title;
+      onOpen?.();
     }
     select(section || "models");
   }

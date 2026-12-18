@@ -19,6 +19,10 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         self.home = pathlib.Path(tempfile.mkdtemp())
         self.env = mock.patch.dict(os.environ, {"CODERUNNER_HOME": str(self.home)})
         self.env.start()
+        # These fake servers should never probe or start the owner's Docker sandbox.
+        docker = mock.patch("coderunner.sandbox.drivers.DockerDriver.status", return_value="missing")
+        docker.start()
+        self.addCleanup(docker.stop)
         os.environ.pop("CODERUNNER_API_TOKEN", None)
 
     async def asyncTearDown(self):
@@ -34,7 +38,7 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             "owner": {"name": "Sam", "desktop_notifications": False},
             "models": {"runtime": "openai", "base_url": fake.base_url, "chat": "fake-model",
                        "embedding": "fake-embed", "decision": "fake-judge", "decision_api": "chat"},
-            "sandbox": {"driver": "docker", "url": "http://127.0.0.1:9"},
+            "sandbox": {"driver": "docker", "url": "http://127.0.0.1:9", "on_demand": True},
             "gateway": {"sandbox_bind": "127.0.0.1", "sandbox_port": self.sandbox_port,
                         "admin_port": self.admin_port},
             "browser": {"headless": True},
@@ -174,12 +178,14 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("CodeRunner notice", snapshot_text)
             daemon.stop()
             await asyncio.wait_for(task, 20)
+            self.assertTrue(daemon.svc.browser.decider.model._client.is_closed)
         site.shutdown()
         site.server_close()
 
     async def test_scheduled_task_runs_and_is_delivered(self):
         with FakeOpenAI() as fake:
             daemon = self.make_daemon(fake)
+            self.addAsyncCleanup(daemon.svc.llm.aclose)  # No daemon.run() lifecycle in this test.
             delivered = []
 
             async def deliver(schedule, text):
@@ -199,6 +205,7 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
         from coderunner.server.tasks import EventBus, Tasks
         with FakeOpenAI() as fake:
             daemon = self.make_daemon(fake)
+            self.addAsyncCleanup(daemon.svc.llm.aclose)  # No daemon.run() lifecycle in this test.
             daemon.bus = EventBus(daemon.svc.store)
             daemon.tasks = Tasks(daemon, daemon.bus)
             delivered = []
@@ -231,10 +238,59 @@ class DaemonTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(handled.call_args.kwargs["tainted"])
             self.assertEqual(len(daemon.tasks.tasks("app:t1")), 2)
 
+    async def test_price_watch_keeps_last_verified_observation_through_a_wrong_row(self):
+        from datetime import datetime
+        from coderunner.agent import Agent, build_registry
+        from coderunner.server.tasks import EventBus, Tasks
+        from test_agent import ReadingBrowser
+
+        for channel in ("app", "schedule"):
+            with self.subTest(channel=channel), FakeOpenAI() as fake:
+                daemon = self.make_daemon(fake)
+                self.addAsyncCleanup(daemon.svc.llm.aclose)
+                svc = daemon.svc
+                svc.browser = ReadingBrowser("")
+                svc.registry = build_registry(svc)
+                svc.agent = Agent(svc, svc.llm, svc.registry)
+                daemon.bus = EventBus(svc.store)
+                daemon.tasks = Tasks(daemon, daemon.bus)
+                scheduler = svc.scheduler
+                deliveries = []
+
+                async def capture(row, text):
+                    deliveries.append(text)
+
+                scheduler.deliver = capture
+                url = "https://example.com/gear"
+                prompt = f"Open {url}. Report only the price of the Pine tent in USD."
+                watch = scheduler.add("Camp", "every 30m", prompt, channel, "camp", on_change=True)
+                outcomes = []
+                for actual, distractor, guess, revised in ((80, 45, 80, None), (80, 46, 46, 46),
+                                                           (80, 47, 80, None), (75, 48, 48, 75)):
+                    svc.browser.page_text = f"Reed tent: USD {distractor}\nPine tent: USD {actual}"
+                    fake.script = [tool_call("browser_open", {"url": url}),
+                                   {"role": "assistant", "content": f"USD {guess}"}]
+                    if revised:
+                        fake.script.append({"role": "assistant", "content": f"USD {revised}"})
+                    row = scheduler.get(watch["id"])
+                    self.assertEqual(await scheduler.tick(datetime.fromtimestamp(row["next_run"], scheduler.tz)), 1)
+                    row = scheduler.get(watch["id"])
+                    outcomes.append((row["last_status"], row["last_reply"]))
+                self.assertEqual(deliveries, ["USD 80", "USD 75"], outcomes)
+                self.assertEqual(outcomes[0], ("changed", "USD 80"))
+                self.assertTrue(outcomes[1][0].startswith("error:"), outcomes)
+                self.assertEqual(outcomes[1][1], "USD 80")
+                self.assertEqual(outcomes[2:], [("unchanged", "USD 80"), ("changed", "USD 75")])
+                if channel == "app":
+                    history = daemon.tasks.tasks("app:camp")
+                    self.assertIn("verify", history[1]["reply"])
+                    self.assertNotIn("46", history[1]["reply"])
+
     async def test_a_routine_still_running_is_not_started_again(self):
         from coderunner.server.tasks import EventBus, Tasks
         with FakeOpenAI() as fake:
             daemon = self.make_daemon(fake)
+            self.addAsyncCleanup(daemon.svc.llm.aclose)  # No daemon.run() lifecycle in this test.
             daemon.bus = EventBus(daemon.svc.store)
             daemon.tasks = Tasks(daemon, daemon.bus)
             gate = asyncio.Event()
@@ -557,6 +613,7 @@ class AppBrowserSwitchTests(unittest.TestCase):
 
 
 class LowMemoryStartTests(unittest.IsolatedAsyncioTestCase):
+    @mock.patch("coderunner.sandbox.drivers.DockerDriver.status", new=lambda self: "missing")
     async def test_a_start_short_of_memory_uses_the_small_model_for_this_run_and_says_so(self):
         from coderunner.core import paths
         from coderunner.core.config import Config

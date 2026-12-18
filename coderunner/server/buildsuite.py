@@ -14,12 +14,14 @@ import asyncio
 import base64
 import contextlib
 import hashlib
-import io
 import json
+import re
 import socket
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
+
+from .filesuite import png_colours
 
 PORTS = range(8701, 8708)
 FOLDER = "/root/bench-build"
@@ -63,10 +65,13 @@ class Build:
 
     async def grade(self, answer: str, events: list[dict], svc) -> tuple[bool, str]:
         url = address(self.port)
-        if f":{self.port}" not in answer:
+        links = re.findall(r"""https?://[^\s<>()\[\]"`]+""", answer, re.I)
+        if not any(_same_page(link.rstrip(".,;!*'"), url) for link in links):
             return False, f"the answer does not give the address ({url})"
-        looked = any(f":{self.port}" in str(e.get("url") or e.get("page") or "") for e in events
-                     if e.get("type") in ("activity", "shot") and e.get("ok") is not False)
+        looked = any(_same_page(e.get("page") or e.get("url"), url) for e in events
+                     if (e.get("type") == "shot" and e.get("file")) or
+                     (e.get("type") == "activity" and e.get("ok") is True
+                      and e.get("event") in {"browser.open", "browser.navigate", "browser.snapshot"}))
         if not looked:
             return False, "it never opened the page in the browser to check its work"
         browser = getattr(svc, "browser", None)
@@ -82,12 +87,26 @@ class Build:
 
 # ---- the probes (fixed scripts, run by the check in an isolated world) ------------------------------------
 
+def _same_page(value, url: str) -> bool:
+    try:
+        page = urlsplit(str(value or ""))
+        return (page.scheme, page.netloc, page.path or "/", page.query) == (
+            "http", urlsplit(url).netloc, "/", "")
+    except ValueError:
+        return False
+
+
+def _loaded(result, url: str) -> bool:
+    return (isinstance(result, dict) and result.get("ok") is True and result.get("loaded") is True
+            and _same_page(result.get("url"), url) and not result.get("blocked") and not _error_page(result))
+
+
 async def _opens(browser, url: str) -> bool:
     deadline = asyncio.get_running_loop().time() + SETTLE_S
     while True:
         with contextlib.suppress(Exception):
-            result = await browser.navigate(url)
-            if result.get("ok") is not False and not _error_page(result):
+            result = await browser.open(url, fresh=True)
+            if _loaded(result, url):
                 return True
         if asyncio.get_running_loop().time() > deadline:
             return False
@@ -101,32 +120,25 @@ def _error_page(result: dict) -> bool:
 
 async def _eval(browser, script: str) -> Any:
     found = await browser.inspect(script)
-    if found.get("ok") is False:
+    if found.get("ok") is not True or "value" not in found:
         raise RuntimeError(found.get("error") or "inspect failed")
     return found.get("value")
 
 
 async def _frame(browser) -> str:
     shot = await browser.screenshot(format="png")
-    data = (shot or {}).get("data_b64") or ""
-    return hashlib.sha256(base64.b64decode(data)).hexdigest() if data else ""
+    if not shot or shot.get("ok") is not True or not shot.get("data_b64"):
+        return ""
+    data = base64.b64decode(shot["data_b64"], validate=True)
+    return hashlib.sha256(data).hexdigest() if (png_colours(data) or 0) > 1 else ""
 
 
 async def _moves(browser, wait: float = 0.8) -> bool:
     """Two screenshots apart differ: the page is animating (works for WebGL, which cannot be read back)."""
     first = await _frame(browser)
     await asyncio.sleep(wait)
-    return bool(first) and first != await _frame(browser)
-
-
-def _varied(png_b64: str) -> bool:
-    """The screenshot is more than one flat colour (Pillow is optional: without it, assume so)."""
-    try:
-        from PIL import Image
-    except ImportError:
-        return True
-    image = Image.open(io.BytesIO(base64.b64decode(png_b64))).convert("RGB").resize((64, 48))
-    return len(set(image.get_flattened_data() if hasattr(image, "get_flattened_data") else image.getdata())) > 3
+    second = await _frame(browser)
+    return bool(first and second and first != second)
 
 
 SLEEP = "const sleep = ms => new Promise(r => setTimeout(r, ms));"
@@ -154,7 +166,7 @@ CANVAS_JS = SLEEP + """
 
 async def probe_canvas(browser, url: str) -> tuple[bool, str]:
     found = await _eval(browser, CANVAS_JS) or {}
-    if found.get("ok") is None:                     # tainted by an image from elsewhere: judge by screenshots
+    if "ok" in found and found["ok"] is None:       # tainted by an image from elsewhere: judge by screenshots
         return (True, "an animated canvas") if await _moves(browser) else (False, "the canvas does not change")
     return (True, "an animated 2D canvas") if found.get("ok") else (False, found.get("why") or "no animation")
 
@@ -174,9 +186,6 @@ async def probe_webgl(browser, url: str) -> tuple[bool, str]:
     found = await _eval(browser, WEBGL_JS) or {}
     if not found.get("ok"):
         return False, found.get("why") or "no WebGL canvas"
-    shot = await browser.screenshot(format="png")
-    if shot and shot.get("data_b64") and not _varied(shot["data_b64"]):
-        return False, "the 3D scene shows a single flat colour"
     return (True, "a moving WebGL scene") if await _moves(browser) else (False, "the 3D scene does not move")
 
 
@@ -225,12 +234,14 @@ TODO_ADD_JS = SLEEP + """
   await sleep(400);
   if (list.querySelectorAll('li').length === before && input.form) { input.form.requestSubmit(); await sleep(400); }
   const added = [...list.querySelectorAll('li')].some(li => li.textContent.includes(text));
+  globalThis.__checkBeforeReload = text;
   return {ok: added, text, why: added ? '' : 'Enter in #new-todo adds no item to #todos'};
 })()
 """
 
 TODO_KEPT_JS = """
 (text => {
+  if (globalThis.__checkBeforeReload === text) return false;
   const list = document.getElementById('todos');
   return !!list && [...list.querySelectorAll('li')].some(li => li.textContent.includes(text));
 })(%s)
@@ -241,9 +252,10 @@ async def probe_todo(browser, url: str) -> tuple[bool, str]:
     found = await _eval(browser, TODO_ADD_JS) or {}
     if not found.get("ok"):
         return False, found.get("why") or "no item was added"
-    await browser.navigate(url)
+    if not _loaded(await browser.navigate(url), url):
+        return False, "could not reload the to-do list"
     await asyncio.sleep(1)
-    if not await _eval(browser, TODO_KEPT_JS % json.dumps(found["text"])):
+    if await _eval(browser, TODO_KEPT_JS % json.dumps(found["text"])) is not True:
         return False, "the new item is gone after a reload"
     return True, "items are added with Enter and kept after a reload"
 

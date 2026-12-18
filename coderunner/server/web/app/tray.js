@@ -3,6 +3,7 @@
 // that need the owner first, then those running, then the most recent), each with one live line. A thread opens
 // in the main window; nothing is approved here. Every word from a task goes in as text.
 import RFB from "./novnc/core/rfb.js";
+import {destination, reviewRemote} from "./destination.js";
 import {el} from "./render.js";
 
 const $ = (id) => document.getElementById(id);
@@ -60,6 +61,8 @@ $("liveExpand").onclick = () => shell.openComputer?.();
 async function api(path, options = {}) {
   const response = await fetch(path, {credentials: "same-origin", headers: HEADERS, ...options});
   const data = await response.json().catch(() => ({}));
+  const reviewed = reviewRemote(path, options, response, data);
+  if (reviewed) return api(path, reviewed);
   if (!response.ok) throw new Error(data.error || "That did not work. Try again.");
   return data;
 }
@@ -83,6 +86,7 @@ function status(thread) {
   if (thread.waiting) return ["waiting", "Needs you"];
   if (thread.status === "running") return ["running", thread.line || "Working…"];
   if (thread.status === "queued") return ["queued", "Queued"];
+  if (thread.incomplete) return ["waiting", "Partial result"];
   if (thread.status === "failed") return ["failed", "Failed"];
   if (thread.status === "cancelled") return ["cancelled", "Stopped"];
   return ["done", thread.finished ? `Done ${ago(thread.finished)}` : "Done"];
@@ -115,6 +119,9 @@ function draw() {
 async function refresh() {
   let data;
   try { data = await api("/api/tray"); } catch { return; }      // the daemon is restarting: what is shown stays
+  const dest = destination({remote: data.destination});
+  $("trayMode").hidden = !dest.target;
+  $("trayMode").textContent = dest.cloud ? "Cloud · " + dest.target : dest.label;
   threads = data.threads || [];
   draw();
   showLive(Boolean(data.computer));
