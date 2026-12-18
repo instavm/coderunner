@@ -378,9 +378,12 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(contents.index(REQUEST), summary)
 
     async def test_slow_direct_reasoning_uses_key_lines_only_when_they_free_enough_room(self):
-        for rate, budget, trimmed in ((14, 250, True), (37, 250, False), (14, None, False)):
-            script = [dict(opened(n), reasoning_budget=budget, reasoning_used=True,
-                           timings=dict(predicted_n=120, predicted_per_second=rate)) for n in range(30)]
+        for rate, budget, trimmed in ((14, 250, True), (37, 250, False), (14, None, False), (0, 250, True)):
+            # Two calls can use the same generation budget and omit a reasoning
+            # field. Some compatible servers only report counts and durations.
+            script = [dict(opened(n), reasoning_budget=budget, reasoning_used=n < 2,
+                           timings=dict(predicted_n=67, predicted_per_second=rate, predicted_ms=3300))
+                      for n in range(30)]
             model = Model(65536, script)
             agent, svc = agent_for(model)
             with patch(__name__ + ".page_text", partial(page_text, chars=8500)):

@@ -2164,11 +2164,15 @@ class Agent:
                 # Live swap/speed watchdog: if local decode collapses below 30% of calibrated speed twice in a row,
                 # surface an honest slowdown signal so the owner knows why the task is slow.
                 gen_rate = float(timings.get("predicted_per_second") or 0)
-                # Measure generation only. Slow network or prompt processing alone
-                # should never change how much evidence we retain.
-                if gen_rate > 0 and int(timings.get("predicted_n") or 0) >= 32:
-                    slow = (reply.get("reasoning_budget") is not None and reply.get("reasoning_used")
-                            and compaction.SUMMARY_TOKENS / gen_rate > compaction.SUMMARY_TIMEOUT_S / 2)
+                # A budget means the runtime already ignored direct mode. Shorter
+                # tool calls may obey it even when the next summary will not.
+                # Use generation time alone, excluding queueing and prompt reads.
+                tokens = int(timings.get("predicted_n") or 0)
+                elapsed_ms = timings.get("predicted_ms") or 0
+                speed = gen_rate or (1000 * tokens / elapsed_ms if elapsed_ms > 0 else 0)
+                if speed > 0 and tokens >= 32:
+                    slow = (reply.get("reasoning_budget") is not None
+                            and compaction.SUMMARY_TOKENS / speed > compaction.SUMMARY_TIMEOUT_S / 2)
                     ctx.compaction["slow_direct"] = ctx.compaction.get("slow_direct", 0) + 1 if slow else 0
                 if expected_tok_s > 0 and gen_rate > 0 and int(timings.get("predicted_n") or 0) >= 8:
                     if gen_rate < 0.30 * expected_tok_s:
