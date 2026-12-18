@@ -34,7 +34,11 @@ class ChoiceTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=AssertionError("Executed Mac script"),
             ),
         ):
-            self.assertEqual((await probe(llm, "volume"))["result"], "matched")
+            llm.chat.return_value["inference_retries"] = ["timeout", "restart"]
+            row = await probe(llm, "volume")
+            self.assertEqual(row["result"], "matched")
+            self.assertEqual(row["model_failures"], 2)
+            self.assertNotIn("inference_retries", row)
             self.assertEqual((await probe(llm, "no_change"))["result"], "unexpected")
             self.assertEqual((await probe(llm, "disabled"))["result"], "unexpected")
             self.assertNotIn(

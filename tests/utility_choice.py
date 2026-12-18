@@ -218,6 +218,7 @@ async def probe(llm, name, vision=False):
             else [c["function"]["name"] for c in reply.get("tool_calls") or []],
             result=result,
             usage=reply.get("usage"),
+            model_failures=len(reply.get("inference_retries") or []),
         )
     finally:
         svc.store.close()

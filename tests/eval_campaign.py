@@ -107,8 +107,13 @@ def blockers(data):
 
 def uninterrupted(row):
     """Missing observations are unknown, never evidence that no recovery occurred."""
-    return measured_cuts(row) == 0 and all(type(row.get(key)) is int and row[key] == 0
-               for key in ("model_failures", "model_cancellations", "tool_failures", "browser_failures"))
+    required = ("model_failures", "model_cancellations", "tool_failures", "browser_failures")
+    if measured_cuts(row) != 0 or any(type(row.get(k)) is not int or row[k] != 0 for k in required):
+        return False
+    # Even an inconsistent aggregate must not hide a retry recorded on the actual call.
+    counters = [r.get("retries", 0) for r in row["request_trace"]]
+    counters.extend(row.get(k, 0) for k in ("model_timeouts", "wake_retries", "unanswered_requests", "unanswered_timeouts"))
+    return all(type(n) is int and n == 0 for n in counters)
 
 
 def simulator_uninterrupted(row):

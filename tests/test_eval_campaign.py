@@ -89,6 +89,8 @@ class CampaignTests(unittest.TestCase):
         self.assertTrue(audit.simulator_uninterrupted(row))
         for delta in (dict(closed_during_planning=True), dict(read_metrics=None), dict(repeated_calls={}),
                       dict(incomplete=True), dict(incomplete=None), dict(simulator_passed=False),
+                      dict(request_trace=[dict(truncated=0, retries=1)]), dict(wake_retries=1),
+                      dict(unanswered_requests=1), dict(model_timeouts=1),
                       dict(request_trace=[dict(truncated=1)]), dict(request_trace=[{}]), dict(requests=2),
                       dict(repeated_calls=dict(write=1)), dict(read_metrics=dict(blocked_duplicate_writes=1))):
             self.assertFalse(audit.simulator_uninterrupted(dict(row, **delta)))

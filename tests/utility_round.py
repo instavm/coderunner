@@ -98,7 +98,8 @@ async def run(args):
                         feedback=row.get("feedback"),
                         finish=row.get("finish"),
                         tool_failures=int(row.get("reason") == "Execution error"),
-                        model_failures=int(bool(row.get("error"))),
+                        model_failures=row.get("model_failures", 0) + int(bool(row.get("error"))),
+                        unanswered_requests=int(bool(row.get("error"))),
                         browser_failures=0,
                     ),
                 )

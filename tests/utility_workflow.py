@@ -56,6 +56,13 @@ def audit(stages, *, diagnostic=False):
                     calls += 1
                     attempts[name] += 1
                     continue
+                retries = row.get("model_failures", 0)
+                if type(retries) is not int or retries < 0:
+                    raise ValueError("Invalid model interruption count")
+                if retries:
+                    # Keep the independently verified artifact score, but a
+                    # recovered request cannot certify an uninterrupted run.
+                    interruptions.append(dict(name=name, attempt=step))
                 usage = row["usage"]
                 if not isinstance(usage, dict):
                     raise ValueError("Invalid model usage")

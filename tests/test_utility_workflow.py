@@ -37,6 +37,20 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit(stages, diagnostic=True)
 
+    def test_recovered_inference_does_not_certify_a_verified_file_as_clean(self):
+        stages = round_data(1)
+        row = stages[1][0]
+        row["model_failures"] = 1
+        report = audit_series([round_data(2), round_data(3), stages])
+        self.assertFalse(report["three_complete"])
+        result = report["runs"][-1]
+        self.assertEqual(result["passes"], [86, 87])
+        self.assertEqual(result["interruptions"], [dict(name=row["name"], attempt=2)])
+        for value in (-1, True, "0"):
+            row["model_failures"] = value
+            with self.assertRaisesRegex(ValueError, "interruption count"):
+                audit(stages)
+
     def test_full_coverage_and_fresh_results(self):
         runs = [round_data(i) for i in range(3)]
         result = audit(runs[0])

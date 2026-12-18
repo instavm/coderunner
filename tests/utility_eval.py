@@ -297,6 +297,7 @@ async def generate(args, names):
                         row.update(
                             code=parse(result),
                             usage=result.get("usage"),
+                            model_failures=len(result.get("inference_retries") or []),
                             finish=result.get("finish_reason"),
                             request_id=llm.last.get("request_id")
                             if args.haiku
