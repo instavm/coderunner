@@ -850,7 +850,7 @@ class Meter:
         for r in self.requests:
             yield {k: round(r[k], 3) for k in ("seconds", "prompt", "read", "cached", "wrote", "prefill_ms",
                                                "decode_ms", "actions", "repeats", "truncated", "max_tokens",
-                                               "direct_requested", "reasoning_used")
+                                               "direct_requested", "reasoning_used", "retries")
                    if type(r.get(k)) in (float, int) and 0 <= r[k] < float("inf")}
 
     def start_refresh(self):
@@ -914,16 +914,19 @@ class Meter:
                         exc.__cause__, (httpx.TimeoutException, asyncio.TimeoutError)):
                     self.timeouts += 1
             raise
-        if reply.get("wake_retry") is True:
-            # A recovered observation still interrupted the original attempt.
-            self.failed_calls += 1
-            self.wake_retries += 1
+        # A successful final response can hide failed attempts. Only retain
+        # client-side reason codes, never the error body or the request.
+        retries = reply.get("inference_retries") or []
+        self.failed_calls += len(retries)
+        self.wake_retries += retries.count("wake")
+        self.timeouts += retries.count("timeout")
         timings, usage = reply.get("timings") or {}, reply.get("usage") or {}
         # llama.cpp says how much of the prompt it read (the rest was kept); Ollama only gives the prompt's size.
         written, ms = int(timings.get("predicted_n") or 0), float(timings.get("predicted_ms") or 0)
         previous = sum(self.reuse.values())
         self._trace_reads(messages, reply.get("tool_calls"))
-        self.requests.append({"seconds": time.monotonic() - start, "read": int(timings.get("prompt_n") or 0),
+        self.requests.append({"seconds": time.monotonic() - start, **({"retries": len(retries)} if retries else {}),
+                              "read": int(timings.get("prompt_n") or 0),
                               "cached": timings.get("cache_n"), "actions": len(reply.get("tool_calls") or []),
                               "repeats": sum(self.reuse.values()) - previous,
                               "truncated": int(reply.get("finish_reason") in ("length", "max_tokens")),

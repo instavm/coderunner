@@ -319,7 +319,10 @@ class LLM:
         return reply
 
     async def _chat(self, messages: list[dict], tools: list[dict] | None = None,
-                    tool_choice: str | dict | None = None, think: bool | None = None, **options: Any) -> dict:
+                    tool_choice: str | dict | None = None, think: bool | None = None, *,
+                    _retries: list[str] | None = None, **options: Any) -> dict:
+        # Keep recovery evidence local to this call, including capability fallbacks.
+        retries = [] if _retries is None else _retries
         payload: dict[str, Any] = {"model": self.model, "messages": messages, "stream": False, **options}
         quiet = think is False and not self._always_thinks
         if quiet:
@@ -336,17 +339,19 @@ class LLM:
                 payload.setdefault("temperature", TOOL_TEMPERATURE)
             if tool_choice:
                 payload["tool_choice"] = tool_choice
-        response = await self._post(payload)
+        response = await self._post(payload, retries)
         if response.status_code in (400, 404) and self.rename is not None and MODEL_MISSING.search(response.text):
             name = await self.rename()
             if name and name != self.model:
                 self.model = payload["model"] = name
                 if self.renamed is not None:
                     self.renamed(name)
-                response = await self._post(payload)
+                retries.append("rename")
+                response = await self._post(payload, retries)
         if response.status_code == 400 and quiet:
             self._always_thinks = True
-            return await self._chat(messages, tools, tool_choice, **options)
+            retries.append("options")
+            return await self._chat(messages, tools, tool_choice, _retries=retries, **options)
         if response.status_code >= 400:
             raise LLMError(f"Model runtime returned {response.status_code}: {response.text[:500]}")
         data = response.json()
@@ -364,7 +369,7 @@ class LLM:
         # fact of reasoning, never the private text, for a bounded length retry.
         reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
         return {"content": content.strip(), "tool_calls": tool_calls, "usage": data.get("usage", {}),
-                **({"wake_retry": True} if response.extensions.get("coderunner.wake_retry") else {}),
+                **({"inference_retries": retries} if retries else {}),
                 **({"reasoning_used": True} if reasoning else {}),
                 "timings": data.get("timings", {}), "finish_reason": choice.get("finish_reason")}
 
@@ -390,22 +395,24 @@ class LLM:
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
         return visible_reply(content)
 
-    async def _post(self, payload: dict) -> httpx.Response:
+    async def _post(self, payload: dict, retries: list[str]) -> httpx.Response:
         """One request; when the runtime is down or failing, it is restarted once and the request retried, so
         a long task keeps its progress."""
         for attempt in (1, 2):
             try:
-                response = await self._send(payload)
+                response = await self._send(payload, retries)
             except httpx.HTTPError as exc:
                 if attempt == 1 and self.recover is not None and await self.recover():
+                    retries.append("timeout" if isinstance(exc, httpx.TimeoutException) else "transport")
                     continue
                 raise LLMError(f"Model runtime at {self.base_url} is unreachable: {type(exc).__name__} {exc}".strip()) from exc
             if response.status_code >= 500 and attempt == 1 and self.recover is not None and await self.recover():
+                retries.append("server")
                 continue
             return response
         return response
 
-    async def _send(self, payload: dict) -> httpx.Response:
+    async def _send(self, payload: dict, retries: list[str]) -> httpx.Response:
         payload = clean(payload)            # half an emoji cut from a page cannot be encoded: core/text.py
         if self.hosted:
             payload = hosted_payload(payload)
@@ -423,10 +430,10 @@ class LLM:
             # llama.cpp's server closes a connection left idle for 5 s, and a request sent on it as it closes
             # comes back "disconnected without sending a response" (2 of 10 reuses after 4.9-5.0 s idle): a
             # browser driver's step lands there often. The server is fine; a new connection carries it.
-            return await self._client.post("/chat/completions", json=payload)
-        response = await self._client.post("/chat/completions", json=payload)
-        response.extensions["coderunner.wake_retry"] = True
-        return response
+            retries.append("disconnect")
+        else:
+            retries.append("wake")
+        return await self._client.post("/chat/completions", json=payload)
 
     async def embed(self, texts: list[str], model: str | None = None) -> list[list[float]]:
         body = {"model": model or self.model, "input": texts}

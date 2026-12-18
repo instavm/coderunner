@@ -14,6 +14,7 @@ class WakeTests(unittest.IsolatedAsyncioTestCase):
         self.client = llm.LLM("http://127.0.0.1:1/v1", "test")
         self.addAsyncCleanup(self.client.aclose)
         self.meter = Meter(self.client)
+        self.meter.trace = True
         self.reply = httpx.Response(200, json={"choices": [{"message": {"content": "ready"}}]})
         self.delays = patch.object(llm._await_inference, "__kwdefaults__", {"poll": .005, "grace": .02})
         self.delays.start()
@@ -77,6 +78,31 @@ class WakeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(stopped.is_set())
             self.assertEqual(send.await_count, 1)
             self.assertEqual(self.meter.summary()["model_cancellations"], 1)
+
+    async def test_success_after_a_disconnect_and_restart_is_not_clean(self):
+        self.client.recover = AsyncMock(return_value=True)
+        responses = [httpx.RemoteProtocolError("sensitive"), httpx.ReadTimeout("sensitive"), self.reply]
+        with patch.object(self.client._client, "post", side_effect=responses) as send:
+            reply = await self.client.chat([])
+        self.assertEqual(reply["content"], "ready")
+        self.assertEqual(send.await_count, 3)
+        stats = self.meter.summary()
+        self.assertEqual((stats["requests"], stats["model_failures"], stats["model_timeouts"]), (1, 2, 1))
+        self.assertEqual(stats["request_trace"][0]["retries"], 2)
+        self.assertNotIn("sensitive", str(stats))
+
+    async def test_recovery_survives_option_fallback_and_stays_with_its_own_request(self):
+        self.client.recover = AsyncMock(return_value=True)
+        responses = [httpx.Response(503), httpx.Response(400), self.reply, self.reply]
+        with patch.object(self.client._client, "post", side_effect=responses) as send:
+            await self.client.chat([], think=False)
+            await self.client.chat([])
+        stats = self.meter.summary()
+        self.assertEqual(stats["request_trace"][0]["retries"], 2)
+        self.assertNotIn("retries", stats["request_trace"][1])
+        self.assertEqual(stats["model_failures"], 2)
+        for call in send.await_args_list:
+            self.assertNotIn("_retries", call.kwargs["json"])
 
     async def test_normal_timeout_is_measured_without_replay_or_error_text(self):
         with patch.object(llm, "_suspended_seconds", return_value=30), \
