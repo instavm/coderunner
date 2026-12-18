@@ -141,12 +141,8 @@ SNAPSHOT_MAX = 2 << 30          # a file larger than this is not copied out to b
 SNAPSHOTS_KEPT_S = 86400
 
 
-def snapshot_output(relative: str) -> pathlib.Path | None:
-    """A copy, in a folder only this computer writes, of a file in the outputs folder (relative to it), or None.
-
-    The sandbox writes the outputs folder: a file checked there could be swapped for a link to somewhere else
-    before an app opens it. So it is read through descriptors that never follow a link, at every step from the
-    folder down, and the copy (not executable) is what is opened."""
+def _open_output(relative: str):
+    """Walk by descriptor. A sandbox writer can swap a checked path for a link before we open it."""
     parts = [part for part in pathlib.PurePosixPath(relative).parts if part not in ("", ".")]
     if not parts or any(part in ("..", "/") or part.startswith("/") for part in parts):
         return None
@@ -162,7 +158,26 @@ def snapshot_output(relative: str) -> pathlib.Path | None:
     finally:
         for opened in fds:
             os.close(opened)
-    with os.fdopen(fd, "rb") as source:
+    return os.fdopen(fd, "rb")
+
+
+def preview_bytes(path: pathlib.Path, limit: int = 32 << 20) -> bytes:
+    source = _open_output(str(path.relative_to(outputs_dir())))
+    if not source:
+        raise ValueError("No file")
+    with source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("No preview")
+        return source.read(limit)
+
+
+def snapshot_output(relative: str) -> pathlib.Path | None:
+    """Copy a regular output to a private folder before opening it on this computer."""
+    source = _open_output(relative)
+    if not source:
+        return None
+    with source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > SNAPSHOT_MAX:
             return None
@@ -173,7 +188,7 @@ def snapshot_output(relative: str) -> pathlib.Path | None:
             with contextlib.suppress(OSError):
                 if now - old.stat().st_mtime > SNAPSHOTS_KEPT_S:
                     shutil.rmtree(old)
-        target = pathlib.Path(tempfile.mkdtemp(dir=base)) / parts[-1]
+        target = pathlib.Path(tempfile.mkdtemp(dir=base)) / pathlib.PurePosixPath(relative).name
         with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
             shutil.copyfileobj(source, copy)
     return target
@@ -214,7 +229,7 @@ def _size(n: int) -> str:
     return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{max(n // 1000, 1)} KB"
 
 
-async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> tuple[str, list, list[dict]]:
+async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool, *, ocr: bool = True) -> tuple[str, list, list[dict]]:
     """What a task's attachments add to the owner's message: a note naming each file, where it is and how to
     use it, the pictures the model is shown straight away (as (mime, base64) JPEGs), and what the app shows of
     them. Each file's line says what to do with that file: a small model that was only told "use the file
@@ -240,8 +255,14 @@ async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> t
                 length = f", {seconds:.0f} s long" if seconds else ""
             except Exception:
                 pass
-        how = {"image": "You are shown it with this message." if seen else
-                        "file_view shows it to you." if vision else "This model cannot see pictures.",
+        picture = "You are shown it with this message." if seen else (
+            "file_view shows it to you." if vision else "This model cannot see pictures.")
+        if kind == "image" and ocr and callable(getattr(media, "read_text_in", None)):
+            if not vision:
+                picture = "file_read extracts printed text on this computer."
+            elif not seen:
+                picture += " file_read extracts printed text."
+        how = {"image": picture,
                "video": ("You are shown one frame of it (at 1 s) with this message; file_view shows other moments. "
                          if seen else "file_view shows a frame of it at a time. " if vision else "") +
                         "Its sound is not in the frame: file_listen gives what is said in it.",

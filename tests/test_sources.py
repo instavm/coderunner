@@ -164,7 +164,44 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         denied = await registry.invoke("file_read", {"path": "mail://inbox/2"}, RunContext(conversation="s2"))
         self.assertIn("not allowed", denied)
         self.assertNotIn("mail", index.sources.enabled())
+        self.assertFalse(await index.search("pena palace", kind="mail"))
+        self.assertFalse(await index.keywords("pena", kind="mail"))
+        self.assertFalse(index.listing(kind="mail"))
         await embedder.aclose()
+
+    async def test_search_only_does_not_grant_tools_and_removal_revokes_it(self):
+        index, embedder, _ = self.index()
+        self.addAsyncCleanup(embedder.aclose)
+        self.config.set("connectors.enabled", [])
+        self.config.set("files.sources", [])
+        index.sources.add("mail", search_only=True)
+        self.assertEqual(index.sources.enabled(), ["mail"])
+        self.assertEqual(self.config.get("connectors.enabled"), [])
+        with mock.patch.object(index.sources, "_mail", side_effect=OSError("Permission needed")):
+            await index.sources.index_once()
+        self.assertEqual(index.sources.status()["errors"], {"mail": "Permission needed"})
+        index.sources.add("mail", search_only=True)
+        items, _ = await index.sources.index_once()
+        self.assertTrue(items)
+        self.assertFalse(index.sources.status()["errors"])
+        index.sources.add("mail", search_only=True)
+        await index.index_once()
+        self.svc.files = index
+        registry = build_registry(self.svc)
+        path = "mail://inbox/2"
+        ctx = RunContext(conversation="search-only")
+        text = await registry.invoke("file_read", {"path": path}, ctx)
+        self.assertIn("bring the tickets", text)
+        self.assertTrue(ctx.content_tainted)
+        self.assertIn("mail", ctx.private_sources)
+        self.assertEqual(self.config.get("connectors.enabled"), [])
+        index.remove_source("mail")
+        self.assertFalse(await index.search("pena palace", kind="mail"))
+        denied = await registry.invoke("file_read", {"path": path}, RunContext(conversation="removed"))
+        self.assertIn("not an indexed source", denied)
+        self.assertFalse(self.config.get("files.search_only"))
+        index.sources.add("mail")
+        self.assertEqual(index.sources.enabled(), [])
 
     async def test_sources_are_listed_at_once_on_a_machine_that_has_just_started(self):
         # The clock counts from boot: with "never listed" kept as time zero, nothing was listed for the first
