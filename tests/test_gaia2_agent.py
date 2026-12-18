@@ -297,6 +297,50 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(metrics["unchanged_rescans"], RESCAN_LIMIT)
             self.assertEqual(fake.requests[-1].get("tool_choice"), "none")
 
+    async def test_nonpaged_reads_stop_only_after_repeated_verified_results_and_review(self):
+        from coderunner.agent import Agent
+        from coderunner.agent.loop import RESCAN_LIMIT
+        from coderunner.core.llm import LLM
+        from fakes import FakeOpenAI, tool_call
+
+        action = dict(self.action, read_only=True, arguments={"bin": {"type": "str"}})
+        self.dispatch.return_value = json.dumps(dict(clock="now", result=["blue", "white"]))
+        tools = registry(self.svc, [action], self.dispatch)
+        with FakeOpenAI() as fake:
+            self.svc.llm = LLM(fake.base_url, "test")
+            self.addAsyncCleanup(self.svc.llm.aclose)
+            calls = [tool_call("use_app", dict(action=action["name"], arguments={"bin": str(i % 2)}), str(i))
+                     for i in range(2 + RESCAN_LIMIT)]
+            fake.script = [tool_call("inspect_app", {"query": "Mail"}), *calls[:5],
+                           dict(role="assistant", content="Both bins have two colors."), *calls[5:],
+                           dict(role="assistant", content="Blue and white.")]
+            answer = await Agent(self.svc, self.svc.llm, tools).run(self.ctx, "Which colors are in both bins?")
+            self.assertEqual(answer, "Blue and white.")
+            self.assertEqual(self.dispatch.await_count, len(calls))
+            self.assertEqual(fake.requests[-1].get("tool_choice"), "none")
+
+    async def test_unpaged_guard_preserves_refreshes_errors_and_different_queries(self):
+        tools = registry(self.svc, [dict(self.action, read_only=True)], self.dispatch)
+        await tools.invoke("inspect_app", {"query": "Mail"}, self.ctx)
+
+        async def read(query, result):
+            self.dispatch.return_value = json.dumps(dict(clock="now", result=result))
+            await tools.invoke("use_app", dict(action=self.action["name"], arguments={"sender": query}), self.ctx)
+
+        for i in range(12):
+            await read(str(i), [])
+        self.assertEqual(self.ctx.rescanned_pages, 0)
+        await read("1", [])
+        self.assertEqual(self.ctx.rescanned_pages, 1)
+        for result in ({"error": "offline"}, {"next_cursor": "more"}, "y" * 18000):
+            await read("1", result)
+            await read("1", result)
+            self.assertEqual(self.ctx.rescanned_pages, 0)
+        self.ctx.request = "Monitor for new items every minute."
+        for _ in range(12):
+            await read("1", [])
+        self.assertEqual(self.ctx.rescanned_pages, 0)
+
     async def test_rescan_guard_ignores_monitoring_gaps_and_new_evidence(self):
         action = dict(self.action, read_only=True, arguments={"offset": {"type": "int"}})
         tools = registry(self.svc, [action], self.dispatch)

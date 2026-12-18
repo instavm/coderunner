@@ -378,8 +378,19 @@ def registry(svc, catalogue, dispatch, *, metrics=None):
         ctx.unchanged_reads = previous_reads + 1
         # Only count fresh comparisons against an already covered result set.
         # A gap, update, other operation or monitoring request breaks the streak.
-        if (not monitoring and paging and paging["revisited_page"] and paging.get("all_offsets_returned")
-                and paging["distinct_pages"] > 1):
+        # An entire small result can also be exhausted without any cursor.
+        # Require repeated identical inputs as well as matching bodies. Never
+        # infer completion from an error, clipped output or an unknown cursor.
+        full_read = (not paging and "offset" not in known[name]["arguments"]
+                     and isinstance(value, (str, list, dict))
+                     and not (isinstance(value, dict) and
+                              {"error", "metadata", "next", "has_more", "cursor", "next_cursor",
+                               "next_offset", "next_page_token"} & value.keys())
+                     and not (isinstance(value, str) and value.lower().startswith("error"))
+                     and len(text) + 128 <= int(getattr(svc.llm, "tool_output_chars", 0)
+                                                or svc.config.get("agent.tool_output_chars", 12000)))
+        complete_page = paging and paging["revisited_page"] and paging.get("all_offsets_returned")
+        if not monitoring and (complete_page or full_read):
             ctx.rescanned_pages = rescanned + int(fresh)
             if fresh:
                 record_metric("unchanged_rescans")
