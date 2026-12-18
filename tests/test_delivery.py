@@ -19,9 +19,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.svc.store.close)
         self.folder = self.svc.tmp / "outputs"
         self.folder.mkdir()
-        self.enterContext(
-            patch("coderunner.files.attached.outputs_dir", return_value=self.folder)
-        )
+        outputs = patch("coderunner.files.attached.outputs_dir", return_value=self.folder)
+        outputs.start()
+        self.addCleanup(outputs.stop)
         self.llm = FakeLLM()
         self.ctx = RunContext("app:export", origin="owner", origin_is_owner=True)
         self.calls = []
@@ -57,7 +57,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         def full(sql, *args):
             if sql.startswith("INSERT INTO messages"):
                 exc = sqlite3.OperationalError("database or disk is full")
-                exc.sqlite_errorcode = sqlite3.SQLITE_FULL
+                if hasattr(sqlite3, "SQLITE_FULL"):
+                    exc.sqlite_errorcode = sqlite3.SQLITE_FULL
                 raise exc
             return execute(sql, *args)
 

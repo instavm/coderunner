@@ -1756,7 +1756,7 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("No space left on device", logged.output[0])
 
 
-    def test_a_transcript_masks_the_password_a_call_carries(self):
+    def test_a_transcript_omits_memory_and_arguments_even_in_malformed_calls(self):
         import pathlib
         import tempfile
         from unittest import mock
@@ -1766,11 +1766,18 @@ class TranscriptTests(unittest.TestCase):
                 "function": {"name": "file_read", "arguments": json.dumps({"path": "a.pdf", "password": "made-up-pw"})}}
         with tempfile.TemporaryDirectory() as home, \
                 mock.patch("coderunner.core.paths.assistant_dir", return_value=pathlib.Path(home)):
-            agent._transcript(RunContext(conversation="t-pw"), [{"role": "assistant", "content": "", "tool_calls": [call]}])
+            agent._transcript(RunContext(conversation="t-pw"), [
+                {"role": "user", "content": "recalled private note"},
+                {"role": "assistant", "content": "", "tool_calls": [call, {"function": "made-up-pw"}]},
+                {"role": "tool", "content": "private file contents"}])
             written = (pathlib.Path(home) / "logs" / "transcripts" / "t-pw.jsonl").read_text()
         self.assertNotIn("made-up-pw", written)
-        self.assertIn("[hidden]", written)
-        self.assertIn("a.pdf", written)
+        self.assertNotIn("a.pdf", written)
+        self.assertNotIn("private", written)
+        rows = [json.loads(line) for line in written.splitlines()]
+        self.assertEqual([r["role"] for r in rows], ["user", "assistant", "tool"])
+        self.assertEqual(len(rows[1]["tools"]), 2)
+        self.assertEqual(rows[2]["characters"], len("private file contents"))
         self.assertIn("made-up-pw", call["function"]["arguments"])       # the conversation itself is untouched
 
 

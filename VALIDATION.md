@@ -2,6 +2,10 @@
 
 ## Local assistant measurements
 
+When `agent.transcript` is enabled, new debug logs record message roles, lengths, part counts
+and registered tool names. They omit message bodies, recalled memories and tool arguments.
+Older transcripts may still contain private text. Keep them out of benchmark reports.
+
 The [personal assistant benchmark](docs/personal-assistant-benchmark.md) covers fourteen workflows,
 including follow-ups, scheduled changes, review checks and synthetic checkout boundaries. It reports exact compliance
 and recovered tool failures separately. It does not contribute to automatic model selection.

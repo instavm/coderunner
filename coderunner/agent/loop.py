@@ -761,7 +761,11 @@ class Agent:
                 "VALUES (?, 'user', ?, ?), (?, 'assistant', ?, ?)",
                 (ctx.conversation, json.dumps(request), now, ctx.conversation, json.dumps(reply), now))
         except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+            # Python 3.10 exposes neither the SQLite result code nor SQLITE_FULL.
+            code = getattr(exc, "sqlite_errorcode", None)
+            full = (str(exc) == "database or disk is full" if code is None
+                    else code == getattr(sqlite3, "SQLITE_FULL", 13))
+            if not full:
                 raise
             ctx.emit({"type": "note", "text": "Storage is full. This exchange couldn't be saved to chat history."})
             return False
@@ -1330,25 +1334,32 @@ class Agent:
         return tokens + int(chars / NEW_CHARS) + extra
 
     def _transcript(self, ctx: RunContext, messages: list[dict]) -> None:
-        """With agent.transcript on, keep every message of the run (page text included) for debugging, locally."""
+        """Record the order and size of messages without copying private context into debug logs."""
         if not self.svc.config.get("agent.transcript", False):
             return
         try:
             folder = paths.assistant_dir() / "logs" / "transcripts"
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             name = re.sub(r"[^\w.-]", "_", ctx.conversation)[:100] or "run"
-            # Readable by the owner alone: a transcript holds whatever the pages and files of the run said.
-            with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+            # Recalled memory can appear in context, summaries, tool arguments or
+            # replies. Build diagnostics from counts and known labels only.
+            roles = ("system", "user", "assistant", "tool", "developer")
+            names = {key: key for key in getattr(self.registry, "tools", {})}
+            with open(folder / f"{name}.jsonl", "w", opener=lambda path, flags: os.open(
+                    path, flags | os.O_NOFOLLOW, 0o600)) as out:
                 for message in messages:
-                    if isinstance(message.get("content"), list):
-                        message = {**message, "content": "[message with images]"}
-                    if message.get("tool_calls"):       # a password a call carries is masked, as in the task's events
-                        message = {**message, "tool_calls": [
-                            {**call, "function": {**call["function"],
-                                                  "arguments": shown_arguments(call["function"].get("arguments"))}}
-                            if isinstance(call, dict) and isinstance(call.get("function"), dict) else call
-                            for call in message["tool_calls"]]}
-                    out.write(json.dumps(message, ensure_ascii=False) + "\n")
+                    role = next((r for r in roles if r == message.get("role")), "unknown")
+                    content = message.get("content")
+                    record = {"role": role, "characters": len(content) if isinstance(content, str) else 0}
+                    if isinstance(content, list):
+                        record["parts"] = len(content)
+                    if isinstance(calls := message.get("tool_calls"), list):
+                        record["tools"] = []
+                        for call in calls:
+                            fn = call.get("function") if isinstance(call, dict) else None
+                            tool = fn.get("name") if isinstance(fn, dict) else None
+                            record["tools"].append(names.get(tool, "unknown") if isinstance(tool, str) else "unknown")
+                    out.write(json.dumps(record) + "\n")
         except OSError as exc:      # a debugging record never fails the task (a full disk, a folder it cannot make)
             log.warning("transcript not written: %s", exc)
 

@@ -579,10 +579,13 @@ class CardRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.svc.files.media.passwords, ["", data.PASSWORD, "", data.PASSWORD])
         transcripts = list((pathlib.Path(self._tmp.name) / "assistant" / "logs" / "transcripts").glob("*.jsonl"))
         self.assertEqual(len(transcripts), 1)
-        self.assertIn("text of Lanternfish", transcripts[0].read_text())
+        history = transcripts[0].read_text()
+        self.assertNotIn("text of Lanternfish", history)
+        self.assertIn("file_read", history)
+        self.assertNotIn(data.PASSWORD, history)
 
     async def test_a_password_that_reaches_the_thread_fails_the_task_and_says_where(self):
-        # As if the model had been given it: in its calls (kept in its transcript) and in its answer.
+        # As if the model had been given it: in its calls and in its answer.
         self.answer = STATEMENTS_TABLE + f"\n(The statements opened with {data.PASSWORD}.)"
         self.reads, self.given = 1, {"password": data.PASSWORD}
         self.job._approvals = []
@@ -592,7 +595,7 @@ class CardRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(shown["why"].startswith("the password typed on the card is kept in its messages, its tasks"),
                         shown["why"])
         self.assertIn("the trace", shown["why"])
-        self.assertNotIn("the transcript", shown["why"])          # the debugging transcript masks a call's password
+        self.assertNotIn("the transcript", shown["why"])          # the debugging transcript omits call arguments
 
     def asked_anyway(self, grade):
         """The grading, as if the card had been shown (a call that carries the password is never asked)."""
