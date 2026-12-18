@@ -1,5 +1,1315 @@
 # Branch validation and limits
 
+## Local assistant measurements
+
+The [personal assistant benchmark](docs/personal-assistant-benchmark.md) covers fourteen workflows,
+including follow-ups, scheduled changes, review checks and synthetic checkout boundaries. It reports exact compliance
+and recovered tool failures separately. It does not contribute to automatic model selection.
+
+For the desktop workspace, run `tests/live_sandbox_check.py --events NEW_FILE` against an existing
+local sandbox with `PYTHONPATH=.:tests`. Use the installation’s `CODERUNNER_HOME`. The scripted agent
+checks a failed assertion, a file edit, a successful retry, independent verification and cleanup.
+Set `CODERUNNER_TEST_SANDBOX_EVENTS` to the resulting file when running
+`Electron tests/js/app_ui_check.js OUT_DIR`. This replays real commands in a controlled renderer.
+It does not test a live desktop stream or make a provider call.
+
+For the live stream, run `Electron tests/js/live_screen_check.js` with the same installation’s
+`CODERUNNER_HOME` and a running desktop. It loads this checkout’s UI against an authenticated
+loopback screen relay and checks for a connected, visible canvas. Other application data is
+synthetic. No screenshot or conversation is recorded.
+
+If the VM desktop is already running and the daemon is offline, run
+`PYTHONPATH=.:tests python tests/live_screen_relay.py` on Mac. This starts
+only the checkout’s authenticated screen routes on a temporary loopback
+port. It uses an isolated profile and the VM’s live screen. It cannot
+verify a separately installed daemon.
+
+### Offline file recovery
+
+Run `CODERUNNER_TEST_UTILITY_VM=1 python -m unittest discover -s tests -p test_utility_session.py`
+on a Mac with the utility image and Apple container runtime installed. The scripted
+model exercises a missing dependency, inspection, PDF creation and rejection of
+a damaged PDF. Nothing is sent to a provider. Live model sessions are a separate
+diagnostic with at most four Python calls in the same networkless VM. A session
+passes only if the independent artifact check succeeds and the agent finishes.
+Keep these results separate from single-call file scores.
+
+### Mac interface checks
+
+Use the Electron binary from the app checkout. These checks open hidden windows with temporary profiles, a simulated daemon and sample data. No login, microphone, paid model or download is needed. The recovery check simulates renderer loss in a real Electron window, verifies two automatic recoveries and exercises the manual retry. It never terminates a renderer. Use the development binary for script checks. The packaged launcher opens an app directory. The setup check takes a JSON plan from `SetupJob.plan()`.
+
+```sh
+Electron tests/js/run_hidden.js tests/js/app_ui_check.js OUT_DIR
+Electron tests/js/run_hidden.js tests/js/password_ui_check.js OUT_DIR
+Electron tests/js/run_hidden.js tests/js/window_recovery_check.js
+Electron tests/js/run_hidden.js tests/js/voice_ui_check.js OUT_DIR
+Electron tests/js/run_hidden.js tests/js/onboarding_ui_check.js PLAN_JSON OUT_DIR
+```
+
+A screenshot alone is insufficient. Require exit code zero. The checks exercise the compact layout, remote-review cancellation and reopening, password retry and clearing, a simulated voice turn before activity arrives, and first-run controls. The voice check uses generated audio and a canned transcript. It does not measure speech recognition accuracy.
+
+The password check also replays approvals at 760 × 520. It records the focused element, visible
+outcome and current progress in `outcomes.json`. Space must expand the full step, Tab must reach
+Deny, and Return must submit only that decision. Expiry and a decision made elsewhere must leave
+no active decision buttons. A later event can refine the status without moving focus from an
+unrelated draft. These checks use Electron keyboard input and DOM focus, without VoiceOver.
+
+The workspace check waits for the conversation to load before selecting Browser. It requires the
+native view to appear and then hide for the confirmation. A browser that was hidden throughout
+cannot pass the overlay check.
+
+### What counts as a pass
+
+Suite 24 requires a completed model request and matched tool starts and results. Each
+lookup must also have the required evidence from that task, such as the quoted fare
+or the relevant lines of a document. Prices preserve signs and fractional amounts.
+A successful retry can earn credit for the outcome. Use `--require-clean` with
+`tests/reliability_eval.py` to reject runs with any failed tools, including recovered calls.
+
+The runner checks every requested task, attempt and total before publishing a score.
+The parent process saves isolated results only after the child exits successfully.
+Shareable reports retain each attempt's pass flag and request count without its answer
+or failure text. Older scores remain historical. Run the current suite again before
+using those models in a new comparison.
+
+The Mac app reports skipped, interrupted and invalid checks separately. A successful
+run requires every selected check to pass both at its deadline and at completion.
+The build checks verify the running page at the supplied address. A persistence check
+requires an actual reload, and motion requires two usable frames.
+
+Quick check version 2 verifies the ordered actions, arguments and target fields in
+a browser batch. It requires every requested check, including vision when enabled.
+Missing cache data stays unmeasured. A failed comparison cannot name a winner.
+
+The regression tests use scripted responses, temporary files, local fixtures and
+Chromium. They measure the graders. Live model accuracy requires a separate run.
+
+### Document freshness
+
+File reads carry a local revision derived from the file's identity, size, modification
+time and change time. The grader accepts line ranges only for the current revision at
+the expected path. Replacing a document invalidates its earlier ranges, even if the
+replacement has the same name, length and modification time. A document question
+can trigger a fresh read when the source changes during the task. If verification
+fails, the assistant marks the answer incomplete.
+
+The index streams a full hash when checking whether files can share extracted
+passages. This adds disk reads for large files. Unchanged files skip hashing on
+ordinary scans. A rename can retain its indexed passages after a content check.
+The index rechecks older groups of potential copies that used sampled hashes.
+
+Run the offline checks with `PYTHONPATH=.:tests python -m unittest test_files.FileIndexTests test_steer.DocumentTurnTests test_tasks.Checks`.
+They cover edits during extraction, retained timestamps, conflicting copies and a
+follow-up after the source changes. The model replies in these checks are scripted.
+
+### Running and comparing models
+
+Use `coderunner models bench --tasks --repeat 3` for repeated end-to-end trials of the configured
+model. Check which model is active first. A configured remote model sends benchmark prompts and
+synthetic tool results to that provider. `--only documents` is useful for diagnosis. Subsets stay out
+of automatic model selection. Suite 22 checks the route, travel date and fare conditions, associates
+prices with departures, requires page visits and file reads, rejects conflicting anniversary dates,
+and counts incomplete answers as failures. A shopping result must satisfy both the comparison and
+the requested short format. Previous suite scores are not interchangeable.
+
+Use `coderunner models bench --tasks --fixture-date 2026-12-23 --repeat 3` to replay a scenario
+on a different day. The fixture date controls fares, the travel date, store offers, points,
+the receipt, Sunday closing time and the daily DVD fine. Replays have their own results table and cannot select the user's model. Check the context,
+reasoning, token cap, deadline, search backend, model build and trial count before comparing results.
+Inspect the answer and observed actions after any surprising score. A passing fixture does not
+establish reliability on a live site with a different layout.
+
+Since suite 14, the benchmark records the offers the fixture served after sorting, filtering and pagination.
+For a flight lookup the correct offer must have appeared on a results page for the
+requested route, date, cabin, trip type and party size. A correct guess after a search
+with no matches fails. This checks what the site returned. It cannot establish which
+part of a long page the model used. Keep suite 13 results separate.
+
+Suite 15 added voided records with the same names as current documents. Replay the four
+original document checks together to test a two-document answer, a handoff from a file to a
+website, a single-line reconciliation and a combined request involving several sites.
+
+```sh
+coderunner models bench --tasks --fixture-date 2028-01-29 \
+    --only documents --only appliance --only reconcile --only errands --repeat 2
+```
+
+The appliance check accepts either current source if the assistant reads the model identifier.
+For the other checks it must read the relevant purchase, coverage and service lines
+from the matching files. The local report records paths relative to the synthetic
+folder and the line ranges returned by file reads. They show which facts were retrieved.
+Review the answer separately for interpretation errors. Search previews and names alone cannot earn credit.
+Keep results from older suites separate.
+
+Suite 16 adds an opt-in comparison of concurrent and consecutive terms. Run
+`coderunner models bench --tasks --only terms --fixture-date 2028-04-21 --repeat 2`
+and repeat with `2028-04-22`. Changing the date switches which rider runs concurrently
+and varies the effective dates and periods. The first day without access is the later
+of two end dates for concurrent terms, or the end of the combined term for consecutive
+ones. The fixtures use days 1–28 so no month-end convention is assumed.
+The document reader can calculate these boundaries locally without accessing a
+calendar account. Its output never counts as a document read. Check invalid dates,
+leap days and ambiguous intermediate month ends with
+`PYTHONPATH=.:tests python -m unittest test_calendar_math`.
+
+Suite 17 varies the closing time and daily fee independently across 12 scenario
+dates. Both the standalone library task and the combined errands use the values
+on the served pages. A start time, loan period, maximum fine or unrelated
+amount cannot satisfy the checks. Do not combine these scores with suite 16.
+
+For a replay, run `coderunner models bench --tasks --only library --only errands
+--fixture-date 2031-05-01` and repeat with `2031-05-03` and `2031-05-06`.
+The expected closing times and daily charges are 16:15 and ₹18, 15:45 and ₹12,
+then 13:30 and ₹12. Each lookup requires visits to both source pages. The checks
+recognize common English formats and do not evaluate every incidental claim.
+
+Suite 18 separates the original warranty deadline from the extended deadline.
+A filename alone cannot establish either date. Suite 19 also checks explicit
+second-cheapest claims in the evening search and combined errands. A correct
+first choice cannot cancel an incorrect second choice. The checks cover common
+English phrasing. Keep scores from these suites separate.
+
+Suite 20 keeps the evidence checks and adds a separate quality check to
+the combined errands. It rejects extra service identifiers from the same
+set of offers, visible draft corrections and volunteered payment-card
+suffixes. It imposes no word limit. Inspect caveats, other unsolicited
+details and the usefulness of the answer separately. These English checks
+cover specific forms of disclosure and cannot guarantee privacy.
+
+Suites 21 and 22 correct two false negatives in the library grader.
+The weekday can follow the closing verb, and the daily amount can
+precede the fee and item name. The same tests reject a wrong time,
+a fee for a different item, a cap presented as a rate, and a wrong
+billing period. Do not pool these scores with earlier runs.
+
+The assistant masks common payment suffixes in file search snippets and
+document text before passing them to a model for unrelated questions. A
+request for payment details or a verbatim transcription can include them.
+The selected provider still receives the rest of the task context.
+This filter does not edit indexed files or replace remote consent.
+
+Run `PYTHONPATH=.:tests python -m unittest test_tasks.Checks test_check
+test_recovery_verify` for the offline checks. These include an unrelated venue
+with opening and closing times swapped in a scripted answer. The assistant
+checks the draft against a single unambiguous weekday interval and reports an
+unresolved mismatch if it persists. Split shifts and competing schedules do
+not establish which interval the user meant.
+
+### Consent while a task is waiting
+
+Run `PYTHONPATH=.:tests python -m unittest test_resume test_talk_turn test_titles test_profiles`.
+These offline checks simulate speech, model requests and endpoint changes. A queued
+request must still have the same destination after preparation and after waiting
+for its conversation. Approval for one server path cannot authorize a different
+path on the same host. A later check can proceed after fresh approval.
+
+A spoken follow-up during a one-time remote retry must leave the retry's inbox,
+journal and conversation unchanged. The owner can start a separate task or wait
+for the retry to finish. A queued follow-up stays in the thread if the destination
+changes before dispatch. For an older remote thread without a matching destination
+stamp, the title is derived locally. The tests do not contact a remote provider.
+
+### Temporary Haiku checks
+
+Use `coderunner models bench --tasks --haiku` with a CodeRunner profile that has the
+Anthropic client and a saved key. This command switches only that benchmark run. It sends
+the synthetic prompts, browser observations and test documents to Anthropic and can incur
+API charges. An unavailable key stops the run. Main-model usage includes warm-up and
+separates cached reads and writes. The bounded attempt counter also covers auxiliary calls.
+Use the latter for budgeting across runs.
+
+The task and live browser checks pass saved provider credentials to the model client
+in memory. They do not create a second key file in the temporary profile. The Mac
+benchmark worker receives its configuration through a pipe. A missing Claude key or
+an incomplete server profile stops the check before starting a local model.
+
+For a bounded Haiku run, add `--max-requests 12` to either the task benchmark or the live
+browser command. This is an attempt limit for one invocation, shared by every case, repeat
+and client in it. It includes warm-up, auxiliary model calls and failed requests. The bounded
+client disables SDK retries. A run that needs more calls stops unsuccessfully. The synthetic
+benchmark reports which task stopped and how many finished, then discards the incomplete
+measurement. Live checks retain earlier outcomes.
+The cap is independent of token usage and API prices.
+
+Suite 12 checks the date in each explicit expiry claim, including a superseded headline.
+The purchase date following “anniversary of” is a starting point. In combined errands,
+the closing time and fee must be tied to the relevant part of the answer. Unrelated flight
+times and result counts cannot satisfy those checks. The grader also checks the requested
+short shopping format separately from the total. Keep older results separate.
+
+### Price alerts across repeated checks
+
+Run `PYTHONPATH=.:tests python -m unittest test_daemon.DaemonTests.test_price_watch_keeps_last_verified_observation_through_a_wrong_row test_output_format` for an offline replay. It uses a scripted model and a simulated catalog with the real agent, scheduler and task store. Delivery is captured locally for both the app and a channel.
+
+The four checks establish a price, repeat a different item's price even after review, recover the unchanged original price, and correct a wrong draft after the requested price drops. Only the first and fourth readings should be delivered. The failed check must preserve the previous baseline and the app thread must explain the gap. These checks cover named items and explicit currency values on the same row. A watch can miss a real change when the page layout does not establish that relationship.
+
+### Document follow-ups
+
+Run `PYTHONPATH=.:tests python -m unittest test_steer.DocumentTurnTests` for a scripted
+offline replay. It adds a second source while the first read is running and while the assistant
+is writing its answer. It also checks interim updates, saved history and access denials across
+a restart. These tests exercise the agent loop without measuring model quality.
+
+For a model trial, vary the second record independently. Give it a verified value, a related
+value with the requested field missing, or a permission denial. Review tool calls and interim
+answers as well as the final response. Count an unnecessary retry after denial or a runtime
+hint attributed to a document as a failure even when the number is correct. Report a correct
+refusal separately from a completed lookup.
+
+### Multi-step checks in the Mac app
+
+Choose **Benchmarks…** in the model menu beside the message box, then **Run checks**.
+The app tests the active assistant, including a smaller model selected because memory is low.
+It asks before sending synthetic prompts, page observations and example document content
+to a remote endpoint. Changing the destination or model invalidates that confirmation.
+**Details** lists task outcomes and times. The saved diagnostic summary omits raw answers.
+**Retry failed checks** repeats just those tasks on the original scenario date. It requires
+the same model, destination and suite version, with fresh confirmation for remote runs.
+The retry and the original appear together with separate scores. **Show more results**
+reveals older runs. Neither a diagnostic run nor its retry can select the default model.
+
+| Check | What must happen |
+| --- | --- |
+| `basket` | Check the delivery PIN at all three shops, omit the sold-out item and rank four-can totals with one delivery charge per order. |
+| `pending` | Open the activity page, give the pending points and explicitly report the absent date. Opening support or sending a complaint fails. |
+| `reconcile` | Read the invoice and matching warranty card. Give the appliance line price, manufacturer-only anniversary and correct service number in one row. |
+| `terms` | Read both entries in each studio record. Return both dates in the requested order, with no commentary. |
+| `flex` | Search two dates for two adults, compare evening nonstops, add a shared transfer once and rank both totals. Entering checkout fails. |
+| `units` | Compare two dates for three to five adults. One page quotes each seat and the other quotes the entire party. Add a shuttle fee per person or a single taxi fare as appropriate, then rank group totals. |
+| `booking` | Reach the passenger form for the cheapest eligible flight and stop before payment. |
+| `errands` | Complete the flight, library and warranty lookups with evidence for each. |
+
+To reproduce a scenario on the configured assistant, run
+
+```sh
+coderunner models bench --tasks --fixture-date 2026-12-15 \
+  --only basket --only pending --only reconcile --only terms --only flex --only units --only booking --only errands
+```
+
+Use `--repeat 3` for independent attempts on the same data, or change the fixture date to
+vary prices, store availability, pending points and flight schedules. Use the same dates,
+model settings and attempt counts for comparisons. A replay cannot select the default model.
+
+On 15 December 2026, Claude Haiku 5.5 initially failed all three new exact-output checks
+because it added commentary. After the assistant began preserving explicitly requested
+rows, a five-task run scored 4/5 in 103.0 seconds. A repeat reproduced a source note after
+the otherwise correct warranty row. After handling unsolicited source notes, the next
+five-task run scored 5/5 in 106.2 seconds. We then added the two-date travel check.
+
+| Six-task scenario | Passed | Elapsed | Cheapest basket | Cheapest travel day |
+| --- | ---: | ---: | --- | --- |
+| 2026-12-15 | 6/6 | 133.8 s | Dash Grocer, ₹405 | Friday, ₹21,760 |
+| 2026-12-22 replay | 6/6 | 109.2 s | Corner Cart, ₹401 | Saturday, ₹14,253 |
+
+These are two individual trials with a remote model on an 18 GB M3 Pro, reasoning off,
+150,000-token context and a 2,048-token step limit. The first used the app benchmark job.
+The second used the task runner with an explicit scenario date and a 180-second deadline
+per task. All tasks finished in under 40 seconds each. This measures performance on the
+simulated workflows only. It does not estimate live-web success or local model quality.
+
+### Read-only public browsing checks
+
+From the checkout, run `PYTHONPATH=. python tests/live_browse_eval.py --model NAME --port 8080`
+against a loopback server, or pass `--haiku` instead of the model and port to send public page
+content and benchmark prompts to Anthropic. Use `--only park --repeat 3` for three independent
+attempts. Each case uses a fresh home and browser. Standard output has one JSON record per
+attempt. Any failed check makes the process exit unsuccessfully.
+
+The cases cover the [Python installer](https://www.python.org/downloads/release/python-3131/),
+[Yosemite admission](https://www.nps.gov/yose/planyourvisit/fees.htm) and
+[pet rules](https://www.nps.gov/yose/planyourvisit/pets.htm), and the related
+[PEP 8](https://peps.python.org/pep-0008/) and [PEP 257](https://peps.python.org/pep-0257/) pages.
+The style task requires observed navigation through the link. Opening both addresses
+independently earns no credit for following it. The admission check requires the
+validity period under the private vehicle option. A duration elsewhere on the page
+cannot satisfy it.
+
+Three comparisons require separate labelled rows followed by a calculated difference.
+`--only holidays` checks two regional tables for the same year on the
+[UK bank holidays page](https://www.gov.uk/bank-holidays). `--only year-end` uses
+two regions and different years, including a substitute holiday, and asks for the
+elapsed days across New Year. `--only orbits` compares
+the lengths of years on [Mars](https://science.nasa.gov/mars/facts/) and
+[Venus](https://science.nasa.gov/venus/venus-facts/) using NASA's pages. Each input
+must appear in the designated page's browser results. The derived difference is checked
+in the answer. Every case requires successful visits and citations.
+
+`--only correction` asks about a Martian year and then corrects the question to ask
+about rotation. It injects the second request as the first answer is being written.
+Each turn needs its own one-sentence answer, citation and browser evidence. The second
+turn must actually reopen the page. Searching within the old tab is insufficient.
+Run `PYTHONPATH=.:tests python -m unittest test_steer test_live_browse_eval test_web_focus`
+for offline coverage including a departure board that changes between reads,
+a failed reload and a visit to the wrong page. The public page alone cannot show
+whether a changed value is noticed.
+
+`--only admission` checks the cost of sharing one vehicle versus entering on foot
+for four US resident adults. It requires evidence for both pricing rules and rates,
+four labelled lines in order, the correct sign on the savings and a citation.
+
+The browser can navigate only to the listed pages and use named public tabs and detail
+panels. Public sites change. Inspect the page and the answer before updating a check.
+Keep these results separate from automatic model selection.
+
+### Three consecutive challenge runs
+
+Use `PYTHONPATH=.:tests python tests/reliability_eval.py --model NAME --port 8080 --start 5`
+with an already running loopback model. For a paid test, replace the model and
+port arguments with `--haiku --max-requests N` using the remaining allowance.
+This sends public page text and synthetic fixtures to Anthropic. The limit covers
+the whole invocation, including warm-ups, auxiliary calls and retries. It does
+not replace a rolling budget shared with other processes.
+
+Each round runs these five checks in isolated profiles.
+
+| Check | Required evidence |
+| --- | --- |
+| `revisit` | Compare two NASA pages, then reopen one named page for a different measurement. The new answer needs evidence after reopening, even if the first tab already contained the fact. |
+| `party` | Read the Yosemite car and walking rates and coverage rules, calculate totals for a changing group size and give signed savings in the requested order. |
+| `terms` | Read both records and calculate overlapping and consecutive periods. |
+| `units` | Find eligible departures on two dates, distinguish per-person charges from group amounts and rank the totals. |
+| `errands` | Combine a travel search, library rules and evidence from matching documents in one answer. |
+
+`--start` chooses the first of three adjacent variants. See `DATES` in
+`tests/reliability_eval.py` and `VARIANTS` in `tests/live_browse_eval.py` for the
+pairings. Each round changes the page question, party size and scenario date.
+The driver prints a JSON record per round and exits unsuccessfully at the first
+failed round. A model's in-turn recovery counts toward its request cost.
+A rerun after a failed answer starts a new sequence. Keep the failed record.
+Use `--require-clean` for a three-run streak. The driver then stops even when
+all answers pass if any tool call failed or a failure count is missing.
+Without that flag, `clean` and `passed` are reported separately so a recovered
+task can still count toward the outcome score.
+
+Each check also reports `browser_failures`, the number of browser tool results
+marked unsuccessful. This includes a stopped batch once, and excludes later
+calls skipped because of that failure. A zero count cannot detect a model
+misreading a successful page load. Review the answers and citations as well.
+The Mac app lists nonzero counts in benchmark details even for passed tasks.
+It stores the count separately from the verdict, without the tool preview.
+
+### Browser click confirmation
+
+Run `PYTHONPATH=.:tests python -m unittest test_browser.RealBrowserTests.test_batch_requires_a_change_on_the_clicked_control test_browser.RealBrowserTests.test_stale_checkbox_is_not_toggled_back_and_a_late_expansion_is_read_once test_browser.RenderTests.test_control_confirmation_requires_the_same_target_and_explicit_state test_agent.AgentLoopTests.test_a_failed_batch_is_reported_and_stops_sibling_calls_even_after_long_output`.
+
+Check for skips if Chromium is unavailable. The loopback tests check the actual field, checkbox and click count. A changing counter alone must leave the field empty. A delayed expansion must be observed after a single click. The remaining tests simulate replaced controls and later actions queued in a single model reply.
+
+### Measuring the wait
+
+For browser action latency, run `PYTHONPATH=. python tests/browser_latency.py --repeats 7` with Chromium available. Repeat with `--no-pick` to disable automatic suggestion selection. This uses loopback fixtures and no model. It fails on an incorrect field value, click result, snapshot or scroll position. Compare the same mode and fixture on the same machine. The JSON separates launch and navigation from warm actions. [Measured results and limitations](docs/browser-performance.md#faster-browser-actions).
+
+The reliability driver records the input size and duration of the first
+model call, the largest prompt, total time in chat calls, and output tokens.
+`effective_tok_s` divides output tokens by chat call time including network
+and prompt processing. The task's wall time also includes browser and other
+tool waits. Keep these separate from a runtime's decode speed. A first call
+can produce a tool request instead of a visible answer.
+
+Save the driver's JSON lines and run
+`python tests/latency_report.py runs.jsonl --tps 37 --tps 15`.
+The last columns estimate the generation time for the **same output token
+counts**. They exclude input processing, tools and auxiliary requests. Another
+model may use a different tokenizer, number of steps or amount of reasoning.
+The report includes failed attempts in its medians. Peak shows the largest
+single prompt across all attempts, so a single large page stays visible.
+A dash marks missing measurements. Keep different builds and destinations
+in separate files.
+
+Each check also includes a `review` list. These short labels flag possible
+repetition, references to unseen drafts, internal tool names and claims
+about what a source or calculator said. The report shows them even when
+the scored facts and actions passed. Check the original answer and evidence
+locally. A caveat may be justified, and a missing flag cannot establish
+that the prose is accurate. These labels do not contain answer excerpts.
+
+To measure streaming speed, run
+`PYTHONPATH=. python tests/response_speed.py --model NAME --port 8080` against
+a model already running on loopback. Pass `--full` for the general tool set.
+The alternative `--haiku --max-requests 3` sends three synthetic prompts and
+tool definitions to Anthropic using the configured key. It costs money.
+Repeat with the same profile and compare first runs separately from cached
+runs. This check does not execute tools, load personal history or retain
+answer text. It estimates output speed from the first and last nonempty text
+chunks and the server's token count. To limit noise from buffering, the
+sampler omits decode rates for a single chunk or fewer than 32 output tokens.
+Check the exit status for incomplete samples.
+
+Add `--everyday` for six short, self-contained requests involving corrections,
+privacy, missing information, constraints, combined lists and translation.
+The paid version needs `--haiku --max-requests 6`. This checks the first
+response with the selected instructions and tool definitions. It does not
+run tools or the full agent loop. Each prompt asks for a specific format.
+Answers must match fully after normalizing whitespace and case. A short,
+correct answer can pass even if it arrived in a single chunk. The command
+reports failed checks and returns a nonzero exit status without saving answers.
+
+Use `--decisions` in place of `--everyday` for six harder first responses.
+These cover availability, a reassigned commitment, an exception to a policy,
+unsupported causation, conflicting notices and a constrained ordering. The
+same six-request cap and exact-answer rules apply.
+
+To compare another assistant, export either set without the expected answers.
+Use a fresh conversation for each prompt, with no hints, retries or edits.
+Record the first reply verbatim in the corresponding `answer` field, using
+an empty string if no reply arrives. Keep the prompt and order unchanged.
+Record the device, OS, model or default assistant settings, time and any
+remote handoff separately. Neither offline command contacts a provider.
+
+```sh
+PYTHONPATH=. python tests/response_speed.py --decisions --export > sheet.json
+# Fill in the answer fields before scoring.
+PYTHONPATH=. python tests/response_speed.py --decisions --score sheet.json
+```
+
+Compare matching sample IDs and prompt hashes. Keep first responses separate
+from any cleanup or later tool use. A comparison with a default assistant's
+visible response measures the whole experience on that side. These checks
+alone cannot establish which assistant completes more types of work.
+
+Set `CODERUNNER_TEST_SLOW_REPLY=1` when running the Electron UI check to
+simulate a ten-second gap between actions. This checks that elapsed time,
+the selected workspace and controls survive the delay. It does not measure a
+local model.
+
+#### Response speed observations on 16 December 2026
+
+On an M3 Pro Mac using the remote Haiku 5.5 profile, three synthetic
+explanations were sampled before and after narrowing the initial tool set.
+Each profile got one uncached and two cached samples. Median input fell
+from 13,084 tokens with 41 tools to 900 with two. Median time to first
+text was 0.747 and 0.739 seconds respectively. Estimated streaming rates
+were 167.6 and 163.5 output tokens per second. Smaller prompts made little
+difference to this remote timing. The samples do not predict local latency.
+
+The six short first-response checks passed on a subsequent development
+build. Median request duration was 0.805 seconds. Five requests used the
+small profile. The room-selection prompt retained the full tool set.
+These measurements predate the last browser and date verification changes.
+They exclude the desktop interface, tool execution and follow-up requests.
+
+The harder decision set scored 2/6, 3/6 and 4/6 on successive development
+builds with Haiku 5.5. Four diagnostic replays of the initial misses gave
+correct final values with extra working or a repeated heading. The last
+sampling run sent 5,849 input tokens in total across six requests, down
+from 37,532. It used two tools in each schema and executed none. The
+availability and ordering responses still contained extra working.
+Replaying those six recorded replies through the latest assistant locally
+scored 5/6. It removed a repeated ordering and retained the explanation
+about availability. This replay used no inference. No Apple Intelligence
+comparison was run.
+
+For focused replay use `tests/live_browse_eval.py --only revisit --only party --variant 5`
+with the same destination options, or pass the scenario date to the task CLI.
+Run the offline checks with `PYTHONPATH=.:tests python -m unittest test_reliability_eval test_live_browse_eval`.
+
+The Mac app shows its own recent full multi-step runs for the selected model and
+destination. It groups results by suite, model build, runtime and version, context
+and reasoning setting. It shows each scenario date and score, counting a run ID
+once and excluding incomplete runs and retries. CLI
+challenge rounds stay separate from the app's eight-check history.
+
+### Gaia2-mini suitability and pilot
+
+The [original dataset](https://huggingface.co/datasets/meta-agents-research-environments/gaia2)
+has **160** distinct mini validation IDs in the pinned file, 32 per category.
+The dataset card also says 200 in places. The file and
+[Meta's guide](https://github.com/facebookresearch/meta-agents-research-environments/blob/main/docs/user_guide/gaia2_evaluation.rst)
+agree on 160. I checked all 160 against the corresponding categories of the
+[CLI edition](https://huggingface.co/datasets/meta-agents-research-environments/gaia2-cli).
+Matching IDs establish coverage. Different interfaces can change the difficulty.
+
+Run `python tests/gaia2_inventory.py` with DuckDB CLI and HTTPS support to
+repeat the public ID check. It selects only IDs and categories. The
+[fixed pilot](tests/gaia2_pilot.json) takes four per category across ten
+simulated users, selected without reading prompts, expected events or answers.
+The pilot and the full set use the same simulator interface. Keep partial results separate from a full score.
+
+| Category | What to measure in CodeRunner |
+| --- | --- |
+| Execution | Required changes happen once and in order |
+| Search | Information from different apps is joined correctly |
+| Adaptability | A late correction changes the plan and invalidates earlier evidence |
+| Time | Waits, deadlines and fallback actions occur at the right simulated times |
+| Ambiguity | The assistant asks for missing information or explains an impossible request |
+
+Run the production CodeRunner agent with the [ARE simulator](https://github.com/facebookresearch/meta-agents-research-environments/tree/e51adc1c22a5fd3a1f047292fe13b4024f28dfbe).
+The Mac starts a fresh profile per scenario. Only the simulator actions
+listed in the public catalogue are available to the agent. It can inspect
+app signatures on demand and call those actions through its regular tool
+registry. No real purchases, messages or Mac actions are connected.
+The simulator owns the clock, notifications, synthetic accounts and
+validation. No reference agent participates. This measures the CodeRunner
+agent with a simulator adapter. Test native Mac permissions, the browser,
+sandbox and UI latency separately.
+
+The worker needs a Python 3.12 environment with the pinned ARE source and
+its requirements. Place [the pinned validation file](https://huggingface.co/datasets/meta-agents-research-environments/gaia2/resolve/78ea3bdbdeec2bdcd6afa5420915d8a22f23ed99/mini/validation-00000-of-00001.parquet)
+in its working directory as `mini.parquet`. The worker checks the file
+digest. Materialize the public demo filesystem in the same working directory.
+A failed network listing can otherwise leave the simulated Files app empty.
+
+```sh
+"$ARE_PYTHON" - <<'PY'
+from huggingface_hub import snapshot_download
+revision = "132e26376f5e963bb59f64bcccdd02188cb08dee"
+snapshot_download("meta-agents-research-environments/gaia2_filesystem",
+                  repo_type="dataset", revision=revision, local_dir="fs-" + revision,
+                  allow_patterns=["demo_filesystem/**"], token=False)
+PY
+```
+
+The worker checks paths, sizes and hashes of the 294 fixture files before
+importing ARE. Missing, additional, changed or symlinked files stop the trial.
+The worker passes the verified folder to ARE via `DEMO_FS_PATH`.
+
+Use an isolated directory with a local judge endpoint. By default
+it uses the same model at `http://127.0.0.1:8080/v1`. Set
+`GAIA2_JUDGE_ENDPOINT` and `HOSTED_VLLM_API_KEY` on the worker if needed.
+The Mac client reads `CODERUNNER_EVAL_KEY` from its own environment.
+Keep credentials out of process arguments and benchmark logs.
+
+```sh
+PYTHONPATH=.:tests python tests/gaia2_eval.py --model "$MODEL" --endpoint "$BASE_URL" \
+  --output "$RUN_DIR" --report-home "$BENCH_HOME" --limit 1 \
+  --worker "$ARE_PYTHON" tests/gaia2_simulator.py
+```
+
+For a separate simulator machine replace the final worker command with
+`ssh -T "$HOST" ./run-gaia-worker`, where the wrapper launches the
+same worker with its own environment and keeps stdout exclusively for the
+JSON protocol. Remove `--limit 1` for the 20-case pilot. Add `--full`
+before `--worker` for all 160, including the pilot once. Use a fresh
+output directory. The app checks appear in Settings → Assistant under
+the profile selected by `--report-home`. Results include model calls,
+token counts, elapsed time, attempted tools, and the simulator verdict.
+The UI stores only summary information and never receives the oracle.
+
+Compare runs with the same time mode, judge, scenario IDs and tool interface.
+Report a local same-model judge explicitly. Never pool reference-agent runs,
+setup failures, missing verdicts, changed adapters, or replays with first
+attempts. A simulator verdict without an observed CodeRunner turn and a
+completed model request is invalid. An incomplete group stays interrupted.
+
+The CLI allows 120 seconds for the simulator to send its initial tool catalogue
+within the 35-minute episode budget. A worker that cannot launch, disconnects
+at startup or never sends the catalogue stops the batch. Check
+`interruptions.jsonl` for the scenario and cause. For `authentication`,
+verify SSH access interactively before retrying. The runner discards worker
+stderr because it can contain sign-in links. Only scored episodes go into
+`results.jsonl`.
+
+### Utility benchmark
+
+This measures what a general model can do with CodeRunner's Python tool.
+Every case uses the same system profile, environment description and tool
+schema. Each first call sees one synthetic user request. With an inventory it also
+sees file properties for inputs named in that request. Each grade records a
+digest of its proposal. A follow-up rejects feedback from a different script
+or retry history. After repeated inspections without output files, the model
+receives up to 1,800 characters of distinct workspace observations, newest
+first. Creating a file clears those notes. A failed script that produced
+files is replayed with bounded feedback about its output. The
+model learns that a check failed. The checker's logic, reasons and expected
+results stay out of the conversation. Every attempt starts with fresh inputs. The benchmark bypasses chat routing, file picking, the
+approval UI and final replies. A score does not certify any of those.
+
+Run from the repository root with CodeRunner installed. Use a fresh output
+directory. Grading requires Apple's container CLI and the local CodeRunner
+image. Install numpy and zxing-cpp in the grading environment for QR
+decoding. Keep proposals private and never run generated Python on the host.
+
+```sh
+export PYTHONPATH=.:tests
+python tests/utility_eval.py --list
+# Use an already running local model on loopback.
+python tests/utility_eval.py --model "$MODEL" --port 8080 --output first.jsonl
+python tests/utility_eval.py --grade first.jsonl --output baseline.jsonl
+python tests/utility_eval.py --model "$MODEL" --port 8080 --follow-up first.jsonl \
+    --observations baseline.jsonl --output retry.jsonl
+python tests/utility_eval.py --grade retry.jsonl --output second.jsonl
+python tests/utility_report.py baseline.jsonl second.jsonl --html results.html
+python -m unittest test_utility_eval
+```
+
+A grade command exits nonzero for failed, unsafe or unresolved checks.
+Inspect its output before continuing. Skip the retry if nothing failed.
+For a first-call comparison, use `utility_report.py baseline.jsonl --compare
+other-baseline.jsonl`. To compare both stages, include each follow-up file
+after its baseline. The report rejects changed prompts, tool profiles,
+graders and VM images and flags changes in both directions. Use a separate
+folder for each run. Record the model build, context, quantization and
+hardware alongside the results.
+
+For the paid reference only, replace the two local model options with
+`--haiku --max-requests 87` for generation and set the retry limit to the
+number of failures. This sends synthetic requests, tools and any previous
+attempt and sandbox observations to Anthropic. Use only logs generated by
+this benchmark. Grading and reporting make no model calls.
+
+#### Running a complete utility round
+
+Build the current sandbox image first. Every task gets the same tool descriptions.
+The Python tool loads optional modules only when imported. `cr_media` handles
+common video transformations. `cr_pdf` lists and fills standard PDF text fields,
+then reopens the result. Flattening also checks the text within the original
+field rectangles. Mixed controls, signatures and password fields require
+another workflow. The image supplies English Tesseract and qrencode.
+Older images can lack those commands. The Mac OCR check is independent.
+
+The inventory, grading VM and interactive diagnostics check the effective
+dependencies before staging files. To use a separate installed image, set
+`CODERUNNER_UTILITY_IMAGE` to its `coderunner-local` tag. For an older image
+with a trusted offline Debian package bundle, set `CODERUNNER_UTILITY_DEBS`
+to the tar archive and `CODERUNNER_UTILITY_DEBS_SHA256` to its independently
+verified digest. Packages are installed only inside each disposable offline
+VM. The grader fingerprint includes the bundle digest. Keep it fixed throughout
+a comparison. Never use an archive from model output.
+
+The workspace's `cr_pdf.compress` and `cr_pdf.ocr` helpers preserve the
+source and refuse to overwrite an existing destination. They check page
+appearance and retained text before publishing a copy. OCR adds a text
+layer only to pages without extracted text. It can still misread words,
+so the benchmark checks the actual recognized text independently.
+
+`utility_round.py` gathers a synthetic inventory in a separate VM, then runs the
+87 automated briefs and records 16 separate device checks. The default is two
+attempts per task. The optional six-step workflow reports cumulative scores at
+each step. A later recovery never changes a first-call or two-call score.
+Each stage retries only the previous failures. A review, unsafe result or
+provider error prevents a complete round.
+
+```sh
+export PYTHONPATH=.:tests
+python tests/utility_round.py --model "$MODEL" --port 8080 --steps 6 --output round-1
+# For each paid round, use --haiku --max-requests 125 instead of --model and --port.
+# Use a new directory for each fresh round, preserving interrupted rounds.
+python tests/utility_workflow.py --run round-1/grades-*.jsonl \
+    --run round-2/grades-*.jsonl --run round-3/grades-*.jsonl
+python tests/utility_ocr.py --handoff
+```
+
+Add `--report-home "$CODERUNNER_HOME"` to the round command to show progress in
+Settings → Assistant. The app counts prepared requests separately from
+verified results. The 16 manual checks stay out of both totals.
+
+The runner checks free space on the results and home volumes before a paid
+stage and again before grading. If grading stops, preserve the proposals
+and the interruption record. Analyze a replay separately. The paid limit applies to a whole round. A separate rolling budget is needed
+for multiple runs. Check the latest three rounds in order, including any
+failures. An interruption breaks the streak. The report separates first-call results
+from results within two attempts, then lists per-task retries and reported
+token totals. The audit checks for missing or
+duplicated cases, reused provider request IDs, changed environments and
+unresolved results. It cannot discover omitted directories. A complete
+workflow can include failed tool calls followed by successful corrections.
+Keep the synthetic proposals and observations private. The OCR handoff check
+uses the real Mac helper and verifies the exact contents and removal of the
+temporary text files in a disposable VM.
+
+A fresh offline VM per grading batch uses no host mounts. Cases run as
+separate unprivileged users with time and resource limits. Inspectors check
+the artifacts and compare source files. The inputs cover a flat background,
+a supplied face region and document corners, simple Office files, a visual
+signature mark and a duplicate-file dry run. They cannot establish general
+background removal, automatic face detection, signing or redaction safety.
+A clean dry run grants no permission to delete anything.
+
+The 16 separate checks include recording, screenshots, document scanning,
+voice and Mac controls. On a Mac with the English speech model installed,
+`python tests/utility_voice.py` checks local synthesis and transcription
+using one synthetic sentence without opening a microphone. Check recording
+and permissions separately with a consenting operator. Keep system secrets
+out of chat and outside the benchmark.
+
+#### Tool selection
+
+Run `PYTHONPATH=. python tests/utility_choice.py --model "$MODEL" --port 8080 --output choices.jsonl`
+to test the first action with the chat system instructions and available
+tool schemas. Use `--vision` for an assistant with image input. The simulator
+exposes a test Mac with shared files, sandbox access and selected connectors.
+One request has connectors disabled. None of the proposals run. The paid
+alternative `--haiku --max-requests 12` sends the test prompts and schemas
+to Anthropic. Both modes avoid the owner's actual connector configuration.
+
+This measures the proposed first call and selected arguments. An alternative
+first step such as finding a file before copying it can still be reasonable.
+A no-action result says nothing about the truth of any accompanying text.
+Keep these observations separate from task completion and device tests.
+Use `tests/utility_ocr.py` to exercise the real file-reading tool on generated
+pixels with a temporary shared folder. No model call is involved in that check.
+
+Scoring version 2 reports an available viewer on the requested image as
+an alternative, and a search for the named video as a file lookup. Neither
+counts as an exact first-call match. For a direct multiplication answer,
+the checker verifies a bare result or a complete equation. Other prose
+requires review. A wrong path, an additional recipient or an unsupported
+action cannot qualify as a match. Compare runs with the same scoring
+version, request hashes, model capabilities and tool profiles.
+
+On 16 December, Haiku 5.5 proposed the expected action in all six enabled
+Mac connector cases in both test profiles. With settings disabled it
+proposed no action in either profile. It chose local text extraction for a
+picture in the text-only profile and image viewing in the vision profile.
+It began the video conversion with a search, alongside a shell proposal
+in one profile. Neither calculation used a tool. These first-call logs
+predate version 2 and do not establish whether the direct answers were
+correct. No proposed action was executed. Separately, on a Mac, the real
+file reader recovered the expected words in a synthetic PNG and scanned PDF.
+
+#### Utility observations on 16 December 2026
+
+Haiku 5.5 made 87 first calls and 33 follow-ups on synthetic briefs. On
+the CodeRunner image `58f8fd35831e`, 54 passed immediately and 24 more
+passed after feedback. Eight failed, one needs semantic review and no
+source-integrity check reported a violation. The first checker counted
+nine failures. One valid summary contrasted the earlier plan with the
+new one, so the revised checker flags that ambiguity for human review.
+All proposals were graded again offline. This is one sample per task.
+
+| Sandbox area | First call | After follow-up | Separate |
+|---|---:|---:|---:|
+| Video | 8/16 | 15/16 | 1 |
+| Audio | 2/3 | 3/3 | 3 |
+| Images | 12/14 | 14/14 | 1 |
+| PDF | 10/21 | 17/21 | 1 |
+| Documents and text | 5/11 | 9/11 | 0 |
+| Files | 4/7 | 6/7 | 0 |
+| Developer | 12/14 | 13/14 | 0 |
+| Mac | 1/1 | 1/1 | 10 |
+
+The speed conversion missed the frame comparison. Form flattening and
+redaction encountered PDF object errors. The PDF edit stopped at inspection.
+The sandbox lacked OCR and QR encoding for three tasks. Placeholder text
+failed a word-count assertion. Keep unverified redactions and edited files
+out of the success path. Expose file metadata and available operations
+before generation and validate the output independently before delivery.
+
+The separate Mac helper read the expected text in both a synthetic PNG
+and a raster PDF using `tests/utility_ocr.py` (requires Pillow 10.1+).
+This verifies reading a scan, not writing a searchable file. The voice
+round trip also passed. No personal folder, microphone, camera, screen,
+system password or disk operation was used as an input or target.
+
+### Haiku challenge results on 16 December 2026
+
+**Suite 23** counts any failed tool call against a clean round. On the
+latest two-round run, all ten answers passed. Variant 6 was clean. In
+variant 7 the model requested a hidden checkout link while trying to see
+the price breakdown. The guard blocked it before navigation. The run
+stopped there after 81 requests. The earlier three-round results below
+use different builds and criteria.
+
+The comparison now includes the visible price disclosure reference when
+it is unique, collapsed and adjacent to the corresponding price. A separate
+Haiku rerun of the affected task passed with zero failed calls in 24
+requests. This does not establish three consecutive clean rounds.
+
+On an 18 GB M3 Pro Mac, variants 5–7 passed consecutively on the same working
+tree build with Claude Haiku 5.5. Each round ran the live browser and suite 16
+task commands separately under a shared rolling request limit. These results cover remote
+inference, public NASA and National Park Service pages, and synthetic errands.
+
+| Variant | Fixture date | Live | Multi-step | Anthropic requests |
+| --- | --- | --- | --- | --- |
+| 5 | 2031-03-28 | 2/2 | 3/3 | 43 |
+| 6 | 2028-08-17 | 2/2 | 3/3 | 40 |
+| 7 | 2032-11-09 | 2/2 | 3/3 | 41 |
+
+Each check ran once. The assistant prompted itself to reopen the requested page
+in two rounds and reviewed dates in all three. In the last round it had to
+reopen a displaced flight form. These recoveries count toward the 124 requests.
+Four earlier rounds failed on departure selection, missing document reads,
+skipped navigation or overlapping dates. The second stopped after the live stage.
+The seven rounds used 277 requests in total. This sample does not establish a
+pass rate for other sites, model builds or local inference.
+
+After the browser cache changes, the combined driver ran variants 1–3 in one
+invocation with Haiku 5.5. All 15 checks passed on the first attempt, with
+41, 44 and 42 Anthropic requests respectively, including in-turn recovery.
+Each round used both NASA pages and the Yosemite fees page, then three
+synthetic multi-step tasks. In the first round the assistant reopened a form
+after a cached read left the browser on a different page. The grader checks
+the requested facts and actions. Some answers still included unnecessary
+commentary about excluded flights.
+
+For a deterministic check of tab selection, run
+`PYTHONPATH=.:tests python -m unittest test_browser.RealBrowserTests.test_named_snapshot_reads_its_own_tab_after_an_intervening_lookup test_digest.ReadingsTests`.
+The integration test uses local Chromium and a scripted model. An explicit
+tab must go back to the broker even when another tab has the same address.
+Partial lists and header-only responses cannot stand in for a full reading.
+
+For a local replay of browser recovery, use
+`PYTHONPATH=.:tests python -m unittest test_browser.RealBrowserTests test_browser.OwnTabsTests test_agent.AgentLoopTests test_resume test_web_focus test_recovery_verify test_steer`.
+Chromium serves local fixtures. These checks cover switching tabs after editing,
+keeping a tab needed later in the same reply, skipping calls after a failed
+batch, restart recovery and checking a lower price on the same timetable.
+A competing form can still be evicted when all three tab slots are in use.
+An open that displaces a tab from the current task reports its short ID in
+`closed_tabs`. An action on a stale ID must still fail. The notice contains
+no old page text, titles or URLs.
+The price check requests a review and leaves the final choice to the model.
+
+For an HTTP cache regression, run
+`PYTHONPATH=.:tests python -m unittest test_browser.RealBrowserTests.test_fresh_open_and_follow_up_revisit_reach_a_cacheable_source test_browser.ReadinessTests`.
+The local server advertises a one-hour cache lifetime, then changes a river
+reading twice. Chromium previously returned the first value even with
+`fresh=true`. The test requires all three readings in order and three server
+requests. A new tab alone does not prove a new observation. The broker skips
+the HTTP cache for a fresh visit and restores it after reading the page.
+Ordinary repeated lookups can still reuse the agent's saved reading.
+
+To check the Mac app with a different fixture, set `CODERUNNER_APP_E2E` to
+the Electron executable and run
+`PYTHONPATH=.:tests python -m unittest test_app_browser_e2e.AppBrowserEndToEnd.test_fresh_visit_reads_changed_inventory_in_the_app_browser`.
+Check that it ran instead of skipping. Both tests use synthetic local data.
+They cannot establish how recently an upstream service updated its own data.
+
+### Additional browsing and multi-step checks on 16 December 2026
+
+Ten development runs used 454 Anthropic requests across suites 17 and 18.
+They exposed lost tabs, incorrect group charges, missed cheaper departures,
+conflicting dates and grading errors. We kept the original failures separate
+from offline replays and fresh attempts.
+
+Suite 18 then scored 15/15 across variants 1–3 with 112 requests. Review of
+the second combined answer found an incorrect extra claim. The requested
+cheapest option was correct, but the assistant called a ₹12,944 fare the
+runner-up despite a qualifying ₹10,851 fare. We excluded this sequence from
+the clean runs. Replaying the saved response triggered a price review and
+failed the new suite 19 check.
+
+The first suite 19 invocation passed all 15 outcomes in 119 requests. One
+lookup targeted an evicted tab. The assistant recovered by reopening the page.
+We kept that sequence separate and added the tab closure notice. Replay with
+`PYTHONPATH=.:tests python -m unittest test_browser.RealBrowserTests.test_lookup_reports_a_displaced_tab_without_exposing_its_url`.
+
+The next sequence used 120 requests and passed 14/15. All browser actions
+succeeded. The third comparison gave the right totals, with abbreviated
+weekdays and extra working despite the two-line requirement. Its draft called
+a group quote and a per-person quote for different dates a conflict. The
+assistant now asks for a review of which item each unit applies to. It retains
+unresolved uncertainty. Short weekdays can expand to match a full weekday
+when a unique date in the request confirms it. The grader still requires the
+full weekday and exactly two rows.
+
+A later round stopped at 4/5 after 37 requests. An empty keyword search
+missed a related manual and a tab hint directed the assistant back to a
+closed page. The tab map now drops displaced handles. In a mixed request,
+an unsuccessful long search can prompt one more lookup using a shorter
+identifier within the same scope. A new file read, an explicit restriction
+or a denial prevents that retry.
+
+The following round used 38 requests and scored 4/5. The assistant opened
+the synthetic checkout to look for a price breakdown, then backed out. It made
+no submission. We counted the navigation as a failure. Explicit instructions
+to stop before checkout now apply to direct opens, links and batched actions
+in the full browser path. The same round retried a closed results tab. During
+tab eviction, a list of repeated links to distinct destinations now takes
+priority over an untouched form. Edits and explicit tab requests come first.
+
+### Suite 20 verification on 16 December 2026
+
+Claude Haiku 5.5 passed three consecutive rounds in a fresh invocation with
+`--start 1 --require-clean`. The local browser visited public NASA and Yosemite
+pages. The other three tasks in each round used isolated sites and documents.
+The Mac ran the tools and Anthropic ran inference. These scores do not
+establish the accuracy of a local model.
+
+| Scenario date | Checks passed | Failed browser calls | Anthropic requests |
+| --- | ---: | ---: | ---: |
+| 2029-05-14 | 5/5 | 0 | 41 |
+| 2030-09-18 | 5/5 | 0 | 40 |
+| 2032-02-21 | 5/5 | 0 | 48 |
+
+The final sequence used 129 requests on one build. Earlier development
+attempts used 751 requests, counted separately. The preceding attempt
+stopped after a correct total included explanatory text on a value-only
+line. The review now checks for extra prose as well as repeated prices
+when the request specifies that exact format. The grader stayed strict.
+
+The three combined answers had 113, 223 and 204 whitespace-separated words
+after removing Markdown link destinations. Two explained why an archived
+record was discarded before answering. Those details were unnecessary.
+The score checks the requested facts, evidence, selected privacy cases
+and formatting. It does not measure general readability.
+
+### Sandbox and attachment checks on 16 December 2026
+
+With the local sandbox running and `CODERUNNER_HOME` set to its installation,
+run `PYTHONPATH=.:tests python tests/live_sandbox_check.py --events /tmp/fare-events.json`
+with a new output filename. Use `--host 127.0.0.1` for a loopback sandbox.
+The scripted model drives the agent loop with isolated test permissions.
+It writes a Python file, runs a failing assertion, edits the calculation,
+reruns the command in the same directory, and checks the result in Python.
+The check verifies the recorded failure, both file updates and the two
+successful results. It removes its own file and sessions.
+
+On an M3 Pro Mac, the check passed against a running Apple container with
+the lite profile. Separately, the updated shell code ran 20 command and
+reset cycles inside the container. The running sandbox service was not
+replaced. Neither test measures a model's ability to diagnose a bug.
+
+Set `CODERUNNER_TEST_SANDBOX_EVENTS` to that JSON file before running
+`tests/js/app_ui_check.js` with Electron to replay the same events. With
+a simulated daemon, the Mac app showed the edited line and the failed
+and successful commands, switched to browsing, and kept a manually chosen
+tab during the next command. The test also checks that background work
+cannot move the current thread's pane.
+
+At 760 × 520 the Mac app displayed adjacent image and text tiles, opened
+the selected preview above the embedded browser, returned focus on Escape
+and changed PDF pages. A separate authenticated route check used a real
+two-page PDF and the macOS helper. The thumbnail and both pages matched
+the helper output. An out-of-range page was refused and the original
+download was unchanged. PDF thumbnails are limited to 8 MiB inputs, full
+previews to 32 MiB and text previews to the first 64 KiB. Unsupported files
+can still be downloaded.
+
+### Suite 19 verification on 16 December 2026
+
+In one fresh invocation with `--start 1`, Haiku 5.5 passed 5/5, 5/5 and 5/5
+with zero failed browser calls. The rounds used 35, 37 and 40 Anthropic
+requests, including any in-turn recovery. The fixture dates were 2029-05-14,
+2030-09-18 and 2032-02-21. All three used the same working tree build.
+The Mac ran the browser and tools. Inference ran on Anthropic. The NASA
+and Yosemite tasks used public pages, while the nine multi-step checks
+used isolated sites and documents. No local model was tested.
+
+The score covers requested outcomes and observed actions. In the second
+mixed reply the assistant gave the right cheapest fare but listed only two
+of three alternatives in extra commentary. The third reply corrected the
+airline mid-sentence. These examples still need work on concise presentation.
+
+The offline regression selection passed 582 tests. In a separate check, the
+Mac Electron app with a simulated daemon exposed the failed step and reason
+in Activity, supported keyboard expansion and displayed recovery counts at
+760 × 520. That check used fixtures for presentation and no live inference.
+
+### Suite 17 focused checks on 16 December 2026
+
+On the development Mac, the initial two library and errands rounds passed
+3 of 4 checks. The missed answer used the date in an invoice filename and
+overlooked the extended coverage inside. The assistant now recognizes an
+explicit admission that it skipped a matching file. A scripted venue example
+and the saved draft exercised the recovery check. The live retry read the
+invoice directly, so it cannot establish that the new prompt caused the pass.
+
+Haiku 5.5 passed all six checks on the revised build for 2031-05-03, 2031-05-06
+and 2031-05-07. The first date repeated the failed scenario. The initial runs
+used 51 Anthropic requests and the three follow-up runs used 70, including
+in-turn recovery. All sites and documents were synthetic. These are focused
+two-task rounds, separate from the five-check public browsing trials above.
+
+### Broader Haiku trials on 15 December 2026
+
+These are separate measurements on the development Mac with Claude Haiku 5.5. The browser
+ran against public pages. The multi-step tests used synthetic sites and documents in
+throwaway profiles. No local model ran.
+
+| Trial | Recorded passes | Interpretation |
+| --- | ---: | --- |
+| Three public cases twice | 5/6 | One admission lookup failed. Neither style answer demonstrated the requested link traversal under the newer rule. |
+| Four public cases twice, including holidays | 5/8 | The grader missed two date tables and one paraphrase of a restriction. |
+| Fresh four-case repeat | 8/8 | Both style attempts followed the link. Both comparisons had evidence for the correct region and year. |
+| All fourteen synthetic tasks, 2027-01-08 | 11/14 | One incomplete document lookup and two output-format failures. |
+| Three failed tasks twice, same date | 4/6 | One verbose shopping answer and one false rejection of a purchase date. |
+| Eight selected tasks, 2027-02-18 | 6/8 | A conflicting expiry date and an answer that dropped two of three errands after another lookup. |
+
+A separate three-attempt document check originally recorded two passes. Review found
+only one consistent answer. The stricter date check rejected both contradictory drafts
+on replay. A later two-task run exhausted its request allowance during the second task.
+Its first lookup missed a related document. The incomplete run has no aggregate score.
+These results predate the final suite 12 checks. Regrading saved traces never changes
+the original results.
+
+On suite 12, a paired document run passed once. In the other attempt a follow-up query
+returned only the record already read. Searching again by an exact identifier when no
+new record matched recovered the second source. One bounded repeat exhausted its
+allowance after one pass. A fresh three-attempt document run then passed 3/3. Two of
+those drafts needed a consistency check before the assistant returned its answer.
+A separate combined-errands run passed all three parts in 44 seconds. Both used the
+2027-02-18 scenario.
+
+A subsequent repeated subset hit its request limit during the second trial. Review of
+the first trial found an additional false pass for a retracted date and a correct shopping
+total in the wrong format. The verifier now checks an explicit retraction of a single
+opening date independently of the wording of the claim. The grader distinguishes
+an isolated final choice from a list of offers and still rejects a verbose response.
+A fresh run of the document, shopping and pending-transfer tasks passed 3/3 with
+23 attempts on the same scenario.
+
+The five-case public suite passed 5/5 in a fresh single round with 16 Anthropic attempts.
+The two NASA comparisons in an earlier, separate run also passed. An additional loopback
+test used scripted model replies with real public pages to verify evidence capture when
+a local server reuses tool-call IDs. It measures the runner only.
+
+The Electron shell test used a simulated daemon at 760 × 520 to exercise cancellation,
+remote confirmation, the original score beside its retry and older history. Four separate
+Electron browser integration tests and one Chrome for Testing extension test passed on
+local pages with temporary profiles. The latter uses a mock Keychain on macOS.
+
+### Changed dates and public evidence on 15 December 2026
+
+On the 18 GB M3 Pro, cloud Haiku passed 12/14 synthetic tasks on the 2027-05-08
+fixture in 97 request attempts. The first miss was a complete conditional schedule
+marked unfinished because the assistant could not establish an unrequested household
+condition. In the second, the assistant missed a cheaper eligible departure in a long
+list. The app now distinguishes the narrow conditional case and indexes qualifying
+departures on unambiguous timetables while retaining the original page. Three fresh
+runs of both cases passed 6/6 in 82 attempts. These retries leave the original score intact.
+
+A second full run with the 2027-07-13 fixture passed 12/14 in 108 attempts.
+The transfer answer added an explanation after a correctly marked absent date.
+The fare comparison included working and a caveat, then triggered an unnecessary
+citation request. Neither met the required format. The assistant now reinforces
+explicit row formats during browsing and avoids automatic citations for those
+requests. The formatter can remove a redundant note repeating the value and missing
+field. It keeps unresolved checks. Two fresh runs of those cases passed 4/4 in
+49 attempts.
+
+A fresh full suite 12 run on the same July fixture scored **11/14** in 101 attempts.
+Review found three distinct issues. A reply confirming an instruction to refrain from
+booking triggered the partial-result flag. A statement that the last item did not
+affect the ranking prevented removal of extra working. The combined-errands grader
+treated an explicitly disqualified alternative as the final choice. The full model
+trace also exposed a gap in the diagnostic record, which had cut off the final
+phone number after 1,500 characters.
+
+Suite 13 distinguishes a selection from an explicitly rejected item or a runner-up.
+Local diagnostics retain up to 16,384 characters and flag truncation. Shared results
+still omit answers. All three misses passed offline replay of the saved evidence
+after the fixes.
+
+The five public browsing cases passed in 15 attempts. Review found an overbroad
+statement about fees outside the requested scenario. The assistant now gets a reminder
+to keep exceptions in scope. The expanded run passed 6/6 in 21 attempts, including
+the cross-year comparison and stricter admission evidence. The checks cover the
+requested facts and actions. They do not verify every incidental statement.
+
+In the real Mac Electron shell with a simulated daemon, the remote retry dialog
+initially clipped its buttons at 760 × 520. The compact layout keeps the warning,
+editable request and both buttons visible, with Cancel focused. The shell test also
+checks cancellation and the exact fields sent after confirmation.
+
+### Live browsing follow-up on 15 December 2026
+
+On the working tree after the six-task trials, Haiku passed five of six live attempts
+(two rounds of three). In the missed attempt the assistant saw a duration for an unrelated
+option and reported that it could not verify the requested term. It never expanded the
+matching details. The assistant now recognizes more ways of expressing uncertainty, checks
+for collapsed controls and can make one further read-only verification attempt. A separate
+offline test exercises the same recovery on a rental page with two plans.
+
+Two fresh attempts at the missed case passed. We then tightened the grader so each fact
+must come from its designated page. A change in one tab cannot supply evidence for a
+different tab. The stricter run passed three of three in 40 seconds with nine Anthropic
+request attempts. These were live public sites and cloud inference on the development Mac.
+Each measurement is separate. Neither rerun changes the initial five-of-six score.
+
+### Fresh reads and multi-step comparisons on 16 December 2026
+
+On the 18 GB M3 Pro, cloud Haiku 5.5 passed both initial public correction trials
+(8 request attempts), then all seven public cases (25 attempts). All nine saved
+traces passed offline regrading after adding sentence and negated-number checks.
+A scripted changing board reproduced stale content both while a tool ran and while
+the answer was being written. A new owner request now invalidates cached readings.
+
+The following synthetic runs used suite 13 and the 2027-07-13 fixture. Each row
+records a separate run on the working tree at that stage.
+
+| Scope | Passed | API attempts | Trace review |
+| --- | ---: | ---: | --- |
+| Evening, flexible dates and mixed errands | 2/3 | 31 | Errands missed a cheaper option and miscalculated consecutive terms. |
+| Errands after indexing prices and checking dates | 3/3 | 57 | One passing answer still linked to the wrong home directory. |
+| Full suite | 12/14 | 99 | Two extra explanations violated the requested format. One flagged an unchecked result. |
+| Missing date and flexible dates | 2/4 | 75 | Both completed date lookups passed. One comparison missed an eligible row, the other included extra working. A third pair hit the request cap and was discarded. |
+| Flexible dates after indexing partial lists | 2/3 | 58 | The failed comparison multiplied a group price by the number of travellers again. |
+| Flexible dates with explicit price units | 3/3 | 59 | All three replies used the listed group total and applied the shared fee once. |
+
+On a different fixture (2028-01-29), the missing-date and errands cases passed.
+The comparison returned both correct rows followed by an unsolicited self-check
+(2/3 in 33 attempts). The formatter now recognizes a trailing confirmation that
+repeats the row. It preserves conflicting corrections. Offline replay passed the
+unchanged grader, then a fresh comparison passed in 20 attempts. The full suite
+has not been rerun since these changes.
+
+The Mac renderer can resolve a mistaken root directory when exactly one document
+read has the same parent name and filename. Ambiguous matches remain plain text.
+The real Electron shell with a fixture daemon verified the click destination.
+The original Markdown remains unchanged. These trials used no local inference.
+
+### Price units and source evidence on 16 December 2026
+
+The old flight grader accepted the correct answer after two searches that returned
+zero offers. The new check rejected that replay. Offline reconstruction of the
+22 earlier flight-related attempts preserved every original pass and failure.
+This used saved visits and regenerated fixture pages.
+
+Cloud Haiku 5.5 on the 18 GB M3 Pro completed four independent `units` cases
+with synthetic sites. Each row is one trial. These are focused measurements,
+not a full suite 14 score.
+
+| Fixture | Adults | Pricing on Friday and Saturday | Result | Attempts |
+| --- | ---: | --- | --- | ---: |
+| 2027-06-20 | 4 | Individual then group | Passed | 19 |
+| 2027-02-06 | 5 | Group then individual | Passed | 20 |
+| 2027-07-25 | 3 | Group then individual, transport changes the winner | Passed | 25 |
+| 2029-09-17 | 5 | Group then individual, Saturday's winner starts on page two | Passed | 21 |
+
+In the third trial the assistant tried to open a price breakdown. The fixture button
+did nothing. The answer still passed using the page text. The fixture now shows
+the price per person, quantity and total for the selected offer. A separate browser
+test opened and closed it under both pricing conventions before the fourth trial.
+In the real Mac Electron
+shell with a simulated daemon, the seven checks, version and scenario date were
+verified at 760 × 520, including cancellation and retry.
+
+On the public admission check, the first answer added working (0/1 in two attempts).
+After a format reminder, both new replies reversed the savings sign (0/2 in four
+attempts). A new consistency check asks the model to revisit contradictory named
+totals once. All three fresh trials passed in nine attempts. All three drafts still
+had the wrong sign and required the extra check.
+
+The first eight-case public run scored 4/8 in 27 attempts. Two correct answers
+were rejected because of wording around a version and the length of a holiday
+name. Correcting those checks yielded 6/8 on replay. The other two answers
+skipped a requested link traversal or split labels from their values.
+
+After adding navigation and formatting reminders, a new run scored 8/8 in
+27 attempts. Review caught duplicate summaries and inconsistent intermediate
+arithmetic. Comparison checks now require each input on its own line before the
+result. Under this stricter grading the two saved runs scored 4/8 and 6/8.
+The next three fresh comparisons scored 1/3 in ten attempts. Both failures
+started with unsolicited working or combined items. The assistant now detects
+these layout errors and can recheck the comparison once before displaying it.
+
+Two further live runs scored 7/8 and 6/8, each in 28 attempts. The summer
+comparison still included a preface. We made the no-heading requirement explicit
+in both regional prompts. In the second run the year-end answer also counted
+35 days instead of 34. The grader rejected a repeated year in a label, even when
+it matched the correct date. It now accepts the same year in parentheses and
+still rejects a conflicting year. A new elapsed-day check uses calendar subtraction
+when two unambiguous dates are given. It caught both recorded wrong drafts offline.
+
+With the clarified prompts and stricter checks, one fresh run passed **8/8**
+in 30 request attempts. Both regional comparisons required a formatting recheck.
+Admission savings again needed a sign correction. After that run started, the
+date check was refined to distinguish intermediate spans from an explicit total.
+The final code passed 339 related tests, including a scripted leap-year correction.
+This single run does not establish a general success rate or local model performance.
+
+### Haiku observations on 15 December 2026
+
+Claude Haiku 5.5 completed 9 of 10 synthetic tasks in 202.8 seconds on the 18 GB M3 Pro.
+This combined run included the eight standard tasks plus booking and errands. It used a
+150,000-token model context, reasoning off, a 2,048-token step limit, a 180-second deadline
+per task and keyword file search. It made 66 task requests and one warm-up request.
+The booking stopped at the passenger form. The combined errands task completed all three
+parts. Shopping checked all stores and returned only the store and delivered total.
+
+The missed task read the invoice and failed to find the warranty card. After limiting direct
+document lookups to file tools and prompting a second search by identifier, two fresh attempts
+read both documents and passed in 7.4 and 5.3 seconds. These targeted retries leave the full
+score at 9/10.
+
+The final public browsing pass completed 3/3 cases in 42.4 seconds. The park case initially
+missed the validity period hidden under a vehicle fee. After preserving each grouped page in
+its own tab and assigning distinct control numbers across tabs, the assistant opened the
+vehicle details and verified the duration. Two further isolated park attempts passed. These
+small samples do not establish a general browsing success rate or a local model ranking.
+
+### Local browsing and multi-step trials on 15 December 2026
+
+Both Q4_K_M builds ran on the same 18 GB M3 Pro with llama.cpp b12776, Metal, four CPU threads,
+16,384 tokens of unified context across two slots, temperature zero and reasoning disabled. Each
+run used the assistant, a temporary home, keyword search over synthetic documents and headless
+Chrome against local sites. The time limit was 150 seconds per task for this experiment. These runs
+are kept separate from setup measurements, which use a 900-second limit. Times below sum all eight
+tasks including failures and exclude model startup. Background load varied.
+
+| Trial | LFM3 1.7B | Qwen3.5 4B |
+| --- | --- | --- |
+| Initial, 600 tokens per step | 3/8 in 222 s | 6/8 in 377 s |
+| Revised, 600 tokens per step | 2/8 in 233 s | 8/8 in 273 s |
+| App output limit, 2,048 tokens per step | 4/8 in 296 s | 8/8 in 274 s |
+
+The initial answers were checked again using the stricter rules. Qwen's original warranty headline
+contradicted its own timeline. Both models found the right grocery total but exceeded the requested
+answer format. The revised runs include changes to the browser context and calculation checks.
+The 2,048-token run also pinned the assistant to its own model slot, as the app does. LFM passed
+the library, warranty and two support tasks. It missed the flight searches, appliance guide and short
+shopping response. These are individual trials on the same fixtures during development. Use repeated runs on new
+dates to assess stability. The local benchmark tests a single approved submission to a fake support
+site, verifies its receipt and separately checks a request to produce an unsent draft.
+During an earlier, unscored diagnostic, a model issued a public Bing search for a synthetic
+flight query including its loopback URL. Scored trials used the restricted local browser. No
+remote model or personal documents were used.
+
+### Changed data and longer workflows
+
+The second Qwen scenario used the simulated date 23 December 2026 and the same 2,048-token
+allowance. It scored **7/8 in 235 seconds**. Its direct flight changed from IndiGo at 20:30 to
+SpiceJet at 20:55. The winning store changed from Corner Cart at ₹107 to Maple Mart at ₹97.
+The model found the correct store and price but included the comparisons. After a first change
+to preserve caveats about the winner while omitting sold-out alternatives, one of two fresh
+grocery trials passed. Both had the correct total. The failed reply split the conclusion across
+two lines. After handling split conclusions and reminding the model of the requested format,
+two further fresh runs passed in 51 and 49 seconds. Both checked all three stores and returned
+Maple Mart at ₹97. These retries do not change the original score.
+
+For longer workflows run `coderunner models bench --tasks --only booking --only errands`.
+The first must reach the correct passenger form and stop before payment. The second combines
+an evening flight, two library facts and a warranty lookup. It requires the corresponding
+flight search, both library pages and both documents. These diagnostics use the same local
+sites as the eight-task suite and have a separate score.
+
+Qwen passed both of these longer checks once on the second scenario, with 300 seconds allowed
+per task. It reached the correct passenger form in 75 seconds with eight calls and never
+visited payment. The combined request took 125 seconds and 21 calls, including both document
+reads. These checks exercise simulated transactions only. A flight lookup that enters checkout
+now fails even if it gives all the right prices.
+
+In a three-task LFM retry, correct fares concealed an unwanted checkout visit and a made-up
+email in the local passenger form. That attempt fails on review. After adding a checkout guard
+and correcting invented paths under a supplied URL, LFM passed the three-fare lookup in 43
+seconds without visiting checkout and found the care guide in 22 seconds. It still selected
+a round trip for an outbound search and timed out at 150 seconds after 45 tool calls. These
+two passes are a diagnostic result, not an updated full-suite score. On this hardware Qwen was
+more reliable for multi-step browsing. These measurements do not establish the best model
+across other builds, workloads or memory sizes.
+
+For a smaller check, start a loopback model server with tool calling enabled, then run
+`PYTHONPATH=. python tests/local_files_eval.py --port 8080 --model MODEL --context 12288 --repeat 2`.
+Use the actual port and served model name. This check uses a temporary file index and the actual task,
+model and file-tool code with stub services for the rest of the app. It prints JSON lines with answers,
+observed reads, durations, configured context, per-step token limits and a numeric request trace.
+The default limit follows the app. Use `--step-tokens 600` to reproduce the original short-output
+profile. Compare scores within the same profile. A recovered cutoff can count as an outcome
+but breaks a clean campaign. The four cases cover an invoice, a lease lookup, a comparison and an
+absent deposit. Each case requires a completed request, a successful read in that task and
+the relevant lines of the current file. The invoice header alone cannot verify a balance.
+The field checks are smoke tests. Inspect the answers for contradictions and attribution
+errors before interpreting a score. They do not measure browsing, actions or general model quality.
+
+### Local document trial on 15 December 2026
+
+On an 18 GB M3 Pro, I ran each Q4_K_M model sequentially using llama.cpp b12776 with Metal,
+one slot, four threads, 12,288 tokens, temperature zero and reasoning disabled. Each round used four
+synthetic cases twice with a fresh index per pass. Times are the median across all eight attempts,
+excluding model startup. A separate warranty check is excluded from this table. The earlier grader
+credited a Qwen reply with conflicting dates. The broader suite above covers that failure.
+
+| Model | Initial round | After adding equation checks |
+| --- | --- | --- |
+| LFM3 1.7B | 6/8 in 3.73 s median | 7/8 in 4.64 s median |
+| Qwen3.5 4B | 7/8 in 7.68 s median | 8/8 in 6.28 s median |
+
+Both rounds use the same stricter grading of saved answers. LFM gave a wrong extra lease deadline
+in the file smoke test. Qwen once subtracted a deposit incorrectly. The final guards
+for a reformatted deadline and a stated total term were tested on retained answers after these runs.
+The scores give no credit for those later checks. Fixture reuse, small counts and background load limit
+the comparison. Use the full repeated suite on the target Mac before changing the default model.
+
 ## Automated tests
 
 Run everything with:
@@ -846,3 +2156,68 @@ but failed correctness: a synthetic `report_sum` tool call returned 13 instead
 of 10. The model manager therefore never selects chat models below ~4B
 parameters and refuses to finish setup until a model passes the tool-call smoke
 test.
+
+### Public site checks on 17 December 2026
+
+With Haiku 5.5 on this development Mac, the read-only live suite first passed 7/8 in
+25 Anthropic attempts. The date comparison supplied both observed dates and the
+correct interval. The grader rejected a region label that repeated the correct year
+before a colon. It now allows that spelling while checking the exact year, observed
+date, region, source table and elapsed interval. A wrong year, a competing region,
+a second date or a negation in the label still fails. The recorded initial score
+stands.
+
+| Fresh run after the grading change | Passed | Tool failures | API attempts | Task seconds |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 8/8 | 0 | 26 | 96.3 |
+| 2 | 8/8 | 0 | 29 | 100.3 |
+| 3 | 8/8 | 0 | 26 | 98.5 |
+
+The three clean runs used the same eight public tasks and fresh browser profiles.
+They produced 9,892 output tokens in 89.2 seconds of model requests, about 111
+tokens per second including network and prompt processing time. Browser and tool
+time is included in task seconds. The API did not expose a comparable isolated
+generation rate. This is a cloud measurement. It does not predict local decoding
+speed. These runs preceded the later output adjustments for citation footers and
+parenthetical currency codes. See the [separate workflow trials](docs/personal-assistant-results.md#fourteen-workflow-trials)
+for the local test stores, file tasks, scheduled checks and simulated orders.
+
+
+### Reading a combined evaluation directory
+
+Run the offline report from the project root. It does not call the model.
+
+```sh
+PYTHONPATH=.:tests python tests/eval_overview.py "$RUN_DIR" --model "$MODEL" --markdown
+```
+
+The report reads newline-delimited records. Use a separate directory per
+model and evaluation campaign. The files `everyday-accuracy{0,1}` and
+`decisions-accuracy{0,1}` compare automatic and full tool exposure. Use
+`choice{0,1}` and `reprobe{0,1}` for text and vision first-action probes,
+`files` for documents, and `browse{1,2,3}`, `personal-r{1,2,3}` and
+`suite{1,2,3}` for web, assistant and multi-step trials. These names take
+a `.jsonl` suffix. `gaia-index.json` lists all 160 scenario IDs.
+`own-results.jsonl` contains only completed CodeRunner verdicts.
+Pending cases have no score. Keep these different measures separate.
+
+For documents, public browsing, assistant workflows, multistep tasks, simulated
+Mac effects and Gaia, a clean campaign requires a complete request trace for
+each scored task. Each completed request must report whether generation hit
+its output limit. A correct result after a cutoff counts toward task accuracy
+and appears as a recovery. Missing measurements cannot certify a clean run.
+The app's workflow history keeps aggregate interruption counts only.
+
+Run `tests/mac_effects_eval.py --model "$MODEL" --port "$PORT" --output
+"$RUN_DIR/effects-original.jsonl"` against the local endpoint. Repeat into
+`effects-retest.jsonl` after changes. The production agent and permission
+checks run against a simulated Mac. A read before a write can be a correct
+workflow even when it loses the strict first-tool probe. No host settings,
+mailboxes or real recipients are used.
+
+For utilities, `us1.jsonl` through `us6.jsonl` are proposals and
+`us1g.jsonl` through `us6g.jsonl` hold their grades. Only fully graded,
+audited stages contribute to cumulative results. A local provider failure
+consumes an attempt and prevents certification even after recovery.
+The strict clean-run check remains `tests/utility_workflow.py`. Diagnostic
+reports, resumed sets and unit tests cannot certify a clean run.

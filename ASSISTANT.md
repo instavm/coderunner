@@ -131,7 +131,18 @@ declares success. If a model fails the test, the next candidate is tried.
    The support site records each message it receives. Fares and grocery offers vary by date. Each result records whether each
    task passed, its time, model requests and tokens, keyed by machine profile
    (chip, memory, GPU), model build (file or tag and quantization) and
-   runtime version, in `assistant/models/tasks.json`. Speed per step alone
+   runtime version, in `assistant/models/tasks.json`. Use `--repeat 3` for three independent trials.
+   The browser in this suite is restricted to the local fixture origin. Public search, independent
+   web readers and unrelated tools are unavailable. Suite 10 checks observed navigation and document
+   reads as well as answer content. For groceries the report counts correct comparisons and concise
+   answers separately. Both are required to pass. Every attempt counts. The report groups runs by
+   task list, context size, reasoning mode, search backend, trial count, output limit, timeout and
+   fixture date, and uses median timings. Use `--fixture-date 2026-12-23` to replay the same synthetic
+   prices, account and dates later. Replays and subsets run with `--only` stay separate from ordinary
+   full runs and cannot nominate a winner. The app's longer checks also run with
+   `--only booking --only errands`. These test stopping before payment and answering a single
+   request about flights, the library and a warranty. Without an embedding model the benchmark uses
+   keyword search for the same documents. Speed per step alone
    misjudges models: on an M3 Pro, Qwen3.5-9B answers in 5 s against 15 s for
    Bonsai 2 27B, but needed twice the steps on the flight search and took
    longer overall. `coderunner models bench --tasks --candidates 2` measures
@@ -514,6 +525,33 @@ between one's step and the other's. A task that asks for you while another threa
 in the list, and the computer panel says "Another task needs you"; what is running is read from the list as
 well as from live events, so a window opened mid-task does not show the computer as idle.
 
+### Choosing tools for each request
+
+A clear writing, calculation, coding or website request starts with a smaller
+set of instructions and tools. CodeRunner makes that choice on the Mac without
+asking a model. It keeps the same set through related steps and can load the
+rest of the configured tools when the task needs them. Requests that combine
+different kinds of work, such as comparing a receipt with an online offer,
+start with the general set. The lighter prompts use the same approval checks.
+Files only and the restricted browser for small local models keep their own
+limits. These modes cannot use the tool loader to expand their access.
+
+For a result you can paste elsewhere, include the text and say what to return.
+For example, “Sort these names alphabetically. Mei, Ali, Jo. Return just the
+names separated by commas.” CodeRunner asks for the values without commentary.
+It can keep an explanation if the answer appears uncertain.
+
+When a request combines a document lookup with other work, CodeRunner can
+calculate dates from the terms in the document on your Mac. It uses the
+event named in the terms, such as a purchase or an activation. If a required
+date is missing, it should tell you what it still needs.
+
+During longer tasks the chat shows what happened most recently. Once a result
+is available, **Answer now** asks CodeRunner to finish with what it has found.
+**Stop** cancels the task. You can also send a correction in the same chat.
+
+### Model context and parallel tasks
+
 The slots share the model's context (32K tokens), so they are kept small. The warm-up at start reads the
 instructions once in the first slot and keeps that reading in a file (`run/slots/instructions-<model>.bin`, about
 370 MB for Qwen3.5 9B); every task's slot is put back to it when the task starts and when it ends, about 0.1 s each,
@@ -648,6 +686,32 @@ formats (setup installs it with Homebrew when missing).
 
 ## Connectors (macOS)
 
+The model chooses among the actions CodeRunner offers for this request.
+The Mac runs fixed connector scripts with separate arguments. The model
+can supply a note title or volume level, for example. It cannot supply
+script source to run on your Mac. Code execution stays in the sandbox.
+Enabling a connector does not override file permissions or action approvals.
+
+On-device text recognition is on by default. The model can choose
+`file_read` for printed text in shared or attached pictures using macOS
+Vision. A model with image support can also
+choose `file_view` to inspect the picture. A text-only model sees the reading
+option without the unavailable viewer. Recognized text can contain mistakes.
+If you choose a remote model, tool results including recognized text can be
+sent to that provider even though recognition happened on your Mac.
+
+Turning off **OCR scanned PDFs and screenshots** stops new recognition
+when reading PDFs, including password-protected files and text copies made
+when unlocking a PDF for the sandbox fails. Embedded text remains readable.
+A page number alone does not count as reading a document. Turning OCR off
+does not erase previously indexed text or revoke access to a shared file.
+
+CodeRunner uses the embedded text of short digital PDFs without running
+recognition over it again. Scans with a small footer still get checked.
+Repeated reads can reuse extracted text in memory for up to 16 entries
+and one million characters in total. Changes to the file or scan mode
+invalidate a match. Supplying a PDF password bypasses this cache.
+
 `coderunner connectors enable <calendar|reminders|notes|mail|contacts>`, then
 `coderunner connectors test <name>` from Terminal to grant the Automation
 permission. Reads: calendar events, reminders, note search and read, recent
@@ -763,8 +827,10 @@ terminal by describing what you want. `coderunner files sources add mail`
 owner's apps as entries beside the files, each with an address instead of a
 path: `mail://inbox/4120`, `message://12/2026-11-02` (one conversation, one
 day), `note://...`, `event://...`. Mail, Notes and Calendar are read through
-the connectors (JavaScript for Automation; the connector must be enabled),
-Messages through its database (`~/Library/Messages/chat.db`, which needs
+JavaScript for Automation. Adding an app in Files & Search or through the CLI
+grants search access (`files.search_only`) without enabling its action tools.
+Older selections that lack this grant still require the matching connector.
+Messages is read through its database (`~/Library/Messages/chat.db`, which needs
 Full Disk Access for the process that runs the daemon). Mail is read from
 the inbox and sent mailboxes (`files.mail_mailboxes`), Calendar a year back
 and ahead (`files.calendar_days`); the apps are listed again every
@@ -777,7 +843,9 @@ What these entries hold is the owner's private data and third-party text:
 a task that searches or reads them counts as holding that source (mail,
 messages, notes, calendar) and as having read untrusted content, so the
 leak rule above applies before anything leaves the Mac, and a read is
-checked as the connector's own reads are (disabled connector: refused).
+checked against the current search permissions. Turning off an action connector
+leaves a separate search grant in place. Remove the app from Files & Search
+to revoke search access.
 `coderunner files sources remove mail` forgets the entries.
 
 The assistant finds files with `files_search`, then uses them with `file_read`,
@@ -832,6 +900,18 @@ policy.
 
 ## The app
 
+**Files only** uses a compact local prompt and a tool registry containing only `files_search` and
+`file_read`. It omits recalled memories and site recipes. The assistant can still see previous messages
+in the thread. Only successful reads returning text count toward coverage of explicitly selected paths.
+The app may request a missing read once. If a selected source still has no evidence, the answer is
+marked incomplete. This check verifies access to text, not the truth of every interpretation.
+
+On local models with at most 16,384 tokens of context, direct document questions such as “Check my
+receipts. What did I pay?” can use the same compact reader automatically. Requests that include a website
+or an action generally use the full assistant. The Mac task limit accounts for both memory and shared
+context space. A manual `agent.parallel_tasks` setting takes precedence.
+
+
 `app/` is a desktop shell (Electron, macOS and Linux) around the page the daemon serves at `/app/`: tasks,
 approvals, and the sandbox computer's screen to watch or take over (`coderunner browser computer` gives the
 sandbox that screen).
@@ -862,8 +942,11 @@ closed as soon as the browser reports it. A browser call that fails is followed 
 new tab still does not answer, by starting Chrome again (the sandbox's own through the daemon); a step that
 only reads (open, read, find, list, look) is then done again and the model sees only its result, while a click
 or typed text is not repeated: the model is told the page was reopened and to look again. No message to the
-model names a protocol method or a timeout. The assistant's own tabs are capped at four, the oldest closed as
-new ones open, and a finished task keeps only the page it ended on: after forty tasks the sandbox's Chrome had
+model names a protocol method or a timeout. Each task normally keeps up to three tabs open.
+An edited form or a page needed for a pending action takes priority. When the tab limit closes
+a page, CodeRunner can still find an exact phrase in text it already read during this request.
+It labels that excerpt as an earlier reading. Actions and fresh checks require a live page.
+A finished task keeps only the page it ended on. In an earlier test, after forty tasks the sandbox's Chrome had
 fourteen pages in a 2 GB machine, the kernel killed one, and no page would open until Chrome was restarted by
 hand. While the daemon itself is away (a restart, sleep) the app keeps what is on screen, says "Reconnecting…",
 tries again quietly and picks everything up when it is back; the desktop app starts a daemon that died, unless
@@ -980,8 +1063,9 @@ left alone.
 The assistant is built to run on local models. As a setting, its model can instead be Claude on Anthropic's
 API, with a key of your own. **It is not private**: each request sends the conversation, the text of the pages
 the assistant reads and the contents of files it opens to Anthropic. The app says so where it is turned on,
-and for as long as it is on: the sidebar reads the model's name, "Anthropic" and "Not private" where it reads
-"Local · <model>" otherwise, and the Models panel carries the warning with the way back.
+and the app identifies the destination while it is active. The composer, quick ask and menu bar
+distinguish the Claude API, hosted OpenAI API and custom model servers. The Privacy & Safety panel
+summarizes current access. Task details shows recorded actions and may omit background requests.
 
 ```bash
 coderunner claude on --key-file ~/anthropic-key    # or without --key-file: the key is asked for, unseen
@@ -1015,15 +1099,35 @@ off at its limit, a rejected key, a rate limit or a network failure is said in t
 `GET /api/remote` says how it stands; `POST /api/remote` takes `{"action": "on", "key": ...}` (or `"key_file"`)
 or `{"action": "off"}`.
 
-### One task on Claude, when the local model did not get there
+### Sending an interactive request
 
-When an answer from the local model says the task was not done ("I couldn't find…", "unfinished", the steps
-ran out, the model stopped answering), the thread shows **Try with Claude** under it, with "Sends this task to
-Anthropic. Not private." beside it. Pressed, the same request runs once more in the same thread on Claude
-(Haiku 5.5, or the model chosen for remote mode), labelled "On Claude Haiku 5.5 · not private"; remote mode
-itself stays off and the next task is local again. Claude sees the thread so far, the local model's attempt
-included. Without a kept key the key is asked for in place and only kept (`POST /api/remote
-{"action": "key", "key": ...}`); nothing restarts. Only the thread's latest answer carries the button.
+Local text recognition needs no additional approval. When the destination
+is remote, the app asks before forwarding a message and its context. That
+consent covers tool results for the task. A new message requires a new
+decision. Cancelling keeps the draft in the composer. A change of destination
+while a task waits or restarts stops it before the new model receives it.
+
+Clients of `POST /api/tasks` and `POST /api/chat` should handle a 409 with
+`destination` and `remote_review` by explaining what may be shared and asking
+the user. Only after consent, repeat the same request with that
+`remote_review` value and `confirm_remote: true`. The CLI requires an
+interactive terminal for remote chat. Scheduled tasks, follow-ups and
+incoming chat messages use the standard approval flow before sharing
+context with a remote model. An existing grant must match the same source
+and model destination. Local requests do not need this approval.
+
+### A one-time remote retry
+
+After a failed or partial local task, the app offers another local attempt first. **Review remote retry**
+appears when a remote destination is configured. It lists saved servers and Claude models with a saved
+key. OpenAI requires a profile key. A personal server can be configured without one.
+
+Review the destination, remove any sensitive details and choose **Send once** to start a new thread.
+The app sends the edited task without carrying over the previous conversation, attachments, personal
+profile or recalled memories. The remote model receives the system prompt and can receive file contents,
+web pages and tool results while it works. Normal tool permissions still apply. API costs may apply.
+A retry leaves the default model unchanged. A removed or changed destination fails closed, including
+after queueing or a restart. Files only tasks have no remote retry button.
 
 ### Your own model server
 
@@ -1041,7 +1145,6 @@ drives the browser itself, as Claude does in remote mode (no screenshot driver i
 voice stay local. Its key, if it has one, is kept in `assistant/server-key`, readable only by you. Its context
 and slots are read from llama.cpp's `/props`: each task keeps to its share, and as many tasks run at once as
 it has slots. The Models panel names the model and says where requests go; "Use the local model" switches back.
-Try with Claude is still offered under an answer that says the task was not done.
 
 A small file that holds a credential (an API key, a token, a private key: told by its contents, whatever it
 is named) is never read by the file tools and its contents are never indexed.
