@@ -51,6 +51,21 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.startswith("Error:"), result)
             click.assert_not_called()
 
+    def test_group_checks_nested_browser_targets_before_other_actions(self):
+        first = tool_call("run_python", {"code": "print(1)"}, "first")["tool_calls"]
+
+        def check(ref):
+            batch = {"steps": [{"action": "click", "ref": ref}]}
+            return self.registry.corrections(first + tool_call("browser_batch", batch, "second")["tool_calls"])
+
+        for ref in (1.0, 10_000_000_000):
+            errors = check(ref)
+            self.assertEqual(len(errors), 2)
+            self.assertIn("No calls ran", errors[0]["content"])
+            self.assertIn("ref", errors[1]["content"])
+        for ref in (1, "[4]", [8], 9_999_999_999):
+            self.assertEqual(check(ref), [])
+
     async def test_correcting_arguments_runs_the_group_once(self):
         def group(stop):
             reply = tool_call("run_python", {"code": "print(1)"}, "write")

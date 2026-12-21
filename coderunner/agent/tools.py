@@ -134,6 +134,11 @@ def document_ref(ref: str) -> str:
 _REF_TOOLS = {"browser_click", "browser_type", "browser_select"}
 
 
+def _valid_ref(ref: Any) -> bool:
+    # JSON Schema also accepts integral floats, which cannot identify a browser target.
+    return type(ref) is int and 1 <= ref <= 9_999_999_999
+
+
 def browser_arguments(name, raw):
     """Map an exact visible [N] to N before all policy, duplicate and target checks."""
     if name not in _REF_TOOLS and name != "browser_batch":
@@ -251,8 +256,7 @@ class ToolRegistry:
         if not isinstance(args, dict):
             return "Error: arguments must be a JSON object."
         args = browser_arguments(name, dict(args))
-        if name in _REF_TOOLS and "ref" in args and (
-                type(args["ref"]) is not int or not 1 <= args["ref"] <= 9999999999):
+        if name in _REF_TOOLS and "ref" in args and not _valid_ref(args["ref"]):
             return "Error: use one positive numeric ref from the current page. No action was taken."
         say = args.pop("say", "")
         if not isinstance(say, str):
@@ -275,7 +279,7 @@ class ToolRegistry:
         if name == "browser_batch":
             for i, step in enumerate(args["steps"], 1):
                 action = step["action"]
-                if action != "press" and step.get("ref", 0) <= 0:
+                if action != "press" and not _valid_ref(step.get("ref")):
                     return f"Error: step {i} needs a positive ref. No steps were taken."
                 if action in ("type", "select") and not ("text" in step or "option" in step):
                     return f"Error: step {i} needs text or option. No steps were taken."
