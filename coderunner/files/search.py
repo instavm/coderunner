@@ -350,8 +350,12 @@ class Searcher:
                 if path not in chosen:
                     ranked.append(path)
                     chosen[path] = chunk
-        ranked, copies, versions = await asyncio.to_thread(self._collapse, ranked, files, chosen, limit)
-        return self._results(ranked, chosen, files, words, copies, versions)
+        ranked, copies, versions, markers = await asyncio.to_thread(self._collapse, ranked, files, chosen, limit, query)
+        results = self._results(ranked, chosen, files, words, copies, versions)
+        for item in results:
+            if item["path"] in markers:
+                item["status_marker"] = markers[item["path"]]
+        return results
 
     def keywords(self, query: str, kind: str | None = None, limit: int = 8) -> list[dict]:
         """An instant answer for each keystroke, from the word index alone, before the question's meaning is known:
@@ -661,7 +665,37 @@ class Searcher:
 
     # ---- copies and versions -------------------------------------------------------------
 
-    def _collapse(self, ranked: list[str], files: dict, chosen: dict[str, int], limit: int):
+    def _order_versions(self, paths: list[str], files: dict, query: str, limit: int) -> dict[str, str]:
+        """Compare status within same-name hits, even when the match was filename-only."""
+        groups = {}
+        for i, path in enumerate(paths[:limit]):
+            kind = files.get(path, {}).get("kind")
+            if os.path.isabs(path) and kind and kind != "folder" and not is_code(path):
+                groups.setdefault((kind, os.path.basename(path)), []).append(i)
+        twins = [indices for indices in groups.values() if len(indices) > 1]
+        if not twins:
+            return {}
+        # Read just the indexed header. Never open another file or infer validity from a folder name.
+        headers = self._rows(
+            "SELECT path, substr(text, 1, 96) AS header FROM file_chunks "
+            "WHERE modality='text' AND loc=1 AND path IN ({})",
+            [paths[i] for indices in twins for i in indices])
+        markers = {}
+        for row in headers:
+            match = re.match(r"^\s*(?:status:[ \t]*)?(void(?:ed)?|superseded|withdrawn|cancelled|canceled)"
+                             r"(?=[ \t]*(?:[•:–—-]|\r?\n|$))", row["header"] or "", re.I)
+            if match:
+                markers[row["path"]] = match[1].upper()
+        if markers and not re.search(r"\b(?:archive[ds]?|history|historical|previous|old|void(?:ed)?|"
+                                     r"superseded|withdrawn|cancelled|canceled)\b", query, re.I):
+            # Keep every unrelated result in its original slot and preserve ties.
+            for indices in twins:
+                ordered = sorted((paths[i] for i in indices), key=markers.__contains__)
+                for i, path in zip(indices, ordered):
+                    paths[i] = path
+        return markers
+
+    def _collapse(self, ranked: list[str], files: dict, chosen: dict[str, int], limit: int, query: str):
         """Copies count once, the best-ranked standing for the others: exact copies ("file (1).pdf", a second
         checkout of a repository), and a document saved or exported twice and changed since, found by the same
         passage, and a folder of the same name holding the same files. Shown once, the others under "copies" and
@@ -672,6 +706,7 @@ class Searcher:
         sizes: dict[int, list[str]] = {}
         named: dict[str, list[str]] = {}
         considered = ranked[:limit * 4]
+        markers = self._order_versions(ranked, files, query, len(considered))
         passages = {r["id"]: (r["part"], r["text"]) for r in self._rows(
             "SELECT id, part, text FROM file_chunks WHERE id IN ({})", [chosen[p] for p in considered if chosen.get(p, -1) >= 0])}
 
@@ -682,7 +717,8 @@ class Searcher:
             x, y = passages.get(chosen.get(a, -1)), passages.get(chosen.get(b, -1))
             # A filename and its parent are generated metadata. Unrelated
             # records can share both while disagreeing on every fact.
-            return bool(x and y and x[1] and not x[0].startswith("name") and x == y)
+            return bool(x and y and x[1] and not x[0].startswith("name") and x == y
+                        and markers.get(a) == markers.get(b))
 
         for path in ranked:
             row = files.get(path)
@@ -709,7 +745,7 @@ class Searcher:
                 kept.append(path)
                 sizes.setdefault(size, []).append(path)
                 named.setdefault(key(path), []).append(path)
-        return kept, copies, versions
+        return kept, copies, versions, markers
 
     def _same_folder(self, a: str, b: str) -> bool:
         """Two folders of one name holding as many files under them, and the same names directly in them."""
