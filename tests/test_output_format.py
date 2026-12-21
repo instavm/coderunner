@@ -15,7 +15,9 @@ class FormatTests(unittest.TestCase):
     def test_format_each_as_applies_to_each_requested_row(self):
         request = ("Compare the cheapest routes. Reply with exactly two lines, no explanation. "
                    "Format each as Day | Train number | £total.")
-        self.assertEqual(fmt.fields(request), ("Day", "Train number", "£total"))
+        for phrase in ("Format each as", "Format each as:", "Format as", "Format as:\n"):
+            self.assertEqual(fmt.fields(request.replace("Format each as", phrase)),
+                             ("Day", "Train number", "£total"), phrase)
         self.assertEqual(fmt.requested(request, []), request)
         guidance = fmt.guidance(request)
         self.assertIn("3 values", guidance)

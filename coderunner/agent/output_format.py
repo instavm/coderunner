@@ -20,7 +20,7 @@ _SCOPE = re.compile(r"\b(?:create|set up|schedule|set) (?:a |an |the )?(?:recurr
                     r"(?:routine|watch|reminder|alert|schedule)\b", re.I)
 _FIELD_LIST = re.compile(
     r"\b(?:(?:return|give|show|respond|reply|answer|output)(?: me)?(?: with)? (?:only|just)|"
-    r"just (?:give|return|reply|output|show)(?: me)?|format (?:each )?as)\s+"
+    r"just (?:give|return|reply|output|show)(?: me)?|format (?:each )?as:?)\s+"
     r"(?:(?:the [^|.\n]{1,56} )?as |in (?:the |this )?format:? )?"
     r"([\w :/%$£€₹-]+(?:\|[\w :/%$£€₹-]+)+)", re.I)
 
