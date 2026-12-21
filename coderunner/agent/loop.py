@@ -1341,8 +1341,10 @@ class Agent:
                         or compaction.SUMMARY_TIMEOUT_S)
         try:
             # Reasoning off and the tools switched off, not left out: the request then extends the last one.
-            reply = await self._turn(ctx, ask, False, {"max_tokens": compaction.SUMMARY_TOKENS}, timeout=timeout,
-                                     tool_choice="none")
+            options = {"max_tokens": compaction.SUMMARY_TOKENS}
+            if isinstance(self.llm, LLM):
+                options["_compacting"] = True
+            reply = await self._turn(ctx, ask, False, options, timeout=timeout, tool_choice="none")
         except (asyncio.TimeoutError, TimeoutError):
             return "", "timeout", {}
         except LLMError:

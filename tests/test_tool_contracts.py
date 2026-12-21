@@ -62,6 +62,17 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.svc.sandbox.calls), 1)
         self.assertIn("stop", model.steps()[1][-1]["content"])
 
+    async def test_unknown_sibling_prevents_execution_until_the_group_is_corrected(self):
+        bad = tool_call("run_python", {"code": "print(1)"}, "first")
+        bad["tool_calls"] += tool_call("unavailable", {}, "second")["tool_calls"]
+        retry = tool_call("run_python", {"code": "print(1)"}, "retry")
+        model = Model(32768, [bad, retry, {"content": "Done.", "tool_calls": []}])
+        await Agent(self.svc, model, self.registry).run(self.ctx, "Run the calculation and check the job")
+        results = {m["tool_call_id"]: m["content"] for m in model.steps()[1] if m["role"] == "tool"}
+        self.assertIn("No calls ran", results["first"])
+        self.assertIn("unknown tool", results["second"])
+        self.assertEqual(len(self.svc.sandbox.calls), 1)
+
     async def test_unfixable_arguments_stop_without_executing(self):
         bad = tool_call("run_python", {"code": 99})
         model = Model(32768, [bad] * 3 + [{"content": "Could not run.", "tool_calls": []}])

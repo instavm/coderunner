@@ -290,13 +290,20 @@ class ToolRegistry:
         errors = {}
         for i, call in enumerate(calls):
             fn = call.get("function") or {}
-            if self.lookup(fn.get("name")):
-                args = self.arguments(fn["name"], fn.get("arguments", "{}"))
-                if isinstance(args, str):
-                    errors[i] = args
+            name = fn.get("name")
+            if not isinstance(name, str):
+                errors[i] = "Error: a tool name is required."
+                continue
+            # A lone unknown call follows the normal failure and repeat limits.
+            # In a group, reject it before an earlier action can take effect.
+            if len(calls) == 1 and not self.lookup(name):
+                continue
+            args = self.arguments(name, fn.get("arguments", "{}"))
+            if isinstance(args, str):
+                errors[i] = args
         if not errors:
             return []
-        skipped = "Skipped: invalid arguments in this group. No calls ran. Correct and resubmit."
+        skipped = "Skipped: invalid call in this group. No calls ran. Correct and resubmit."
         return [{"role": "tool", "tool_call_id": call.get("id", ""), "content": errors.get(i, skipped)}
                 for i, call in enumerate(calls)]
 
