@@ -293,8 +293,8 @@ class ToolRegistry:
         """A malformed argument in a group must be corrected before a sibling action can run."""
         errors = {}
         for i, call in enumerate(calls):
-            fn = call.get("function") or {}
-            name = fn.get("name")
+            fn = call.get("function")
+            name = fn.get("name") if isinstance(fn, dict) else None
             if not isinstance(name, str):
                 errors[i] = "Error: a tool name is required."
                 continue

@@ -88,6 +88,16 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unknown tool", results["second"])
         self.assertEqual(len(self.svc.sandbox.calls), 1)
 
+    async def test_malformed_function_skips_the_group_without_crashing(self):
+        bad = tool_call("run_python", {"code": "print(1)"}, "first")
+        bad["tool_calls"].append({"id": "second", "type": "function", "function": "browser_click"})
+        model = Model(32768, [bad, {"content": "No action taken.", "tool_calls": []}])
+        await Agent(self.svc, model, self.registry).run(self.ctx, "Run the calculation and check the page")
+        results = {m["tool_call_id"]: m["content"] for m in model.steps()[1] if m["role"] == "tool"}
+        self.assertIn("No calls ran", results["first"])
+        self.assertIn("tool name", results["second"])
+        self.assertFalse(self.svc.sandbox.calls)
+
     async def test_unfixable_arguments_stop_without_executing(self):
         bad = tool_call("run_python", {"code": 99})
         model = Model(32768, [bad] * 3 + [{"content": "Could not run.", "tool_calls": []}])
