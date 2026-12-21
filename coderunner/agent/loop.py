@@ -24,7 +24,8 @@ from ..core.llm import LLM, LLMError, consecutive_pages
 from ..safety.guard import WARNING as GUARD_WARNING
 from ..safety.policy import current_run
 from . import compaction, delivery, output_format, profile as owner_profile, recovery, skills, verify, web_focus
-from .digest import OUTPUT_CHARS, Readings, browser_headers, cut_level, digest, is_cut, let_go, normal_url, request_words
+from .digest import (INDEX_CHARS, OUTPUT_CHARS, Readings, browser_headers, cut_level, digest, is_cut, let_go,
+                     normal_url, request_words)
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
 from .tools import ToolRegistry, browser_arguments, calendar_term_tool, document_ref, progress_line, shown_arguments
@@ -1320,7 +1321,7 @@ class Agent:
                 if shrunk(content) or len(content) <= MEDIUM_RESULT:
                     line = content
                 else:
-                    line = cut_down(content, numbers[i], words, index_chars=750)
+                    line = cut_down(content, numbers[i], words, index_chars=INDEX_CHARS)
                 if not line.endswith(DROPPED):
                     blocks.append(line.strip())
         keys = compaction.key_lines_message(blocks, base, words)

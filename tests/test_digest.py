@@ -83,6 +83,47 @@ class DigestTests(unittest.TestCase):
                       dict(status="x" * 800, id=1)):
             self.assertFalse(digest_module._record_lines([json.dumps(value)], frozenset(), 400))
 
+    def test_compaction_keeps_requested_values_with_their_groups_and_status(self):
+        words = digest_module.request_words("Compare the amounts for North and South")
+        records = [dict(id=i, name=f"Payment {i}", amount=i * 10 - 25, currency="GBP" if i == 3 else "EUR",
+                        region="North" if i % 2 else "South",
+                        status="pending" if i == 9 else "posted", note="unrelated " * 90) for i in range(10)]
+        raw = '<untrusted source="lookup">\n' + json.dumps(records) + '\n</untrusted>'
+        kept = digest(raw, 1, words, index_chars=750)
+        table = next(line for line in kept.splitlines() if line.startswith("Index: "))
+        columns, *rows = json.loads(table[7:])
+        self.assertEqual(columns, ["id", "name", "amount", "currency", "region", "status"])
+        self.assertEqual(rows, [[record[c] for c in columns] for record in records])
+        self.assertIn(table, digest_module.index_excerpt(kept, words))
+        self.assertEqual(digest_module._index_matches(table, frozenset({"pending"})),
+                         [{key: records[9][key] for key in columns}])
+
+    def test_labelled_rows_keep_complete_requested_columns_within_budget(self):
+        words = digest_module.request_words("Compare the prices in Elm and Pine")
+        rows = [f"Item ID: {i:032}\nName: Kitchen set {i}\nPrice: £{10+i}\nStore: Elm\nNote: " + "x" * 400
+                for i in range(12)]
+        raw = '<untrusted source="lookup">\n' + json.dumps(rows) + '\n</untrusted>'
+        kept = digest(raw, 1, words, index_chars=digest_module.INDEX_CHARS)
+        self.assertTrue(digest_module.is_cut(kept))
+        table = next(line for line in kept.splitlines() if line.startswith("Index: "))
+        columns, *values = json.loads(table[7:])
+        self.assertEqual(columns, ["item_id", "name", "price", "store"])
+        self.assertEqual(values[-1], [f"{11:032}", "Kitchen set 11", "£21", "Elm"])
+        basic = digest_module._record_index(rows, 750)
+        self.assertEqual(digest_module._record_index(rows, len(basic), words), basic)
+        self.assertFalse(digest_module._record_index(rows, len(basic) - 1, words))
+
+    def test_compact_table_never_drops_a_conflicting_status_to_fit_figures(self):
+        rows = [dict(id=i, name=f"Bill {i}", amount=i, status="paid") for i in range(6)]
+        words = digest_module.request_words("Total the amounts")
+        basic = digest_module._record_index(rows, 750)
+        for bad in [dict(status="pending " * 90), dict(status={"value": "void"}), dict(warning="incomplete"),
+                    dict(currency="USD")]:
+            changed = [*rows[:-1], dict(rows[-1], **bad)]
+            self.assertEqual(digest_module._record_index(changed, 750, words), basic)
+        rows[0].pop("status")
+        self.assertEqual(digest_module._record_index(rows, 750, words), basic)
+
     def test_multiline_records_keep_a_complete_lookup_after_compaction(self):
         rows = [f"Record ID: A00{i}\nFirst Name: Robin\nLast Name: West{i}\nNotes: " + "x" * 700
                 for i in range(10)]
