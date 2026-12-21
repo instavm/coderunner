@@ -1847,6 +1847,7 @@ class Agent:
         scrolls = 0
         reasoning_headroom = None
         last_reasoning_cut = -2
+        short_retry_step = -1
         batch_cut_step = -2
         cuts = cut_streak = 0                       # total and since the last useful action
         # Claude needs no cap of ours; a model we or the owner serve does (a step that wrote 4,700 tokens of
@@ -2131,7 +2132,7 @@ class Agent:
                 reviewed_reads = False
             if ctx.unchanged_reads >= 3 and not reviewed_reads and not ctx.inbox:
                 reviewed_reads = True
-                ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Reviewing repeated checks"})
+                ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Checking what’s still missing"})
                 progress = await self._interim(ctx, messages,
                                     "[Progress check] Several repeated checks returned unchanged data. "
                                     "Briefly state what is verified, what is missing, and a different next step. "
@@ -2165,7 +2166,7 @@ class Agent:
                 escalate_think = True
                 self.svc.audit.write("agent.plan_replan", conversation=ctx.conversation, step=step,
                                      turns=monitor.plan_step_turns, troubles=monitor.plan_step_troubles)
-                ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Reconsidering stalled plan step"})
+                ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Trying another approach"})
             if ctx.plan and (ctx.plan != reminded or since > REMIND_EVERY or replan_hint):
                 note = PLAN_REMINDER + render_plan(ctx.plan)
                 if all_done(ctx.plan) and not (reminded and all_done(reminded)):
@@ -2207,6 +2208,10 @@ class Agent:
                 if reasoning_headroom:
                     budget = self._direct_budget(ctx, limit, reasoning_headroom, room - self._size(messages, known))
             capped = {"max_tokens": budget} if limit else {}
+            if step == short_retry_step and not steered and think is False and not review_only:
+                # A larger direct retry already ran out of room. Keep this
+                # recovery to one step without changing later tool choices.
+                capped.update(max_tokens=limit, parallel_tool_calls=False)
             if review_only:
                 # The evidence and candidate are already in the conversation.
                 # A formatting review must not become another tool request.
@@ -2292,7 +2297,15 @@ class Agent:
                     if len(reply.get("tool_calls") or []) > 1:
                         batch_cut_step = step
                     reasoning_headroom = (written, elapsed)
-                messages.append({"role": "user", "content": CUT_OFF})
+                retry = CUT_OFF
+                if (cut_streak == CUTS_ALLOWED and limit and budget > limit and think is False
+                        and reply.get("reasoning_used") is True and reply.get("reasoning_budget")
+                        and not review_only):
+                    short_retry_step = step + 1
+                    ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Trying a shorter step"})
+                    retry = ("The longer reply was cut off too. No action from it ran. "
+                             "Give a concise answer from verified results or take one small next step.")
+                messages.append({"role": "user", "content": retry})
                 failed = False              # the next reply is written without thinking first
                 continue
             if review_only and reply["tool_calls"]:
@@ -2595,7 +2608,7 @@ class Agent:
                         partial = without_meta(candidate).strip()
                         ctx.interim = partial
                         ctx.emit({"type": "interim", "text": partial})
-                        ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Shared partial update — continuing with alternative sources"})
+                        ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Checking other sources"})
                         self.svc.audit.write("agent.auto_continue", conversation=ctx.conversation, step=step, attempt=auto_continues)
                         messages.append({"role": "assistant", "content": candidate})
                         messages.append({"role": "user", "content": (
@@ -2883,7 +2896,7 @@ class Agent:
                 messages[-1] = {**messages[-1], "content": str(messages[-1].get("content") or "") + step_check["note"]}
             if step_check["force_answer"]:
                 self.svc.audit.write("agent.plan_stuck", conversation=ctx.conversation, step=step)
-                ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Breaking repeated plan loop to answer"})
+                ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Summarizing what I could verify"})
                 final = ctx.interim or stopped_reply(ctx)
                 closing = recovery.PLAN_STUCK_ANSWER
                 break

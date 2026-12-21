@@ -764,6 +764,8 @@ server.listen(port, "127.0.0.1", () => {
       throw new Error("Technical details or irrelevant controls in slow task notice");
     await press(".checkpoint-actions button");
     await until('!document.querySelector(".checkpoint") && document.activeElement.matches(".now .stop")');
+    emitStep({type: "activity", event: "agent.pivot", reason: "Trying a shorter step"});
+    await until('document.querySelector(".now-what[role=status]")?.innerText.includes("Trying a shorter step")');
     const workflow = [
       {type: "tool", id: "w", name: "write_file", arguments: {path: "fare.py"}},
       {type: "file", op: "created", path: "fare.py", body: "def fare(rides):\n    return 3 * (rides + 1)", lines: 2},
@@ -828,6 +830,10 @@ server.listen(port, "127.0.0.1", () => {
     emitStep({type: "tool_done", id: "r", name: "run_shell", ok: true, preview: "OK"});
     emitStep({type: "tool", id: "prepare", name: "run_python", arguments: {code: "import csv\nrows = []"}});
     await until('document.querySelector(".now-what")?.innerText.includes("Working in the sandbox")');
+    emitStep({type: "activity", event: "agent.pivot", reason: "Trying another approach"});
+    await wait(100);
+    if (!await js('document.querySelector(".now-what")?.innerText.includes("Working in the sandbox")'))
+      throw new Error("A progress update replaced the active command");
     await until('document.querySelector("#commandLog")?.innerText.includes("rows = []")');
     emitStep({type: "tool_done", id: "prepare", name: "run_python", ok: true, preview: "saved"});
     emitStep({type: "tool", id: "inspect", name: "check_file", arguments: {name: "preview.pdf"}});

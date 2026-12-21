@@ -407,9 +407,11 @@ class LLM:
                 # A larger retry should buy space for the answer or action batch,
                 # not spend the entire increase on reasoning in direct mode.
                 allowance = min(2048, limit - min(512, limit // 2))
-                # Some servers spend the whole reasoning allowance even to advance a
-                # cursor. Leave the full response limit and all tool choices intact.
-                if allowance > 512 and tools and tool_choice != "none" and consecutive_pages(messages, finished=False):
+                # Keep single steps and cursor advances short. An explicit
+                # reasoning allowance supplied by the caller still wins.
+                if (allowance > 512 and tools and tool_choice != "none"
+                        and (payload.get("parallel_tool_calls") is False
+                             or consecutive_pages(messages, finished=False))):
                     allowance = 512
                 payload.setdefault("reasoning_budget_tokens", allowance)
         elif self.think_kwargs:

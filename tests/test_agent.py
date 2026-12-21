@@ -758,6 +758,36 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(svc.sandbox.calls, before)
                 self.assertNotIn("print(777)", json.dumps(fake.requests[-1]))
 
+    async def test_second_direct_overrun_retries_one_step_then_restores_normal_requests(self):
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            self.addCleanup(svc.store.close)
+            svc.sandbox = FakeSandbox()
+            svc.llm = LLM(fake.base_url, "test")
+            self.addAsyncCleanup(svc.llm.aclose)
+            svc.llm._budget_direct = True
+            svc.registry = build_registry(svc)
+            svc.config.set("agent.thinking", "off")
+            self.addCleanup(svc.config.set, "agent.thinking", "auto")
+            partial = tool_call("run_python", {"code": "print(999)"})
+            partial.update(finish_reason="length", reasoning_content="discarded")
+            fake.script = [partial, dict(role="assistant", content="", finish_reason="length",
+                                         reasoning_content="discarded"),
+                           tool_call("run_python", {"code": "print(2)"}), dict(role="assistant", content="2")]
+            events = []
+            ctx = RunContext(conversation="retry", events=events.append)
+            result = await Agent(svc, svc.llm, svc.registry).run(ctx, "Calculate one plus one.")
+            self.assertEqual([e["reason"] for e in events if e.get("event") == "agent.pivot"],
+                             ["Trying a shorter step"])
+            self.assertEqual(result, "2")
+            self.assertFalse(ctx.incomplete)
+            self.assertEqual(svc.sandbox.calls, [("print(2)", "main")])
+            self.assertEqual([r["parallel_tool_calls"] for r in fake.requests], [True, True, False, True])
+            self.assertEqual([r["max_tokens"] for r in fake.requests], [2048, 4096, 2048, 2048])
+            self.assertEqual([r["reasoning_budget_tokens"] for r in fake.requests], [1536, 2048, 512, 1536])
+            self.assertNotIn("print(999)", json.dumps(fake.requests))
+            self.assertNotIn("discarded", json.dumps([r["messages"][-1] for r in fake.requests]))
+
     async def test_separate_truncations_can_recover_after_progress_but_have_a_task_limit(self):
         with FakeOpenAI() as fake:
             svc = Svc()

@@ -616,7 +616,9 @@ class TaskView {
           if (item) item.state = e.status === "approved" ? "ok" : "err";
           scheduleDeck();
         } else if (e.event === "agent.pivot" || e.event === "agent.verify") {
-          if (e.event === "agent.verify" && e.reason) this.setNow(e.reason);
+          // Keep an active tool's status. Site-specific failure details belong in the activity list.
+          if (e.reason && (e.event === "agent.verify" || (!e.host && !this.feed.some(item => item.state === "running"))))
+            this.setNow(e.reason);
           this.feed.push({id: `piv-${this.feed.length}`, name: e.event, title: e.reason || "Adjusted strategy", sub: e.host || "", state: "pivot", ts: e.ts || Date.now() / 1000, duration: null});
           scheduleDeck();
         } else {

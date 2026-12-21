@@ -39,6 +39,19 @@ class DirectBudgetTests(unittest.IsolatedAsyncioTestCase):
                          [None, 350, None, None, None, 1536])
         self.assertTrue(all(r["id_slot"] == 1 for r in self.requests))
 
+    async def test_single_action_reserve_respects_smaller_and_explicit_limits(self):
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        self.client._budget_direct = True
+        for cap, opts in [(700, {}), (2048, {}), (2048, {"reasoning_budget_tokens": 840})]:
+            await self.client.chat([], tools=tools, think=False, max_tokens=cap, parallel_tool_calls=False, **opts)
+        self.assertEqual([r["reasoning_budget_tokens"] for r in self.requests], [350, 512, 840])
+        self.assertTrue(all(r["parallel_tool_calls"] is False for r in self.requests))
+        self.reject = True
+        await self.client.chat([], tools=tools, think=False, max_tokens=2048, parallel_tool_calls=False)
+        self.assertEqual(len(self.requests), 5)
+        self.assertEqual(self.requests[-1], {k: v for k, v in self.requests[-2].items()
+                                             if k != "reasoning_budget_tokens"})
+
     async def test_extra_direct_tokens_leave_room_for_visible_output(self):
         await self.client.chat([], think=False, max_tokens=2048)
         for limit, expected in ((700, 350), (2048, 1536), (4096, 2048), (8192, 2048)):
