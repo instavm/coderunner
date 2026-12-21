@@ -306,6 +306,19 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["status"], self.ran), ("done", ["look", "look"]))
         self.assertEqual([m["content"] for m in self.llm.requests[-1] if m["role"] == "tool"], ["Two tables free."])
 
+    async def test_restart_keeps_a_completed_action_when_the_following_read_was_interrupted(self):
+        self.hold = {"look"}
+        self.llm.script = [call(("click", {}), ("look", {})), answer("Held a table.")]
+        task = self.tasks.start("app:held", "Hold a table and check availability", "admin-token")
+        await asyncio.wait_for(self.inside.wait(), 5)
+        await self.restart()
+        self.tasks.resume()
+        row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(self.ran, ["click", "look", "look"])
+        results = [m["content"] for m in self.llm.requests[-1] if m["role"] == "tool"]
+        self.assertEqual(results, ["Clicked: the table is held.", "Two tables free."])
+
     async def test_after_a_restart_a_run_that_used_the_browser_is_told_to_look_again(self):
         self.llm.script = [call(("browser_click", {})), NEVER, answer("ok")]
         task = self.tasks.start("app:w", "Click it", "admin-token")

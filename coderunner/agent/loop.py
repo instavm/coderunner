@@ -1636,7 +1636,7 @@ class Agent:
                 if name == "load_tools" and not _call_failed(name, result):
                     self._expand(messages)
                 restore_ctx(ctx, row.get("flags") or {})
-            if ctx.batch_superseded or (ctx.origin_is_owner and ctx.inbox):
+            elif ctx.batch_superseded or (ctx.origin_is_owner and ctx.inbox):
                 result = SUPERSEDED
             elif failed:
                 result = SKIPPED
