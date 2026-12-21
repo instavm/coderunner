@@ -878,20 +878,24 @@ def _numeric_row(labels: tuple[str, ...], row: str) -> str:
     return " | ".join(values)
 
 
-def check_draft(contract: str, draft: str, sources: int, messages: list[dict] | None = None) -> str:
-    """One targeted recheck for unresolved placeholders or a multi-source optimization."""
+def check_draft(contract: str, draft: str, sources: int, messages: list[dict] | None = None,
+                *, scheduled: bool = False) -> str:
+    """Request one tool-free review of a draft against the evidence already in view."""
     if not contract or not draft:
         return ""
     labels = fields(contract)
     if not labels:
+        if (scheduled and sources and messages and not _uncertain(draft)
+                and watch_identifier_conflict(contract, draft, messages)):
+            return ("Recheck the requested value against the matching record already read. "
+                    "Return only the current value if verified. Preserve any uncertainty or conflict.")
         # A conditional alternative can be a complete answer. Never strip a
         # possible qualification locally or treat it as a missing column.
         if sources and messages and _value_list(contract) and "|" not in draft and not _uncertain(draft):
-            first, _, tail = _plain(draft).partition("\n")
-            if (tail.strip() and re.fullmatch(r"[\w-]{1,40}", first.strip())
-                    and re.search(r"\bor\s+" + re.escape(first.strip()) + r"\s+(?:if|when)\b", contract, re.I)):
-                return ("Check whether the first line alone satisfies the requested format and condition. "
-                        "If so, return only that line. Preserve uncertainty and conflicting evidence.")
+            lead = re.match(r"([\w-]{1,40})(?: *\n| *[—–:]| +- |[.!] +)\s*(?=\S)", _plain(draft))
+            if lead and re.search(r"\bor\s+" + re.escape(lead[1]) + r"\s+(?:if|when)\b", contract, re.I):
+                return ("Check whether the opening value alone satisfies the requested format and condition. "
+                        "If so, return only that value. Preserve uncertainty and conflicting evidence.")
         return ""
     rows = [line for line in _plain(draft).splitlines() if "|" in line]
     if len(rows) != 1:

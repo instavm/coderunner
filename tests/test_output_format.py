@@ -25,6 +25,13 @@ class FormatTests(unittest.TestCase):
         verbose = "EMPTY\n\nAll passes are current."
         self.assertTrue(fmt.check_draft(request, verbose, 1, tools))
         self.assertEqual(fmt.compact(request, verbose, tools), verbose)
+        for sep in (" — ", ": ", ". ", " - "):
+            draft = "**EMPTY**" + sep + "All passes are current."
+            self.assertTrue(fmt.check_draft(request, draft, 1, tools), draft)
+            self.assertEqual(fmt.compact(request, draft, tools), draft)
+            self.assertFalse(fmt.check_draft(request, draft + " One record is missing.", 1, tools))
+        for draft in ("EMPTY-123", "EMPTY — 717 | 615", "NO — all current", "EMPTY."):
+            self.assertFalse(fmt.check_draft(request, draft, 1, tools), draft)
         self.assertFalse(fmt.check_draft(request, verbose, 0, []))
         for draft in ("EMPTY", "717 | 615 | 238", "EMPTY\n\nThe second record is missing.",
                       "717\nSeparate note.", "EMPTY\n717 | 615"):
@@ -135,6 +142,18 @@ class FormatTests(unittest.TestCase):
         for draft in ("F6", "**F6**.", "DP15 bin F6", "Bin code: F6", "F6. First check."):
             self.assertFalse(fmt.watch_identifier_conflict(request, draft, [doc]))
             self.assertEqual(fmt.compact(request, draft, [doc]), "F6")
+
+    def test_recheck_only_for_a_routine_with_a_unique_current_record(self):
+        request = "Report only the bin code for item DP15."
+        doc = dict(role="tool", content='<untrusted source="file_read">\n/stock (lines 1-2 of 2):\n'
+                   'DP15 bin F6\nXP20 bin D2\n</untrusted>')
+        self.assertFalse(fmt.check_draft(request, "D2", 1, [doc]))
+        self.assertTrue(fmt.check_draft(request, "D2", 1, [doc], scheduled=True))
+        for draft in ("F6", "Bin code: F6", "Unverified, the second file is missing."):
+            self.assertFalse(fmt.check_draft(request, draft, 1, [doc], scheduled=True))
+        for change in (("XP20", "DP15"), ("of 2", "of 3"), ("F6", "F6 if approved")):
+            altered = dict(doc, content=doc["content"].replace(*change))
+            self.assertFalse(fmt.check_draft(request, "D2", 1, [altered], scheduled=True))
 
     def test_change_check_preserves_source_and_subject_when_normalizing(self):
         contract = 'Read "Guide.txt" for shipment MB62. Report just its bay code.'

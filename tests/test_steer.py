@@ -392,6 +392,36 @@ class DocumentTurnTests(unittest.IsolatedAsyncioTestCase):
             return reply
         return respond
 
+    async def _check_zone(self, *drafts):
+        async def read(args, ctx):
+            self.reads.append(args["path"])
+            ctx.emit({"type": "document_read", "path": args["path"]})
+            return "/zones.txt (lines 1-2 of 2):\nR5 zone C2\nR6 zone E9"
+
+        tool = self.agent.registry.tools["file_read"]
+        tool.handler, tool.untrusted = read, True
+        self.ctx.origin = "schedule:zones"
+        self.llm.script = [call("file_read", {"path": "/zones.txt"}), *map(answer, drafts)]
+        with mock.patch.object(self.llm, "chat", wraps=self.llm.chat) as chat:
+            result = await self.agent.run(self.ctx, "Read /zones.txt. Report just the zone code for R5.")
+        self.assertEqual(self.reads, ["/zones.txt"])
+        self.assertEqual(len(self.llm.requests), 1 + len(drafts))
+        if len(drafts) > 1:
+            self.assertEqual(chat.await_args.kwargs["tool_choice"], "none")
+        return result
+
+    async def test_scheduled_reading_can_recover_without_another_lookup(self):
+        self.assertEqual(await self._check_zone("No change.", "C2"), "C2")
+        self.assertFalse(self.ctx.incomplete)
+
+    async def test_repeated_wrong_reading_still_fails_verification(self):
+        self.assertNotIn("E9", await self._check_zone("E9", "E9"))
+        self.assertTrue(self.ctx.incomplete)
+
+    async def test_verified_reading_needs_no_review(self):
+        self.assertEqual(await self._check_zone("C2"), "C2")
+        self.assertFalse(self.ctx.incomplete)
+
     async def _read_dispatch_schedule(self, *drafts):
         async def read(args, ctx):
             self.reads.append(args["path"])
