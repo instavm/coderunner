@@ -277,9 +277,10 @@ def settings_routes(svc, daemon) -> list[Route]:
                 if res.get("ok") and daemon is not None:
                     daemon.restart_soon()
                 return JSONResponse(res, status_code=200 if res.get("ok") else 400)
-            if action == "switch":
-                model_id = str(body.get("model") or "")
-                if not model_id:
+            if action in ("switch", "automatic"):
+                # Leave the model unpinned so the planner can select a compatible low-memory fallback.
+                model_id = None if action == "automatic" else str(body.get("model") or "")
+                if action == "switch" and not model_id:
                     return JSONResponse({"error": "model is required"}, status_code=400)
                 from ..models import profiles
                 profiles.ensure(cfg)            # the setup in use now is kept before this one replaces it
@@ -462,6 +463,10 @@ def settings_routes(svc, daemon) -> list[Route]:
         if row is None:
             return JSONResponse({"error": "no such routine"}, status_code=404)
         if daemon is not None and hasattr(daemon, "tasks"):
+            from .tasks import remote_review
+            body = await request.json() if await request.body() else {}
+            if review := remote_review(svc, body, ["routine", sid, row["prompt"]]):
+                return JSONResponse(review, status_code=409)
             task = daemon.tasks.start(f"app:routine-{sid}", row["prompt"], origin="owner",
                                       routine={"id": sid, "name": row["name"], "spec": row["spec"]})
             return JSONResponse({"ok": True, "task": task})

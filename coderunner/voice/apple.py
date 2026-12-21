@@ -49,6 +49,9 @@ class AppleSpeech:
             raise VoiceUnavailable(f"Apple speech needs macOS {MIN_MACOS}")
         helper = await native.ensure(SOURCE, NAME)
         if helper is None:
+            if self.helper().with_suffix(".failed").exists():
+                raise VoiceUnavailable("the Apple speech helper could not be built with the installed "
+                                       "developer tools. Check the macOS SDK and available disk space.")
             raise VoiceUnavailable("the Apple speech helper could not be built (Xcode command line tools: "
                                    "xcode-select --install)")
         return helper

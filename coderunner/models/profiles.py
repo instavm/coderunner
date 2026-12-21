@@ -9,6 +9,7 @@ server, and pointing it elsewhere lost the server's address, model and key.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import re
@@ -185,3 +186,34 @@ def switch(config, profile_id: str, progress=lambda line: None) -> dict:
     config.set("models.active_profile", profile_id)
     config.save()
     return profile
+
+def retry_options(config) -> list[dict]:
+    """One-off destinations. No live probes, keys, account names or endpoint paths in the UI or journal."""
+    options = []
+    rows = listed(config)
+    if remote.key() and not any(p.get("kind") == "claude" for p in rows):
+        rows.append({"id": "claude", "kind": "claude", "model": remote.claude_model(config)})
+    for p in rows:
+        if p.get("kind") == "claude" and p.get("model") in remote.MODELS and remote.key():
+            host, provider = "api.anthropic.com", remote.PROVIDER
+        elif p.get("kind") == "server" and p.get("base_url") and p.get("model"):
+            parts = urlsplit(p["base_url"])
+            if not parts.hostname or parts.hostname in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}:
+                continue
+            if remote.hosted(p["base_url"]) and not profile_key(p["id"]):
+                continue
+            host, provider = parts.hostname, remote.SERVER
+        else:
+            continue
+        # Bind confirmation to this exact saved destination even across queueing and restarts.
+        stamp = repr((p["id"], provider, p["model"], p.get("base_url")))
+        options.append({"id": p["id"], "model": p["model"], "host": host, "provider": provider,
+                        "token": hashlib.sha256(stamp.encode()).hexdigest()})
+    return options
+
+
+def retry_target(config, token: str) -> dict:
+    target = next((item for item in retry_options(config) if item["token"] == token), None)
+    if not target:
+        raise ValueError("That model setup changed. Review the destination again.")
+    return target

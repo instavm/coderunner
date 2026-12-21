@@ -27,6 +27,43 @@ except ImportError as exc:      # the sandbox server's own packages (requirement
     raise unittest.SkipTest(f"needs the image's requirements: {exc}") from exc
 
 
+class DiagnosticsTests(unittest.TestCase):
+    def test_import_recovery_reads_only_literal_exports_from_installed_packages(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sysconfig.get_path", return_value=tmp), \
+                mock.patch("importlib.metadata.version", return_value="1.2"):
+            pkg = Path(tmp, "openpyxl")
+            pkg.mkdir()
+            source = pkg / "__init__.py"
+            source.write_text("raise AssertionError('never import')\n__all__ = ['Workbook', 'load_workbook', 'bad name']")
+            error = "Error: ImportError: cannot import name 'Book' from 'openpyxl'"
+            text = server.execution_diagnostics(error)
+            self.assertIn("Workbook, load_workbook", text)
+            self.assertNotIn("bad name", text)
+            self.assertIn("import docx", text)
+            self.assertNotIn("Declared exports", server.execution_diagnostics(error.replace("openpyxl", "unknown")))
+            source.rename(pkg / "external")
+            source.symlink_to(pkg / "external")
+            self.assertNotIn("Declared exports", server.execution_diagnostics(error))
+
+    def test_capabilities_are_bounded_and_only_added_for_dependency_failures(self):
+        error = "Error: Execution Error:\nModuleNotFoundError: No module named 'fictional_pkg'"
+        with mock.patch("importlib.metadata.version", return_value="2.4") as version, \
+                mock.patch("shutil.which", side_effect=lambda name: name == "ffprobe"):
+            for other in ("Done.", "Error: user denied", "FileNotFoundError: text", "Error: timeout"):
+                self.assertEqual(server.execution_diagnostics(other), other)
+            version.assert_not_called()
+            reply = server.execution_diagnostics(error)
+            self.assertTrue(reply.startswith(error))
+            self.assertIn("pypdf 2.4", reply)
+            self.assertIn("Commands: ffprobe.", reply)
+            self.assertNotIn("qpdf", reply)
+            self.assertNotIn(mock.call("fictional_pkg"), version.call_args_list)
+        with mock.patch("importlib.metadata.version", side_effect=OSError):
+            self.assertEqual(server.execution_diagnostics(error), error)
+
+
 class HostOriginTests(unittest.TestCase):
     def test_host_header_parsing(self):
         hostname = server._header_hostname
@@ -125,6 +162,23 @@ class SessionIdTests(unittest.TestCase):
             self.assertEqual(info["session_id"], "job.1")
             with self.assertRaises(server.SessionConflictError):
                 asyncio.run(manager.start("job.1"))
+
+
+class InventoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_workspace_inventory_is_opt_in_separate_and_best_effort(self):
+        import json
+        async def run(**options):
+            request = mock.Mock(json=mock.AsyncMock(return_value={"command": "print(2)", **options}))
+            with mock.patch.object(server, "execute_python_code", return_value="2"):
+                return json.loads((await server.api_execute(request)).body)
+        with mock.patch.object(server, "_capabilities", return_value="packages") as report:
+            self.assertNotIn("inventory", await run())
+            self.assertNotIn("inventory", await run(inventory="false"))
+            report.assert_not_called()
+            result = await run(inventory=True)
+            self.assertEqual((result["stdout"], result["inventory"]), ("2", "packages"))
+            report.side_effect = OSError()
+            self.assertEqual((await run(inventory=True))["stdout"], "2")
 
 
 class HealthTests(unittest.IsolatedAsyncioTestCase):

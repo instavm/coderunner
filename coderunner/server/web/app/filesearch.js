@@ -1,4 +1,4 @@
-// The sidebar's search box also finds files in the shared folders: when to ask the daemon, which answer to keep,
+// File and app search: when to ask the daemon, which answer to keep,
 // and how a match reads as a row. No page here, so it runs under plain node (tests/js/filesearch_test.mjs).
 
 export const FILE_ROWS = 5;
@@ -55,14 +55,22 @@ function anythingShared(status) {
 // arrives, and the full one (meaning, words and names) replaces it. An instant answer with no rows leaves what is on
 // screen as it is: the full one may still find something.
 // `get(path, signal)` returns the daemon's JSON or throws; `changed(state)` is told after every change.
-export function fileSearch({get, changed, wait = 250, now = Date.now}) {
+export function fileSearch({get, changed, wait = 250, now = Date.now, expanded = false}) {
   const state = {query: "", phase: "off", items: []};
+  let kind = "";
   let timer = null, asked = 0, pending = null, known = "", knownAt = 0, home = "";
 
   const set = (next) => { Object.assign(state, next); changed(state); };
 
   const rowsOf = (found) => {
     if (!Array.isArray(found)) throw new Error("not a list");
+    if (expanded) return found.flatMap((item) => {
+      const path = String(item.path || "");
+      const snippet = String(item.snippet || "").trim();
+      if (path.startsWith("/")) return [{...describeMatch(item, home), kind: item.kind, snippet}];
+      const app = {mail: "Mail", message: "Messages", note: "Notes", event: "Calendar"}[path.split("://")[0]];
+      return app ? [{path, name: app, sub: path, kind: item.kind, snippet}] : [];
+    });
     return found.filter((item) => String(item.path || "").startsWith("/")).slice(0, FILE_ROWS)
       .map((item) => describeMatch(item, home));
   };
@@ -87,7 +95,7 @@ export function fileSearch({get, changed, wait = 250, now = Date.now}) {
     }
     if (known === "unshared") { set({phase: "unshared", items: []}); return; }
     if (state.phase !== "found" || !state.items.length) set({phase: "waiting", items: []});
-    const base = `/api/files?q=${encodeURIComponent(query)}&limit=${ASK_FOR}`;
+    const base = `/api/files?q=${encodeURIComponent(query)}&limit=${expanded ? 30 : ASK_FOR}` + (kind ? "&kind=" + encodeURIComponent(kind) : "");
     let final = false, quick = null, failures = 0;
     const settle = (items) => { final = true; set({phase: "found", items}); };
     // An older query's answers, and answers given up when the box changed, are dropped. The search has failed only
@@ -112,9 +120,11 @@ export function fileSearch({get, changed, wait = 250, now = Date.now}) {
 
   // The box's text, on every keystroke and every redraw; the same text again changes nothing. Spaces after the last
   // word count as one: a space says the word is finished, so the daemon no longer reads it as the start of longer ones.
-  function update(text) {
+  function update(text, filter = "") {
     const query = String(text || "").trimStart().replace(/\s+$/, " ");
-    if (query === state.query) return;
+    if (query === state.query && kind === filter) return;
+    const fresh = filter !== kind;
+    kind = filter;
     state.query = query;
     clearTimeout(timer);
     pending?.abort();
@@ -124,6 +134,7 @@ export function fileSearch({get, changed, wait = 250, now = Date.now}) {
       if (state.phase !== "off") set({phase: "off", items: []});
       return;
     }
+    if (fresh || expanded) set({phase: "waiting", items: []});
     timer = setTimeout(() => run(query, ask), wait);
   }
 

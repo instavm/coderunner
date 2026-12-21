@@ -62,7 +62,7 @@ const escapeHtml = (text) => String(text).replace(/[&<>"]/g, (c) => ({"&": "&amp
 
 // What the window shows until the daemon answers: the same look as the page's own setup screens, light or dark
 // with the system.
-function waitingPage(title, message) {
+function waitingPage(title, message, retry = false) {
   const html = `<!doctype html><meta charset="utf-8"><title>CodeRunner</title><style>
   :root { color-scheme: light dark; --bg: #faf9f7; --text: #1f1e1b; --muted: #75736d; }
   @media (prefers-color-scheme: dark) { :root { --bg: #1a1918; --text: #ecebe8; --muted: #9c9a94; } }
@@ -74,7 +74,10 @@ function waitingPage(title, message) {
       #2563eb; }
   h1 { font-size: 25px; font-weight: 650; letter-spacing: -0.02em; margin: 14px 0 4px; }
   p { color: var(--muted); margin: 0; }
-  </style><body><div><i></i><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></div></body>`;
+  a { display: inline-block; margin-top: 16px; padding: 6px 16px; border-radius: 7px;
+    background: #2563eb; color: white; text-decoration: none; -webkit-app-region: no-drag; }
+  </style><body><div><i></i><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p>
+  ${retry ? `<a href="${escapeHtml(ORIGIN)}/app/">Try again</a>` : ""}</div></body>`;
   return "data:text/html;charset=utf-8," + encodeURIComponent(html);
 }
 
@@ -172,18 +175,62 @@ function createWindow(open = "") {
 
   let shown = "";
   let failSeen = 0;
+  let timer;
+  let generation = 0;
+  let attempts = [];
+  let paused = false;
+  const recover = () => {
+    if (win.isDestroyed() || paused || timer) return;
+    const now = Date.now();
+    attempts = attempts.filter(at => now - at < 60000);
+    generation++;
+    shown = "";
+    appBrowser?.place(null, false);
+    if (attempts.length >= 2) {
+      paused = true;
+      win.loadURL(waitingPage("The window couldn’t reopen", "Try reconnecting to CodeRunner.", true))
+        .catch(() => {});
+      return;
+    }
+    attempts.push(now);
+    schedule(500 * attempts.length);
+  };
+  const schedule = (delay) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; load(); }, delay);
+  };
+  win.on("closed", () => clearTimeout(timer));
+  win.webContents.on("render-process-gone", (_event, details) => {
+    if (win.isDestroyed()) return;
+    console.warn("Main window renderer exited", details.reason, details.exitCode);
+    if (viewed && !win.pending) win.pending = "c=" + encodeURIComponent(viewed);
+    recover();
+  });
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!paused || url !== ORIGIN + "/app/") return;
+    event.preventDefault();
+    paused = false;
+    attempts = [];
+    load();
+  });
   const show = (title, message) => {
-    if (shown !== title + message) win.loadURL(waitingPage(title, message));
+    if (shown !== title + message) win.loadURL(waitingPage(title, message)).catch(() => {});
     shown = title + message;
   };
   const load = async () => {
+    const current = ++generation;
     const up = await daemonUp();
-    if (win.isDestroyed()) return;              // closed while the daemon was starting
+    if (win.isDestroyed() || generation !== current) return;
     if (up) {
       failure = "";
       failSeen = 0;
-      win.loadURL(`${ORIGIN}/app/` + (win.pending ? `#${win.pending}` : ""));
-      win.pending = "";
+      const target = win.pending;
+      try {
+        await win.loadURL(`${ORIGIN}/app/` + (target ? `#${target}` : ""));
+        if (generation === current && win.pending === target) win.pending = "";
+      } catch (error) {
+        if (generation === current && error.code !== "ERR_ABORTED") recover();
+      }
       return;
     }
     if (!startDaemon()) {
@@ -196,7 +243,7 @@ function createWindow(open = "") {
       failSeen = 0;
       show("CodeRunner is starting", "");
     }
-    setTimeout(load, 400);
+    schedule(400);
   };
   load();
   return win;
@@ -327,7 +374,7 @@ async function refreshTray() {
     if (thread.waiting && !was.waiting) notify(name, "Needs you", thread.conversation);
     if (["done", "failed"].includes(thread.status) && (RUNNING.includes(was.status) || was.task !== thread.task)) {
       trayState.unseen.add(thread.conversation);
-      notify(name, thread.status === "failed" ? "Failed" : thread.reply || "Done", thread.conversation);
+      notify(name, thread.incomplete ? "Partial result" : thread.status === "failed" ? "Failed" : thread.reply || "Done", thread.conversation);
     }
   }
   Object.assign(trayState, {threads: now, ready: true, at: Date.now(), running: data.running || 0, waiting: data.waiting || 0,
@@ -374,6 +421,39 @@ async function followEvents() {
     } catch { /* the daemon is away: tried again below */ }
     await new Promise((resolve) => setTimeout(resolve, 3000));
   }
+}
+
+// The app owns the deadlines so closing a Mac window or opening another task cannot lose a timer.
+// Only a click in the main window can start one. Only the cooking verb and duration appear in notifications.
+const timers = new Map();
+let alarm = null;
+function recipeTimers(request = {}) {
+  const now = Date.now();
+  for (const timer of timers.values()) {
+    if (timer.end && timer.end <= now) {
+      timer.end = timer.left = 0;
+      if (!HIDDEN) notify("Timer finished", timer.label, timer.conversation);
+    }
+  }
+  const {id, action, duration, conversation, label} = request;
+  const active = timers.get(id);
+  if (action === "start" && !active && timers.size < 12 && typeof id === "string" && id.length <= 100 &&
+      Number.isInteger(duration) && duration > 0 && duration <= 86400000 &&
+      typeof conversation === "string" && conversation.length <= 100) {
+    timers.set(id, {id, conversation, label: String(label || "Timer").slice(0, 48), left: duration, end: now + duration});
+  } else if (active && action === "dismiss") timers.delete(id);
+  else if (active && action === "pause" && active.end) {
+    active.left = active.end - now;
+    active.end = 0;
+  } else if (active && action === "resume" && !active.end && active.left) active.end = now + active.left;
+  clearTimeout(alarm);
+  const next = Math.min(...[...timers.values()].map(t => t.end || Infinity));
+  // Recheck the clock after sleep. A suspended Mac cannot deliver an alarm until it wakes.
+  if (Number.isFinite(next)) alarm = setTimeout(() => {
+    const state = recipeTimers();
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("timers-changed", state);
+  }, Math.min(1000, Math.max(1, next - now)));
+  return [...timers.values()];
 }
 
 // A notification for a thread the owner is not looking at; a click opens that thread.
@@ -559,9 +639,21 @@ function registerQuickAsk() {
 }
 
 // One app at a time: opening it again shows the window it already has (it stays in the menu bar on a Mac).
-const primary = app.requestSingleInstanceLock();
+function claimWindow() {
+  // Electron normally keys this lock by profile. A monitoring profile can have
+  // its own cookies and settings without opening a second visible Mac app.
+  if (!MAC || HIDDEN) return app.requestSingleInstanceLock();
+  const profile = app.getPath("userData");
+  const shared = path.join(app.getPath("appData"), "CodeRunner");
+  if (profile === shared) return app.requestSingleInstanceLock();
+  fs.mkdirSync(shared, {recursive: true});
+  app.setPath("userData", shared);
+  try { return app.requestSingleInstanceLock(); }
+  finally { app.setPath("userData", profile); }
+}
+const primary = claimWindow();
 if (!primary) app.quit();
-app.on("second-instance", () => showMain());
+if (primary) app.on("second-instance", () => showMain());
 
 app.whenReady().then(() => {
   if (!primary) return;
@@ -675,6 +767,7 @@ app.whenReady().then(() => {
   // The Browser tab, from the main window's page only: where its view goes (in the page's pixels, so zoom counts)
   // and whether it shows; the owner's tab, address and button presses; what it shows now.
   const mainPage = (event) => fromDaemon(event) && mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
+  ipcMain.handle("recipe-timers", (event, request) => (mainPage(event) ? recipeTimers(request || {}) : []));
   ipcMain.on("browser-view", (event, bounds, shown) => {
     if (!fromDaemon(event) || !mainPage(event) || !appBrowser) return;
     const zoom = mainWindow.webContents.getZoomFactor(), box = bounds && typeof bounds === "object" ? bounds : {};

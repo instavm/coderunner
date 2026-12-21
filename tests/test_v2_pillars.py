@@ -3,7 +3,9 @@ ANE distiller, Mac browser login/session vault, quick actions, and partial-updat
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+import threading
 import unittest
 from unittest import mock
 
@@ -52,6 +54,15 @@ class QrAndProfileTests(unittest.TestCase):
 
 
 class DiffAwareRoutineTests(unittest.IsolatedAsyncioTestCase):
+    def test_price_only_changes_keep_units_conditions_and_precision(self):
+        digest = Scheduler._reply_digest
+        for pair in (("GBP 46", "46.00 GBP"), ("€45.5", "€ 45.50"), ("CAD 0.00", "0 CAD")):
+            self.assertEqual(digest(pair[0]), digest(pair[1]))
+        for changed in ("AUD 46", "$46", "CAD 46.01", "CAD 46 per month", "CAD 46 if booked now",
+                        "about CAD 46", "CAD 46,00", "CAD 46.001", "-46 CAD"):
+            self.assertNotEqual(digest(changed), digest("CAD 46"), changed)
+
+
     async def test_on_change_suppresses_unchanged_delivery_and_notifies_on_diff(self):
         store = Store(":memory:")
         audit = Svc().audit
@@ -115,6 +126,50 @@ class ParallelReaderAndAneTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(results[1]["needs_browser"])
         self.assertFalse(results[2]["ok"])
         self.assertIn("Private or local", results[2]["error"])
+
+    async def test_duplicate_addresses_share_one_fetch_but_later_checks_are_fresh(self):
+        calls = []
+        def site(request):
+            calls.append(str(request.url))
+            return httpx.Response(200, text="<p>" + "Body " * 150 + "</p>",
+                                  headers={"content-type": "text/html"})
+
+        first, second = "https://store.example/?v=1", "https://store.example/?v=2"
+        with mock.patch.object(reader, "_fetch_one", wraps=reader._fetch_one) as fetch:
+            transport = httpx.MockTransport(site)
+            batch = await reader.read_many([first, first, " " + first, first, second], transport=transport)
+            self.assertEqual([p["asked"] for p in batch], [first, second])
+            await reader.read_many([first], transport=transport)
+            self.assertEqual(fetch.await_count, 3)
+        self.assertCountEqual(calls, [first, first, second])
+
+    async def test_invalid_or_crashed_helper_is_unavailable(self):
+        with mock.patch.object(ane_llm, "foundation_supported", return_value=True), \
+                mock.patch.object(ane_llm, "_helper_binary", return_value="probe"), \
+                mock.patch.object(ane_llm.subprocess, "run") as invoke:
+            for status, output in [(-6, ""), (0, "{}"), (0, '{"available":"yes"}'), (1, '{"available":true}')]:
+                invoke.return_value = mock.Mock(returncode=status, stdout=output)
+                self.assertFalse(ane_llm.probe_foundation()["available"])
+
+    async def test_incompatible_sdk_does_not_launch_helper(self):
+        with mock.patch.object(ane_llm.platform, "mac_ver", return_value=("27.1", "", "")), \
+                mock.patch.object(ane_llm.subprocess, "check_output", return_value="26.2"):
+            self.assertFalse(ane_llm._compatible_sdk.__wrapped__())
+
+    async def test_slow_optional_probe_does_not_block_readers(self):
+        release = threading.Event()
+        svc = Svc()
+        try:
+            with mock.patch.object(ane_llm, "probe_foundation",
+                                   side_effect=lambda: {"available": release.wait(5)}) as probe:
+                reads = asyncio.gather(*(ane_llm.ready_for_read(svc) for _ in range(3)))
+                self.assertEqual(await asyncio.wait_for(reads, 2), [False] * 3)
+                release.set()
+                await svc._foundation_probe
+                self.assertTrue(await ane_llm.ready_for_read(svc))
+                probe.assert_called_once()
+        finally:
+            release.set()
 
     async def test_ane_distiller_probe_and_candidates(self):
         info = ane_llm.probe_foundation()

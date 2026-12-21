@@ -145,7 +145,17 @@ low = path.lower()
 def blank(img):
     from PIL import ImageStat
     return max(ImageStat.Stat(img.convert("L")).stddev) < 2.0
-if low.endswith(".pdf"):
+if "describe" in globals():
+    try:
+        out["details"] = describe(path, output=True)
+        if out["details"].get("warning"):
+            out["problems"].append(out["details"]["warning"])
+    except Exception:
+        out["problems"].append("could not verify the file structure")
+if low.endswith((".mp4", ".mov", ".webm", ".mkv", ".wav", ".mp3", ".m4a", ".flac")):
+    if not out.get("details", {}).get("streams"):
+        out["problems"].append("no readable audio or video streams")
+elif low.endswith(".pdf"):
     import pypdfium2 as pdfium
     doc = pdfium.PdfDocument(path)
     out["pages"] = len(doc)
@@ -159,7 +169,7 @@ if low.endswith(".pdf"):
             img.thumbnail((1000, 1000))
             buf = io.BytesIO(); img.convert("RGB").save(buf, "JPEG", quality=70)
             out["images"].append(base64.b64encode(buf.getvalue()).decode())
-elif low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+elif low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".icns", ".bmp", ".tiff")):
     from PIL import Image
     img = Image.open(path)
     out["pages"] = 1
@@ -168,10 +178,13 @@ elif low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
     img.thumbnail((1000, 1000))
     buf = io.BytesIO(); img.convert("RGB").save(buf, "JPEG", quality=70)
     out["images"].append(base64.b64encode(buf.getvalue()).decode())
-elif low.endswith(".docx"):
-    import zipfile
-    with zipfile.ZipFile(path) as z:
-        text = re.sub(r"<[^>]+>", " ", z.read("word/document.xml").decode("utf-8", "replace"))
+elif low.endswith((".zip", ".docx", ".xlsx", ".pptx")):
+    # Never count compressed bytes as readable text. Only read the Word
+    # text after the bounded structure check has accepted the part.
+    if low.endswith(".docx") and "paragraphs" in out.get("details", {}):
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            text = re.sub(r"<[^>]+>", " ", z.read("word/document.xml").decode("utf-8", "replace"))
 else:
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
@@ -303,7 +316,9 @@ def research_tools(svc) -> list:
             return f"Error: {name or 'that'} is not a file in the outputs folder. Give the file's name, as saved there."
         if svc.sandbox is None:
             return "Error: the sandbox is not running, so the file cannot be checked now."
-        code = f"PATH = {json.dumps(f'{SANDBOX_OUTPUTS}/{name}')}\n" + CHECK_SCRIPT
+        import inspect
+        from ..sandbox.describe import describe
+        code = inspect.getsource(describe) + "\n" + f"PATH = {json.dumps(f'{SANDBOX_OUTPUTS}/{name}')}\n" + CHECK_SCRIPT
         session = "check"
         from ..safety.policy import Action
         if not await svc.policy.check(Action("sandbox.exec", session, f"Check {name} in the sandbox",
@@ -318,12 +333,29 @@ def research_tools(svc) -> list:
         pictures = found.pop("images", [])
         if svc.vision and pictures:
             ctx.images.extend(("image/jpeg", data) for data in pictures)
-        lines = [f"{name}: " + (f"{found['pages']} page(s), " if found.get("pages") else "") + f"{found['chars']} characters of text."]
-        lines.append(("Problems: " + "; ".join(found["problems"]) + ".") if found["problems"] else "No problems found.")
+        details = found.get("details") or {}
+        counts = []
+        if found.get("pages"):
+            counts.append(f"{found['pages']} page(s)")
+        if found.get("chars"):
+            counts.append(f"{found['chars']} characters of text")
+        lines = [name + (": " + ", ".join(counts) if counts else "")]
+        problems = list(found["problems"])
+        if details.get("warning") and details["warning"] not in problems:
+            problems.append(str(details["warning"]))
+        if problems:
+            lines.insert(0, "File needs review. " + "; ".join(problems))
+        if details:
+            lines.append("File properties: " + json.dumps(details, ensure_ascii=False)[:950])
+        if not problems and set(details) <= {"bytes"} and not counts:
+            lines.append("Only the file size could be checked. Verify the format and contents separately.")
+        elif not problems:
+            lines.append("Basic checks passed. Verify the requested content separately.")
         if svc.vision and pictures:
             lines.append(f"The first {len(pictures)} page(s) are attached to the next message: look at them as the "
                          "owner will (cut-off tables, unreadable charts, missing labels).")
-        lines.append("Fix what is wrong and check again before you answer.")
+        if problems:
+            lines.append("Fix what is wrong and check again before you answer.")
         return "\n".join(lines)
 
     async def site(args, ctx):
@@ -355,6 +387,6 @@ def research_tools(svc) -> list:
     if svc.sandbox is not None:
         tools.append(Tool(
             "check_file", "Check a file you made in the outputs folder before delivering it: blank pages, "
-            "placeholder data, em dashes, stock phrases; PDF pages are shown to you.",
+            "text layers, dimensions, audio and video streams, word counts and placeholder data. PDF pages are shown to you.",
             _params({"name": STR}, ["name"]), check, sandbox_output=True))
     return tools

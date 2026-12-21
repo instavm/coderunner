@@ -1,18 +1,17 @@
 import asyncio
-import tempfile
-import pathlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from coderunner.core.audit import AuditLog
+from fakes import fixture_directory
 from coderunner.core.config import Config
 from coderunner.safety.policy import Action, Decision, Policy, current_run
 from coderunner.core.store import Store
 
 
 def make_policy(data=None):
-    tmp = pathlib.Path(tempfile.mkdtemp())
+    tmp = fixture_directory()
     config = Config(data or {}, path=tmp / "config.json")
     return Policy(config, Store(":memory:"), AuditLog(tmp / "audit.jsonl"))
 

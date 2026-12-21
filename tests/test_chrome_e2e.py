@@ -11,6 +11,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -25,6 +26,9 @@ from coderunner.core.store import Store
 from test_browser import StubJudge
 
 CHROME = os.environ.get("CODERUNNER_CHROME_E2E", "")
+
+# Temporary test profiles must not wait for access to the owner's login Keychain.
+TEST_PROFILE_ARGS = ["--use-mock-keychain"] if sys.platform == "darwin" else []
 
 PAGES = {
     "/": """<!doctype html><title>Group shop</title><h1>Group shop</h1>
@@ -68,7 +72,7 @@ class ExtensionEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.audit = AuditLog(self.tmp / "audit.jsonl")
         self.bridge = extension.ChromeBridge(audit=self.audit)
         await self.bridge.start()
-        args = [f"--user-data-dir={profile}", "--remote-debugging-pipe", "--no-first-run",
+        args = [*TEST_PROFILE_ARGS, f"--user-data-dir={profile}", "--remote-debugging-pipe", "--no-first-run",
                 "--no-default-browser-check", f"--load-extension={installed['extension_dir']}",
                 "--headless=new", "--window-size=1280,900", self.base + "/outside"]
         # The test keeps a protocol pipe of its own, to check what the extension does from outside.
@@ -231,7 +235,7 @@ class EverydayBrowserEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.bridge = extension.ChromeBridge(audit=self.audit)
         await self.bridge.start()
         self.process = subprocess.Popen(
-            [CHROME, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+            [CHROME, *TEST_PROFILE_ARGS, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
              f"--load-extension={installed['extension_dir']}", "--window-size=1280,900", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         config = Config({"browser": {"mode": "chrome", "allow": ["127.0.0.1"]}}, path=self.tmp / "config.json")

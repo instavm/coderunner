@@ -3,6 +3,7 @@
 // Usage: node attach_check.js BACKGROUND_JS
 const fs = require("fs");
 const vm = require("vm");
+const assert = require("node:assert/strict");
 
 const listener = () => ({addListener() {}});
 const posted = [];
@@ -50,6 +51,20 @@ async function main() {
     if (outcome !== expect) {
       console.error(`tab attached by ${owner}: expected ${expect}, got ${outcome}`);
       process.exit(1);
+    }
+    if (outcome === "attached") {
+      context.chrome.tabs.get = async id => ({id, groupId: 4});
+      context.chrome.tabGroups.query = async () => [{id: 4}];
+      context.chrome.tabGroups.get = async () => ({id: 4, title: "CodeRunner"});
+      const calls = [];
+      context.chrome.debugger.sendCommand = async ({tabId}, method, params) => calls.push([tabId, method, params]);
+      for (const cacheDisabled of [true, false]) {
+        await context.tabCommand("tab:7", "Network.setCacheDisabled", {cacheDisabled});
+      }
+      assert.deepEqual(calls, [[7, "Network.setCacheDisabled", {cacheDisabled: true}],
+                               [7, "Network.setCacheDisabled", {cacheDisabled: false}]]);
+      await assert.rejects(context.tabCommand("tab:7", "Network.clearBrowserCache", {}), /not available/);
+      await assert.rejects(context.tabCommand("tab:8", "Network.setCacheDisabled", {}), /Session/);
     }
   }
   // The daemon learns the extension's version when it connects.

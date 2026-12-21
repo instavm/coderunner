@@ -290,6 +290,68 @@ class ManageTests(SchedulerTestCase):
 
 
 class TickTests(SchedulerTestCase):
+    async def test_unavailable_readings_keep_the_last_successful_check(self):
+        row = self.s.add("watch", "every 30m", "Check status", on_change=True, now=FRI)
+        self.h.reply = "Open"
+        await self.s.tick(FRI + timedelta(minutes=30))
+        await self.s.tick(FRI + timedelta(minutes=60))
+        self.h.reply = " "
+        await self.s.tick(FRI + timedelta(minutes=90))
+        current = self.s.get(row["id"])
+        self.assertEqual(current["last_status"], "no_result")
+        self.assertEqual(current["last_reply"], "Open")
+        self.h.fail.add("watch")
+        await self.s.tick(FRI + timedelta(minutes=120))
+        current = self.s.get(row["id"])
+        self.assertEqual(current["last_success"], (FRI + timedelta(minutes=60)).timestamp())
+        self.assertEqual(len(self.h.delivered), 1)
+
+    async def test_editing_a_watch_restarts_comparison_only_for_a_new_request(self):
+        sid = self.s.add("A", "every 30m", "Check A", on_change=True, now=FRI)["id"]
+        await self.s.tick(FRI + timedelta(minutes=30))
+        self.s.update(sid, name="Renamed", prompt="Check A ", now=FRI)
+        await self.s.tick(FRI + timedelta(minutes=60))
+        self.assertEqual(len(self.h.delivered), 1)
+        revised = self.s.update(sid, prompt="Check B")
+        self.assertFalse(revised["last_reply"])
+        self.assertFalse(revised["last_run"])
+        await self.s.tick(FRI + timedelta(minutes=90))
+        self.assertEqual(len(self.h.delivered), 2)
+
+    async def test_old_run_cannot_deliver_after_edit_or_replacement(self):
+        for operation in ("edit", "remove", "pause"):
+            sid = self.s.add("A", "every 30m", "Check A", on_change=True, now=FRI)["id"]
+            self.h.gate = asyncio.Event()
+            tick = asyncio.create_task(self.s.tick(FRI + timedelta(minutes=30)))
+            for _ in range(20):
+                if self.h.runs:
+                    break
+                await asyncio.sleep(0)
+            self.assertTrue(self.h.runs)
+            if operation == "edit":
+                self.s.update(sid, prompt="Check B")
+                self.s.update(sid, prompt="Check A")
+            elif operation == "remove":
+                self.s.remove(sid)
+                sid = self.s.add("A", "every 30m", "Check A", on_change=True, now=FRI)["id"]
+            else:
+                self.s.set_enabled(sid, False)
+            self.h.gate.set()
+            await tick
+            self.assertFalse(self.h.delivered)
+            self.assertFalse(self.s.get(sid)["last_run"])
+            self.h.runs.clear()
+            self.s.remove(sid)
+
+    async def test_watch_preserves_meaningful_clocks_and_non_latin_updates(self):
+        self.s.add("watch", "every 30m", "Check status", on_change=True, now=FRI)
+        replies = ["Departure at 08:45. Checked at 07:30", "Departure at 08:45. Checked at 08:00",
+                   "Departure at 09:30. Checked at 08:30", "延着", "欠航", "欠航"]
+        for n, reply in enumerate(replies, 1):
+            self.h.reply = reply
+            self.assertEqual(await self.s.tick(FRI + timedelta(minutes=30*n)), 1)
+        self.assertEqual([text for _, _, text in self.h.delivered], [replies[i] for i in (0, 2, 3, 4)])
+
     async def test_runs_only_when_due_and_delivers(self):
         row = self.s.add("brief", "daily 08:00", "Summarise", "telegram", "chat-1", now=ny(2026, 10, 9, 7, 0))
         self.assertEqual(await self.s.tick(ny(2026, 10, 9, 7, 59)), 0)

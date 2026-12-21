@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld("coderunnerShell", {
   // Developer mode (the Help menu): whether it is on as the page loads, and word when it changes.
   developerMode: () => ipcRenderer.invoke("developer-mode"),
   onDeveloperMode: (callback) => ipcRenderer.on("developer-mode", (_, on) => callback(on === true)),
+  recipeTimers: request => ipcRenderer.invoke("recipe-timers", request),
+  onTimers: callback => ipcRenderer.on("timers-changed", (_, timers) => callback(timers)),
   // The computer panel's Browser tab: the page draws its tabs and buttons and says where the shell puts the
   // browser itself; it never touches the pages in it.
   browser: {

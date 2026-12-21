@@ -145,6 +145,9 @@ class Daemon:
         self._copies_left = True    # copies a run before this start may have left in the sandbox (_forget_copies)
         self._servers: list[uvicorn.Server] = []
         self._tasks: list[asyncio.Task] = []
+        # Model transports can be shared across brokers or retained as a
+        # fallback. The daemon owns them until all workers have stopped.
+        self._model_clients = []
         self._routine_runs: dict[int, str] = {}     # routine id -> the task of its latest run in an app thread
         self._stop: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -495,8 +498,7 @@ class Daemon:
         if claude is not None:
             # A model with room to read gets more of each page at once, and links whole enough to cite: a local
             # 9B model is given 12,000 characters and addresses cut to 60.
-            from ..browser import page
-            svc.browser.page_chars, page.LINK_CHARS = claude.page_chars, claude.link_chars
+            svc.browser.page_chars, svc.browser.link_chars = claude.page_chars, claude.link_chars
         if self.config.get("browser.mode") == "computer" and self.config.get("browser.mac_switch", True) is not False:
             # A site that turns the sandbox's Chrome away may go on in the app's own browser on this computer, with
             # the owner's OK. On Linux too: without it the only way past such a site was a Chrome window of its own.
@@ -505,7 +507,7 @@ class Daemon:
             svc.app_browser = AppBridge(audit=audit)
             mac_launcher = MacLauncher(svc.app_browser)
             mac = BrowserBroker(self.config, svc.policy, audit, launcher=mac_launcher, decider=decider, mode="mac")
-            mac.page_chars = svc.browser.page_chars
+            mac.page_chars, mac.link_chars = svc.browser.page_chars, svc.browser.link_chars
             svc.browser = BrowserSwitch(svc.browser, mac, svc.policy, audit, launcher=mac_launcher,
                                         bridge=svc.app_browser, config=self.config)
         from ..agent.memory import Memory
@@ -537,6 +539,9 @@ class Daemon:
             if file_model and ollama else None
         if file_embedder is not None and embed_llm is not svc.llm:
             file_embedder.recover = self._restart_embedding
+        for client in (guard_model, decider.model if decider else None, embed_llm, file_embedder):
+            if client is not None and client is not svc.llm and all(client is not c for c in self._model_clients):
+                self._model_clients.append(client)
         svc.files = FileIndex(
             self.config, store, audit, file_embedder,
             should_yield=lambda: bool(svc.pool and svc.pool.should_yield_indexing(
@@ -595,6 +600,7 @@ class Daemon:
             from ..safety.decision import DecisionModel
             local = DecisionModel(runtime.base_url, alias, api="chat")
             local.prepare = lambda: asyncio.to_thread(runtime.start)
+            self._model_clients.append(local)
             local.fallback = decider.model
             decider.model = local
         if local_judge:
@@ -621,10 +627,16 @@ class Daemon:
                 return "No model is set up yet. Open the app to set one up, or run `coderunner setup`."
             return ("No local chat model is set up (search mode). Use the search tools from your own agent over "
                     "MCP (`coderunner mcp --tools search`), or run `coderunner setup` to add a model.")
+        from .tasks import ModelNotStarted, remote_route
+        # Tasks keep the destination reviewed at creation. Direct requests
+        # enter here immediately after review, before any model or thread wait.
+        expected_route = getattr(events, "route", None)
+        if not remote and not isinstance(expected_route, str):
+            expected_route = remote_route(self.svc)[1]
         ready = getattr(self, "model_ready", None)
         if ready is not None and not remote:
             await ready(events=events)          # still loading after a login or a restart: it waits
-        agent = await self.claude_agent() if remote else self.svc.agent
+        retry = getattr(events, "retry_target", None) if remote else None
         speaker = getattr(self, "speaker", None)
         if speaker is not None and not remote:
             # Where voice and the assistant's model take turns, voice ends now and the model is loaded again.
@@ -645,11 +657,50 @@ class Daemon:
                 ctx.taint()
             for source in getattr(events, "private_sources", None) or ():
                 ctx.holds(source)           # a research part: what its brief may carry (agent.research)
-            if remote:
-                self.svc.audit.write("task.remote", conversation=conversation, model=agent.llm.model)
+            if not remote and remote_route(self.svc)[1] != expected_route:
+                reason = "The model destination changed. Review your request and send it again."
+                if task:
+                    raise ModelNotStarted(reason)
+                if hasattr(events, "incomplete"):
+                    events.incomplete = True
+                return reason
+            # Interactive app and web sends already reviewed the destination at the gateway.
+            # Scheduled work and incoming channel messages have no foreground send button.
+            if not remote and (origin.startswith(("schedule:", "followup:")) or channel not in ("app", "web")):
+                host, route = remote_route(self.svc)
+                if route:
+                    from ..safety.policy import Action, current_run
+                    import hashlib
+                    source = ("this routine" if origin.startswith("schedule:") else
+                              "this follow-up" if origin.startswith("followup:") else f"this {channel} chat")
+                    scope = (route, origin, conversation, text if origin.startswith("schedule:") else "")
+                    target = hashlib.sha256(repr(scope).encode()).hexdigest()
+                    summary = (f"Allow {source} to use {host}? The request, relevant history, file contents, "
+                               "recognized text and tool results may be shared. API charges may apply.")
+                    token = current_run.set(ctx)
+                    try:
+                        allowed = await self.svc.policy.check(Action("model.share", target, summary), origin=origin)
+                    finally:
+                        current_run.reset(token)
+                    if not allowed or remote_route(self.svc)[1] != route:
+                        if hasattr(events, "incomplete"):
+                            events.incomplete = True
+                        return "I didn’t send this request to the remote model. The task hasn’t run."
+            # Select the agent only after all waits and the final consent check.
+            if retry:
+                agent = await self.retry_agent(retry["token"])
+            elif remote:
+                agent = await self.claude_agent()
+            else:
+                agent = self.svc.agent
             try:
+                if remote:
+                    self.svc.audit.write("task.remote", conversation=conversation, model=agent.llm.model)
                 return await agent.run(ctx, text, images=images)
             finally:
+                if retry:
+                    with contextlib.suppress(Exception):
+                        await agent.llm.aclose()
                 if tracker is not None and ctx.expired:
                     tracker.ask(conversation, ctx.expired)      # reminded later (server.tracker)
                 if getattr(ctx, "_copied", False) or getattr(self, "_copies_left", False):
@@ -669,6 +720,24 @@ class Daemon:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(sandbox_files.forget_pending(sandbox, keep=running), COPIES_WAIT)
         self._copies_left = bool(sandbox_files.pending())
+
+    async def retry_agent(self, token: str):
+        """Resolve the confirmed profile again. Never switch the active model or borrow a different key."""
+        from ..agent.loop import Agent
+        from ..agent.tools import ToolRegistry
+        from ..models import profiles, remote
+
+        target = profiles.retry_target(self.config, token)
+        if target["provider"] == remote.PROVIDER:
+            from ..core.claude import Claude
+            await asyncio.to_thread(remote.install_sdk, lambda _: None)
+            llm = Claude(remote.key(), target["model"])
+        else:
+            profile = profiles.find(self.config, target["id"])
+            llm = await asyncio.to_thread(remote.server_client, profile, api_key=profiles.profile_key(target["id"]))
+            llm.rename = None
+        tools = [tool for name, tool in self.svc.registry.tools.items() if name != "browser_task"]
+        return Agent(self.svc, llm, ToolRegistry(self.svc, tools))
 
     async def claude_agent(self):
         """An agent on Anthropic's API for one task the owner sent there, with the kept key, beside the local model
@@ -720,8 +789,16 @@ class Daemon:
         tainted = bool(self.svc.store.get_kv(f"schedule:tainted:{schedule['id']}"))
         if channel == "app" and schedule.get("chat_id") and getattr(self, "tasks", None) is not None:
             return await self._run_routine_in_app(schedule, tainted)
-        return await self.handle_message(channel, chat_id, schedule["prompt"], origin=f"schedule:{schedule['id']}",
-                                         tainted=tainted)
+        # A failed observation must not replace the baseline or trigger an
+        # alert. Channel runs have no task row, so keep only their completion flag.
+        def observe(event):
+            pass
+
+        observe.incomplete = True
+        watch = schedule.get("on_change")
+        answer = await self.handle_message(channel, chat_id, schedule["prompt"], origin=f"schedule:{schedule['id']}",
+                                           tainted=tainted, events=observe if watch else None)
+        return self.svc.scheduler.checked_reply(schedule, answer, incomplete=observe.incomplete)
 
     async def _run_routine_in_app(self, schedule: dict, tainted: bool) -> str:
         """A routine made in an app conversation runs as a task in that conversation: the thread shows the run
@@ -740,7 +817,9 @@ class Daemon:
         if ended.get("status") == "failed":
             raise RuntimeError("the run failed; its thread says how")
         # The answer is in the thread already; it is passed on only for the desktop notification.
-        return (ended.get("reply") or "") if ended.get("status") == "done" else ""
+        reply = (ended.get("reply") or "") if ended.get("status") == "done" else ""
+        incomplete = bool(schedule.get("on_change") and self.tasks.incomplete_tasks([task["id"]]))
+        return self.svc.scheduler.checked_reply(schedule, reply, incomplete=incomplete, in_app=True)
 
     async def _follow_up_check(self, row: dict, prompt: str) -> None:
         """A follow-up's look (server.tracker), in its thread: an app thread's as a task there, a channel's as a
@@ -969,6 +1048,10 @@ class Daemon:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+        for client in self._model_clients:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+        self._model_clients.clear()
         await svc.sandbox.aclose()
         await svc.llm.aclose()
 
@@ -1007,12 +1090,15 @@ def main() -> None:
         log.error("Another CodeRunner daemon is already running for %s; this one stops. `coderunner down` stops "
                   "the other.", paths.home())
         raise SystemExit(1)
-    daemon = Daemon()
-    asyncio.run(daemon.run())
-    if daemon.restart_requested:
-        # In place, so a login service or `coderunner up` keeps the process it started.
-        log.info("starting again with the new configuration")
-        os.execv(sys.executable, [sys.executable, "-m", "coderunner", "daemon"])
+    # Keep the lock through exec. On a normal shutdown or an exception,
+    # release it explicitly, including when embedded in another process.
+    with contextlib.nullcontext() if lock is True else lock:
+        daemon = Daemon()
+        asyncio.run(daemon.run())
+        if daemon.restart_requested:
+            # In place, so a login service or `coderunner up` keeps the process it started.
+            log.info("starting again with the new configuration")
+            os.execv(sys.executable, [sys.executable, "-m", "coderunner", "daemon"])
 
 
 if __name__ == "__main__":

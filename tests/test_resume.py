@@ -123,6 +123,123 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
     def events(self, kind, conversation):
         return [e for e in self.bus.since(0, conversation=conversation) if e["type"] == kind]
 
+    async def test_background_consent_is_checked_before_any_remote_turn(self):
+        self.svc.remote = {"provider": "anthropic", "model": "fixture"}
+        for approve in (False, True):
+            task = self.tasks.start("app:weather", "Summarize my day", "schedule:42")
+            for _ in range(100):
+                if self.svc.policy.pending():
+                    break
+                await asyncio.sleep(0.01)
+            [review] = self.svc.policy.pending()
+            self.assertEqual(review.kind, "model.share")
+            self.assertIn("Anthropic", review.summary)
+            self.assertFalse(self.llm.requests)
+            self.svc.policy.decide(review.id, approve)
+            await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+            self.assertEqual(bool(self.llm.requests), approve)
+            if not approve:
+                self.assertTrue(self.events("done", "app:weather")[-1]["incomplete"])
+
+    async def test_routine_cannot_use_a_stale_remote_agent_after_waiting_for_its_thread(self):
+        conversation = "app:forecast"
+        self.svc.remote = {"provider": "anthropic", "model": "forecast"}
+        lock = self.tasks.daemon._locks[conversation] = asyncio.Lock()
+        reached = asyncio.Event()
+
+        async def make_way():
+            reached.set()
+
+        self.tasks.daemon.speaker = types.SimpleNamespace(turns=types.SimpleNamespace(make_way=make_way))
+        async with lock:
+            task = self.tasks.start(conversation, "Read the tide table", "schedule:25")
+            await asyncio.wait_for(reached.wait(), 3)
+            local = FakeLLM()
+            self.svc.remote = None
+            self.svc.llm = local
+            self.svc.agent = Agent(self.svc, local, self.svc.registry)
+        result = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual(len(self.llm.requests), 0)
+        self.assertEqual(len(local.requests), 0)
+        self.assertIn("destination changed", result["reply"])
+        self.assertFalse(self.svc.policy.pending())
+
+    async def test_local_request_cannot_move_to_cloud_during_preparation(self):
+        async def switch(slot):
+            self.svc.remote = {"provider": "anthropic", "model": "forecast"}
+
+        with mock.patch.object(self.tasks, "_fresh_slot", switch):
+            task = self.tasks.start("app:ledger", "Check the draft ledger", "owner")
+            result = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertFalse(self.llm.requests)
+        self.assertIn("destination changed", result["reply"])
+
+    async def test_unread_follow_up_cannot_move_to_another_endpoint_at_task_end(self):
+        self.llm.script = [NEVER]
+        task = self.tasks.start("app:reports", "Draft the report", "owner")
+        await asyncio.wait_for(self.llm.waiting.wait(), 3)
+        emit = self.tasks._steerable("app:reports")
+        self.tasks.start("app:reports", "Add the private appendix", "owner")
+        self.svc.remote = {"provider": "anthropic", "model": "fixture"}
+        with self.assertRaisesRegex(ValueError, "destination changed"):
+            self.tasks.start("app:reports", "Read my notes", "owner")
+        self.assertEqual(len(emit.steers), 1)
+        self.tasks._follow_up(emit, "done")
+        self.assertEqual(len(self.tasks.tasks("app:reports")), 1)
+        self.assertTrue(any("didn’t send" in e["text"] for e in self.events("note", "app:reports")))
+        self.tasks.cancel(task["id"])
+        await asyncio.wait_for(self.tasks.wait(task["id"]), 3)
+
+    async def test_approval_for_one_server_cannot_authorize_a_replacement(self):
+        self.svc.remote = {"provider": "openai", "host": "models.example", "model": "fixture",
+                           "base_url": "https://models.example/first"}
+        for change in (True, False):
+            task = self.tasks.start("app:weather", "Read the forecast", "schedule:31")
+            for _ in range(100):
+                if self.svc.policy.pending():
+                    break
+                await asyncio.sleep(0.01)
+            [review] = self.svc.policy.pending()
+            self.assertEqual(review.kind, "model.share")
+            self.assertFalse(self.llm.requests)
+            if change:
+                self.svc.remote["base_url"] = "https://models.example/second"
+            self.svc.policy.decide(review.id, True)
+            await asyncio.wait_for(self.tasks.wait(task["id"]), 3)
+            self.assertEqual(len(self.llm.requests), int(not change))
+            self.assertEqual(bool(self.events("done", "app:weather")[-1].get("incomplete")), change)
+
+    async def test_normal_local_task_never_moves_to_a_remote_server_on_restart(self):
+        self.llm.script = [NEVER, answer("Should not run")]
+        task = self.tasks.start("app:local", "Summarize my files", "admin-token")
+        await asyncio.wait_for(self.llm.waiting.wait(), 5)
+        await self.restart()
+        count = len(self.llm.requests)
+        self.svc.remote = {"provider": "anthropic", "model": "test"}
+        self.tasks.resume()
+        row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual((row["status"], len(self.llm.requests)), ("failed", count))
+        self.assertIn("destination changed", row["reply"])
+
+    async def test_files_only_survives_restart_and_refuses_a_remote_model(self):
+        for remote in (False, True):
+            self.llm.script = [NEVER, call(("click", {})), answer("Done"), answer("Done")]
+            task = self.tasks.start(f"app:files{remote}", "Read the lease", "admin-token", files_only=True)
+            await asyncio.wait_for(self.llm.waiting.wait(), 5)
+            await self.restart()
+            count = len(self.llm.requests)
+            if remote:
+                self.svc.remote = {"provider": "server", "host": "api.openai.com"}
+            self.assertEqual(self.tasks.resume(), [task["id"]])
+            row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+            self.assertEqual(self.ran, [])
+            if remote:
+                self.assertEqual(len(self.llm.requests), count)
+                self.assertEqual(row["status"], "failed")
+            else:
+                self.assertTrue(self.events("done", "app:filesFalse")[0]["files_only"])
+                self.assertTrue(self.events("done", "app:filesFalse")[0]["incomplete"])
+
     async def test_a_restart_while_the_model_writes_sends_the_same_request_again_with_the_run_restored(self):
         self.llm.script = [call(("read_page", {})), NEVER, answer("Dosa is ₹90; booked.")]
         task = self.tasks.start("app:a", "Book dinner", "admin-token")
@@ -165,7 +282,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_call_that_only_reads_runs_again_and_one_that_may_have_changed_something_does_not(self):
         self.hold = {"click"}
-        self.llm.script = [call(("read_page", {}), ("click", {}), ("look", {})), answer("Held a table.")]
+        self.llm.script = [call(("read_page", {}), ("click", {}), ("look", {}), ("look", {})), answer("Held a table.")]
         task = self.tasks.start("app:b", "Hold a table", "admin-token")
         await asyncio.wait_for(self.inside.wait(), 5)
         await self.restart()
@@ -174,7 +291,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "done")
         self.assertEqual(self.ran, ["read_page", "click"])      # the page read is kept, the click not run again
         results = [m["content"] for m in self.llm.requests[-1] if m["role"] == "tool"]
-        self.assertEqual(results, ["<untrusted>Menu: dosa ₹90</untrusted>", INTERRUPTED, SKIPPED])
+        self.assertEqual(results, ["<untrusted>Menu: dosa ₹90</untrusted>", INTERRUPTED, SKIPPED, SKIPPED])
         self.assertTrue(self.tasks_ctx(task["id"]).tainted)     # from the kept result's state
 
         # A read the daemon went under is simply read again.
@@ -188,6 +305,19 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
         self.assertEqual((row["status"], self.ran), ("done", ["look", "look"]))
         self.assertEqual([m["content"] for m in self.llm.requests[-1] if m["role"] == "tool"], ["Two tables free."])
+
+    async def test_restart_keeps_a_completed_action_when_the_following_read_was_interrupted(self):
+        self.hold = {"look"}
+        self.llm.script = [call(("click", {}), ("look", {})), answer("Held a table.")]
+        task = self.tasks.start("app:held", "Hold a table and check availability", "admin-token")
+        await asyncio.wait_for(self.inside.wait(), 5)
+        await self.restart()
+        self.tasks.resume()
+        row = await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(self.ran, ["click", "look", "look"])
+        results = [m["content"] for m in self.llm.requests[-1] if m["role"] == "tool"]
+        self.assertEqual(results, ["Clicked: the table is held.", "Two tables free."])
 
     async def test_after_a_restart_a_run_that_used_the_browser_is_told_to_look_again(self):
         self.llm.script = [call(("browser_click", {})), NEVER, answer("ok")]
@@ -332,6 +462,38 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["content"] for m in self.llm.requests[-1][-2:]],
                          ["Second", "Asha adds while you work: In French"])
         self.assertEqual(self.events("note", "app:q2"), [])         # it had not started: nothing to say
+
+    async def test_unread_file_and_correction_survive_restart_in_send_order(self):
+        info = {"id": "abcd12345678", "name": "hours.txt", "kind": "text", "size": 42}
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def prepare(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            await asyncio.sleep(0)
+            return "Attached hours.txt", [], [info]
+
+        self.llm.script = [NEVER, answer("Sunday hours")]
+        with mock.patch("coderunner.files.attached.describe", return_value=info), \
+                mock.patch("coderunner.files.attached.for_the_model", prepare):
+            task = self.tasks.start("app:shop", "Check opening hours", "admin-token")
+            await asyncio.wait_for(self.llm.waiting.wait(), 5)
+            first = self.tasks.start("app:shop", "Saturday", "admin-token", attachments=[info["id"]])
+            await asyncio.wait_for(started.wait(), 5)
+            last = self.tasks.start("app:shop", "Sunday instead", "admin-token")
+            await self.restart()
+            await asyncio.wait_for(stopped.wait(), 5)
+            self.assertEqual(self.tasks.resume(), [task["id"]])
+            await asyncio.wait_for(self.tasks.wait(task["id"]), 5)
+        self.assertEqual([e["ids"] for e in self.events("steer_taken", "app:shop")],
+                         [[first["steer"], last["steer"]]])
+        self.assertEqual(len(self.llm.requests), 2)
+        self.assertIn("Saturday\n\nAttached hours.txt", self.llm.requests[1][-2]["content"])
+        self.assertIn("Sunday instead", self.llm.requests[1][-1]["content"])
 
     async def test_a_claude_task_resumes_on_claude(self):
         self.llm.script = [NEVER, answer("Done on Claude.")]

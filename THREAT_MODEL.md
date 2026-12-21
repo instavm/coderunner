@@ -31,9 +31,10 @@ directories the owner mounted. It does not make the code safe to run; it limits 
    any `--mount` the owner adds under `/workspace`, read-only unless `:rw`.
 3. **API.** Port 8222. Every route except `GET/HEAD /health` needs the bearer token; Host and Origin headers must
    name the sandbox. In Apple `container`'s default network the guest has an address on the host's private
-   VM network (`coderunner.local`); Docker Compose and the `none` network mode publish it on `127.0.0.1` only.
-4. **Network out of the guest.** Unrestricted by default. `--network none` puts the guest on a host-only network
-   with no route to the internet or the LAN.
+   VM network (`coderunner.local`); Docker Compose and the `none` and `proxy` network modes publish it on `127.0.0.1` only.
+4. **Network out of the guest.** Unrestricted by default. On Apple `container`, `--network none` puts the guest on a host-only network
+   with no direct route to the internet or the LAN. With `--network proxy`, the guest uses the host's egress
+   proxy for approved destinations. These installer modes are unavailable on Docker.
 
 ## Threats
 
@@ -43,7 +44,7 @@ directories the owner mounted. It does not make the code safe to run; it limits 
 | 2 | A website open in the owner's browser posts to `coderunner.local:8222` (CSRF, DNS rebinding). | The browser has no token. Host and Origin must be one of the sandbox's own names. | None known. |
 | 3 | Code escapes the guest to the host. | VM isolation with Apple `container`. | Hypervisor or VM bugs. Under Docker, a kernel exploit reaches the host. The guest runs as root. |
 | 4 | Code reads or changes host files. | Only the directories listed above are mounted. Extra mounts are read-only unless `:rw`. | Anything mounted read-write can be changed or deleted. A file written to `skills/user` persists and is later read by agents as a skill. |
-| 5 | Code sends data out (mounted files, outputs, anything it fetched). | `--network none`. | In the default mode there is no egress filter. There is no allowlist mode on `main`. |
+| 5 | Code sends data out (mounted files, outputs, anything it fetched). | `--network none` or `--network proxy` on Apple container. | Default networking has no egress filter. Approved hosts can still receive sensitive data in proxy mode. |
 | 6 | Code attacks the LAN or the host's services (router admin pages, other machines, services on the host). | `--network none`. | In the default mode the guest can reach the LAN and the host like any other machine on it. |
 | 7 | The browser tool is pointed at an internal address, directly or through a redirect, frame or subresource (SSRF), to reach Jupyter, the host gateway or the LAN. | Only public `http(s)` addresses. Every request the page makes goes through a route that checks its resolved addresses with `is_global`, which also refuses `100.64.0.0/10`. 30 s timeout, page text capped at 200,000 characters. | Chromium resolves the name again when it connects, so a name that changes address between the check and the connection is not caught. Page routes do not see WebSocket traffic, service workers or the first request of a popup. Code in the guest can reach the same addresses directly; this guard matters when only the browser tool is exposed. |
 | 8 | A skill archive writes outside its directory or exhausts the disk. | Paths resolved and checked before extraction, only regular files and directories accepted, symlinks refused, 200 MB unpacked limit. A bad archive is set aside. | None known. |
@@ -63,6 +64,5 @@ directories the owner mounted. It does not make the code safe to run; it limits 
 ## Planned
 
 - Sign published images and verify signature and provenance in the installer (item 12).
-- An egress mode that allows package registries and asks the owner before other hosts (items 5 and 6).
 - An end-to-end install test in CI. Apple `container` cannot run on GitHub's hosted macOS runners, so Docker is
   tested there and the Apple path on a Mac before each release.

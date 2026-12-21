@@ -16,6 +16,8 @@ import json
 import time
 from typing import Any
 
+from ..connectors.redact import LINK_MASK, private_browser_url, redact_browser_links
+
 RESTARTS_ALLOWED = 3        # resumed this many times without finishing, a task ends as failed
 INTERRUPTED = ("Error: the assistant restarted while this step was running, so it is not known whether it took "
                "effect. Check the current state (look at the page, the file or the result) before repeating it.")
@@ -25,8 +27,24 @@ BROWSER_MOVED = ("[Not a new request] The assistant restarted while you worked o
 # The run's own state kept with its conversation: sets as lists, the long lists cut to their latest entries.
 CTX_FIELDS = {"loaded_tools": set, "tainted": None, "content_tainted": None, "private_sources": set, "shared": set, "plan": None,
               "shown": None, "told": None, "found": None, "said": 60, "read": 40, "unanswered": None, "known": set,
-              "found_files": 100, "interim": None, "trail": 100, "sites_noted": set, "heard": None, "ledger": None,
-              "expired": None}
+              "documents_read": set, "document_versions": None, "partial_lines": None,
+              "denied_documents": set, "staged_inputs": set,
+              "found_files": 100, "interim": None, "trail": 100,
+              "sites_noted": set, "heard": None, "ledger": None,
+              "uncertain_sandbox_actions": set, "dispatched_writes": set, "batch_superseded": None, "expired": None}
+
+
+def _saved_visit(visit: dict) -> dict:
+    """Keep the live browser state intact while removing private links from its checkpoint."""
+    saved = {}
+    for key, value in visit.items():
+        if isinstance(value, str):
+            if key in {"url", "requested_url"}:
+                value = LINK_MASK if private_browser_url(value) else value
+            elif key != "action":
+                value = redact_browser_links(value)
+        saved[key] = value
+    return saved
 
 
 def ctx_state(ctx) -> dict:
@@ -37,6 +55,8 @@ def ctx_state(ctx) -> dict:
             value = sorted(value or ())
         elif isinstance(kind, int) and isinstance(value, list):
             value = value[-kind:]
+            if name == "trail":
+                value = [_saved_visit(visit) for visit in value]
         state[name] = value
     return state
 

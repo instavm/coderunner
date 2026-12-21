@@ -8,7 +8,6 @@ CODERUNNER_APP_SHOTS=folder keeps the screenshots.
 
 import asyncio
 import base64
-import contextlib
 import http.server
 import json
 import os
@@ -54,9 +53,13 @@ class _Pages(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/cookie":
             status, body = 200, f"<!doctype html><title>Cookie</title><p>cookie: {self.headers.get('Cookie', 'none')}</p>"
+        elif path == "/shelf":
+            status, body = 200, f"<title>Library</title><h1>{self.server.copies} copies left</h1>"
         else:
             status, body = PAGES.get(path, (404, ""))
         self.send_response(status)
+        if path == "/shelf":
+            self.send_header("Cache-Control", "public, max-age=3600")
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         self.wfile.write(body.encode())
@@ -69,22 +72,30 @@ class _Pages(http.server.BaseHTTPRequestHandler):
 class AppBrowserEndToEnd(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.shots = pathlib.Path(os.environ.get("CODERUNNER_APP_SHOTS") or self.tmp / "shots")
         self.shots.mkdir(parents=True, exist_ok=True)
-        self._home = os.environ.get("CODERUNNER_HOME")
-        os.environ["CODERUNNER_HOME"] = str(self.tmp / "h")
+        home = mock.patch.dict(os.environ, CODERUNNER_HOME=str(self.tmp / "h"))
+        home.start()
+        self.addCleanup(home.stop)
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Pages)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addAsyncCleanup(asyncio.to_thread, self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.audit = AuditLog(self.tmp / "audit.jsonl")
         self.bridge = AppBridge(audit=self.audit)
         await self.bridge.start()
+        self.addAsyncCleanup(self.bridge.stop)
         from coderunner.core import paths
         env = {**os.environ, "CODERUNNER_APP_DIR": str(ROOT / "app"), "CODERUNNER_ASSISTANT": str(paths.assistant_dir()),
                "CODERUNNER_APP_DATA": str(self.tmp / "electron")}
+        self.host_errors = tempfile.TemporaryFile()
+        self.addCleanup(self.host_errors.close)
         self.host = await asyncio.create_subprocess_exec(
             ELECTRON, str(ROOT / "tests" / "js" / "app_browser_host.js"), env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.host_errors)
+        self.addAsyncCleanup(self.stop_host)
         self.assertEqual(await self.answer(), {"ready": True})
         self.config = Config({
             "browser": {"mode": "computer", "allow": ["127.0.0.1"]},
@@ -93,24 +104,27 @@ class AppBrowserEndToEnd(unittest.IsolatedAsyncioTestCase):
         self.policy = Policy(self.config, Store(":memory:"), self.audit)
         self.broker = BrowserBroker(self.config, self.policy, self.audit, decider=StubJudge(),
                                     launcher=AppLauncher(self.bridge, wait=30), mode="mac")
+        self.addAsyncCleanup(self.broker.stop)
         self.assertIsNotNone(await self.bridge.wait(30), "the app's browser did not connect")
 
-    async def asyncTearDown(self):
-        await self.broker.stop()
-        with contextlib.suppress(Exception):
-            await self.tell("quit")
+    async def stop_host(self):
+        # A successful last command is not a successful process exit. Check both,
+        # including when a test or its setup failed before the last assertion.
+        async def quit_and_wait():
+            if self.host.returncode is None:
+                self.assertEqual(await self.tell("quit"), {"ok": True})
+            await self.host.wait()
+
         try:
-            await asyncio.wait_for(self.host.wait(), 10)
-        except asyncio.TimeoutError:
-            self.host.kill()
-        await self.bridge.stop()
-        await asyncio.to_thread(self.server.shutdown)
-        self.server.server_close()
-        if self._home is None:
-            os.environ.pop("CODERUNNER_HOME", None)
-        else:
-            os.environ["CODERUNNER_HOME"] = self._home
-        shutil.rmtree(self.tmp, ignore_errors=True)
+            await asyncio.wait_for(quit_and_wait(), 10)
+        finally:
+            if self.host.returncode is None:
+                self.host.kill()
+                await self.host.wait()
+            if self.host.returncode != 0:
+                self.host_errors.seek(0)
+                detail = self.host_errors.read()[-2000:].decode(errors="replace")
+                self.fail(f"Electron test host {self.host.pid} exited with {self.host.returncode}. {detail}")
 
     async def answer(self) -> dict:
         return json.loads(await asyncio.wait_for(self.host.stdout.readline(), 30))
@@ -122,6 +136,14 @@ class AppBrowserEndToEnd(unittest.IsolatedAsyncioTestCase):
 
     def refs(self):
         return {info["name"]: ref for ref, info in self.broker._refs[self.broker._active].items()}
+
+    async def test_fresh_visit_reads_changed_inventory_in_the_app_browser(self):
+        url = self.base + "/shelf"
+        self.server.copies = 12
+        self.assertIn("12 copies left", (await self.broker.open(url))["content"])
+        self.server.copies = 5
+        latest = await self.broker.open(url, fresh=True)
+        self.assertIn("5 copies left", latest.get("content", ""), latest)
 
     async def test_the_broker_drives_the_apps_browser_and_sees_a_wall_for_what_it_is(self):
         opened = await self.broker.open(self.base + "/")
@@ -166,6 +188,29 @@ class AppBrowserEndToEnd(unittest.IsolatedAsyncioTestCase):
         answer = await self.tell("act " + json.dumps(request))
         self.assertTrue(answer["ok"], answer)
         return answer["result"]
+
+    async def test_late_tab_commands_cannot_use_a_replacement_page(self):
+        self.server.copies = 7
+        shelf = self.base + "/shelf"
+        self.assertIn("7 copies left", (await self.broker.open(shelf))["content"])
+        first = next(t["id"] for t in (await self.tell("state"))["state"]["tabs"] if t["active"])
+        self.assertTrue(await self.act(action="copy", id=first, url=shelf))
+        self.assertTrue((await self.broker.navigate(self.base + "/popup"))["ok"])
+        with self.subTest("same tab, different address"):
+            self.assertFalse(await self.act(action="open-outside", id=first, url=shelf))
+        self.assertTrue((await self.broker.open(self.base + "/"))["ok"])
+        second = next(t["id"] for t in (await self.tell("state"))["state"]["tabs"] if t["active"])
+        self.assertNotEqual(first, second)
+        with self.subTest("selection changed"):
+            self.assertFalse(await self.act(action="copy", id=first, url=self.base + "/popup"))
+        await self.act(action="close", id=first)
+        with self.subTest("tab gone"):
+            self.assertFalse(await self.act(action="copy", id=first, url=self.base + "/popup"))
+        with self.subTest("external effects"):
+            self.assertEqual((await self.tell("outside"))["calls"], [["copy", shelf]])
+        await self.act(action="close", id=first)
+        tabs = (await self.tell("state"))["state"]["tabs"]
+        self.assertEqual([(t["id"], t["url"]) for t in tabs if t["active"]], [(second, self.base + "/")])
 
     async def test_the_menu_sends_the_address_out_and_clears_what_it_should(self):
         self.assertFalse(await self.act(action="copy"))          # no page yet: nothing leaves

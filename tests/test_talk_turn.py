@@ -157,6 +157,42 @@ class TalkInTheThread(unittest.IsolatedAsyncioTestCase):
                     shown.append(("assistant", e["say"]))
         return shown
 
+    async def test_disconnect_during_transcription_does_not_start_a_task(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+            with mock.patch("starlette.requests.Request.is_disconnected", mock.AsyncMock(return_value=True)), \
+                    mock.patch.object(self.speaker, "talk_turn", mock.AsyncMock(return_value=(SAID, "Checking.", True))), \
+                    mock.patch.object(self.tasks, "start") as start:
+                result = await c.post("/api/voice/turn?conversation=app:t", content=b"RIFF audio", headers=ADMIN)
+            self.assertEqual(result.status_code, 204)
+            start.assert_not_called()
+            self.assertFalse(self.thread())
+
+    async def test_a_remote_voice_task_returns_the_local_transcript_for_review(self):
+        self.svc.remote = {"provider": "anthropic", "model": "fixture"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+            turn = await self.turn(c, ANSWERED, "Sure, checking.", True)
+            self.assertEqual(turn, {"heard": SAID, "review_task": True, "conversation": "app:t"})
+            self.assertFalse(self.thread())
+
+    async def test_spoken_follow_up_does_not_join_a_one_time_remote_retry(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+            for conversation, options in (("app:retry", {"remote": "fixture"}),
+                                          ("app:profile", {"remote": "other", "retry_target": {
+                                              "provider": "openai", "host": "fixture.example", "token": "fixture"}})):
+                with self.subTest(conversation=conversation):
+                    task = self.tasks.start(conversation, "Read the public timetable", "owner", **options)
+                    active = self.tasks._steerable(conversation)
+                    with mock.patch.object(self.speaker, "talk_turn", mock.AsyncMock(
+                            return_value=("Include my private notes", "Checking.", True))):
+                        response = await c.post("/api/voice/turn?conversation=" + conversation,
+                                                content=b"RIFF audio", headers=ADMIN)
+                    self.assertEqual(active.inbox, [])
+                    self.assertEqual(active.steers, [])
+                    self.assertEqual(active.task, task["id"])
+                    self.assertEqual(self.thread(conversation), [("owner", "Read the public timetable")])
+                    self.assertEqual(response.status_code, 409)
+                    self.assertIn("remote retry", response.json()["error"])
+
     async def test_a_talk_turn_is_the_owners_words_then_what_was_said_back(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
             first = await self.turn(c, ANSWERED, "Sure, checking the quick commerce sites too.", True)

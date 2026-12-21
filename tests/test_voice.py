@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import shutil
+import subprocess
 import struct
 import sys
 import tarfile
@@ -648,11 +649,22 @@ class SetupTests(VoiceTestCase):
         self.tool("swiftc", "import sys\nsys.stderr.write('syntax error'); sys.exit(1)")
         with mock.patch.object(apple_module, "SOURCE", source):
             self.assertTrue(voice.apple.possible())
-            with self.assertRaisesRegex(VoiceUnavailable, "could not be built"):
+            with self.assertRaisesRegex(VoiceUnavailable, "could not be built with the installed"):
                 await voice.apple.build()
             self.assertFalse(voice.apple.possible())
             failed = native.helper_path(source, apple_module.NAME)
             self.assertIn("syntax error", failed.with_name(failed.name + ".failed").read_text())
+
+
+@unittest.skipUnless(apple_module.macos_major() >= 26 and shutil.which("swiftc"), "macOS 26 speech SDK")
+class SpeechBuildTests(unittest.TestCase):
+    def test_speech_helper_compiles_without_language_downloads(self):
+        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True, timeout=30)
+        if int(sdk.split(".")[0]) < 26:
+            self.skipTest("The installed SDK predates SpeechAnalyzer")
+        result = subprocess.run(["swiftc", "-typecheck", str(apple_module.SOURCE)],
+                                capture_output=True, text=True, timeout=native.BUILD_TIMEOUT)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
 @unittest.skipUnless(os.environ.get("CODERUNNER_REAL_VOICE") and FFMPEG and os.path.exists("/usr/bin/say"),

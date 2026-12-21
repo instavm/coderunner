@@ -142,6 +142,12 @@ class ModelTests(Home):
         self.assertEqual((images, media.asked), ([], []))
         self.assertTrue(note.endswith("goa.png. This model cannot see pictures."))
         self.assertNotIn("sandbox", note)
+        media.read_text_in = mock.AsyncMock()
+        for enabled in (True, False):
+            note, images, _ = await attached.for_the_model([kept["id"]], media, False, False, ocr=enabled)
+            self.assertEqual("file_read" in note, enabled)
+            self.assertEqual(images, [])
+        media.read_text_in.assert_not_awaited()
         self.assertEqual(await attached.for_the_model(["0123456789ab"], media, True, True), ("", [], []))
 
 
@@ -202,6 +208,10 @@ class ProducedTests(Home):
         admin = {"Authorization": "Bearer " + ADMIN}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=admin_app(svc, daemon)),
                                      base_url="http://127.0.0.1:8224") as client:
+            self.assertEqual((await client.get("/api/outputs")).status_code, 401)
+            listed = (await client.get("/api/outputs", headers=admin)).json()
+            self.assertEqual({f["name"] for f in listed}, {"old.csv", "report.html", "sales.png"})
+            self.assertEqual(listed, sorted(listed, key=lambda f: -f["modified"]))
             self.assertEqual((await client.get("/api/outputs/sales.png")).status_code, 401)
             shown = await client.get("/api/outputs/sales.png", headers=admin)
             self.assertEqual((shown.status_code, shown.content, shown.headers["content-type"]), (200, PNG, "image/png"))
@@ -358,6 +368,31 @@ class SandboxPathTests(Home):
 
 
 class RouteTests(Home):
+    async def test_pdf_pages_are_authenticated_raster_previews_for_uploads_and_outputs(self):
+        saved = await attached.save(chunks(b"pdf contents"), "notes.pdf", 1024)
+        path = attached.outputs_dir() / "result.pdf"
+        path.write_bytes(b"output")
+        link = attached.outputs_dir() / "link.pdf"
+        link.symlink_to(path)
+        with self.assertRaises(ValueError):
+            attached.preview_bytes(link)
+        with self.assertRaises(ValueError):
+            attached.preview_bytes(path, limit=2)
+        async with self.client() as client:
+            with mock.patch("coderunner.files.extract.Media.preview_page", return_value=(PNG, 2)) as render:
+                for url, data in [(saved["url"], b"pdf contents"), ("/api/outputs/result.pdf", b"output")]:
+                    self.assertEqual((await client.get(url + "?page=1")).status_code, 401)
+                    self.assertEqual((await client.get(url + "?page=0", headers=self.admin)).status_code, 400)
+                    shown = await client.get(url + "?page=2", headers=self.admin)
+                    render.assert_awaited_with(data, 2, thumbnail=False)
+                    self.assertEqual((shown.content, shown.headers["content-type"], shown.headers["x-page-count"]),
+                                     (PNG, "image/png", "2"))
+                    await client.get(url + "?page=1&thumbnail=1", headers=self.admin)
+                    render.assert_awaited_with(data, 1, thumbnail=True)
+                render.side_effect = RuntimeError("locked")
+                self.assertEqual((await client.get(saved["url"] + "?page=1", headers=self.admin)).status_code, 422)
+                self.assertEqual((await client.get(saved["url"], headers=self.admin)).content, b"pdf contents")
+
     def setUp(self):
         super().setUp()
         self.svc = Svc({"models": {"chat": "coderunner-test"}})
@@ -370,6 +405,47 @@ class RouteTests(Home):
     def client(self):
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=admin_app(self.svc, self.daemon)),
                                  base_url="http://127.0.0.1:8224")
+
+    async def test_remote_review_is_bound_to_request_and_server_but_local_sends_are_direct(self):
+        self.daemon.tasks._steerable.return_value = None
+        self.svc.llm = mock.Mock(remote=False, base_url="http://127.0.0.1:8080/v1")
+        body = {"message": "What does the label say?", "conversation": "app:examples"}
+        async with self.client() as client:
+            async def post(data):
+                return await client.post("/api/tasks", json=data, headers=self.admin)
+            self.assertEqual((await post(body)).status_code, 200)
+            self.daemon.tasks.start.reset_mock()
+            self.svc.remote = {"provider": "openai", "base_url": "https://model.example/v1", "model": "small"}
+            review = await post(body)
+            self.assertEqual((review.status_code, review.json()["destination"]), (409, "model.example"))
+            approved = dict(body, remote_review=review.json()["remote_review"], confirm_remote=True)
+            for change in ({"conversation": "app:elsewhere"}, {"confirm_remote": "true"}, {"message": "Other"}):
+                self.assertEqual((await post({**approved, **change})).status_code, 409)
+            self.svc.remote["base_url"] = "https://other.example/v1"
+            self.assertEqual((await post(approved)).status_code, 409)
+            self.daemon.tasks.start.assert_not_called()
+            self.svc.remote["base_url"] = "https://model.example/v1"
+            self.assertEqual((await post(approved)).status_code, 200)
+            self.daemon.tasks.start.assert_called_once()
+
+    async def test_files_only_rejects_remote_and_unrestricted_steering(self):
+        self.svc.files = mock.Mock()
+        self.svc.llm = mock.Mock(remote=False)
+        self.daemon.tasks.model_destination.return_value = {}
+        self.daemon.tasks._steerable.return_value = None
+        async with self.client() as client:
+            async def send(flag=True):
+                return (await client.post("/api/tasks", json={"message": "Rent?", "files_only": flag},
+                                          headers=self.admin)).status_code
+            self.assertEqual(await send("true"), 400)
+            self.assertEqual(await send(), 200)
+            self.assertTrue(self.daemon.tasks.start.call_args.kwargs["files_only"])
+            self.daemon.tasks._steerable.return_value = mock.Mock(files_only=False)
+            self.assertEqual(await send(), 409)
+            self.daemon.tasks._steerable.return_value = None
+            self.daemon.tasks.model_destination.return_value = {"host": "remote.example"}
+            self.assertEqual(await send(), 409)
+            self.assertEqual(self.daemon.tasks.start.call_count, 1)
 
     async def test_the_owner_attaches_a_file_and_the_app_shows_it(self):
         async with self.client() as client:
@@ -400,6 +476,19 @@ class RouteTests(Home):
                 self.assertEqual(got.headers["x-content-type-options"], "nosniff")
                 self.assertIn("sandbox", got.headers["content-security-policy"])
 
+    async def test_required_attachments_cannot_silently_disappear_during_retry(self):
+        async with self.client() as client:
+            saved = (await client.post("/api/uploads", content=PNG, headers={**self.admin, "X-File-Name": "saved.png"})).json()
+            body = {"message": "Compare the totals", "attachments": [saved["id"], "0123456789ab"],
+                    "require_attachments": True}
+            rejected = await client.post("/api/tasks", json=body, headers=self.admin)
+            self.assertEqual(rejected.status_code, 409)
+            self.assertEqual(rejected.json()["missing_attachments"], [2])
+            self.daemon.tasks.start.assert_not_called()
+            body["attachments"].pop()
+            self.assertEqual((await client.post("/api/tasks", json=body, headers=self.admin)).status_code, 200)
+            self.assertEqual(self.daemon.tasks.start.call_args.kwargs["attachments"], [saved["id"]])
+
     async def test_a_file_too_large_is_refused_and_a_task_names_its_files(self):
         self.svc.config.set("files.max_file_mb", 0.001)
         async with self.client() as client:
@@ -410,10 +499,119 @@ class RouteTests(Home):
             body = {"message": "", "conversation": "app:one", "attachments": [kept["id"], "nope", "0123456789ab"]}
             self.assertEqual((await client.post("/api/tasks", json=body, headers=self.admin)).status_code, 200)
             self.daemon.tasks.start.assert_called_once_with("app:one", "", "admin-token", attachments=[kept["id"]])
+            bad = await client.post("/api/tasks", json={**body, "depth": "unknown"}, headers=self.admin)
+            self.assertEqual(bad.status_code, 400)
+            quick = await client.post("/api/tasks", json={**body, "depth": "quick"}, headers=self.admin)
+            self.assertEqual(quick.status_code, 200)
+            self.assertEqual(self.daemon.tasks.start.call_args.kwargs["depth"], "quick")
             # Words or a file: a message with neither is not a task.
             empty = await client.post("/api/tasks", json={"message": " ", "attachments": ["0123456789ab"]}, headers=self.admin)
             self.assertEqual(empty.status_code, 400)
 
+
+class DownloadsTests(unittest.TestCase):
+    """A file a task made, saved into a Downloads folder (a temporary one here)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name).resolve()
+        self.made, self.folder = root / "outputs", root / "Downloads"
+        self.made.mkdir()
+        self.folder.mkdir()
+
+    def make(self, name, data, mode=0o600):
+        path = self.made / name
+        path.write_bytes(data)
+        os.chmod(path, mode)
+        return path
+
+    def names(self):
+        return sorted(p.name for p in self.folder.iterdir())
+
+    def test_a_failed_copy_leaves_nothing_behind_and_a_retry_takes_the_name(self):
+        report = self.make("report.txt", b"hello world, the whole report")
+        real = attached.shutil.copyfileobj
+
+        def half(src, out, *args):
+            out.write(src.read(5))
+            out.flush()
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(attached.shutil, "copyfileobj", half):
+            with self.assertRaises(OSError):
+                attached.to_downloads(report, self.folder)
+        self.assertEqual(self.names(), [])
+        with mock.patch.object(attached.shutil, "copyfileobj", real):
+            saved = attached.to_downloads(report, self.folder)
+        self.assertEqual(saved, self.folder / "report.txt")
+        self.assertEqual(saved.read_bytes(), report.read_bytes())
+        self.assertEqual(self.names(), ["report.txt"])
+
+    def test_a_saved_file_is_never_executable(self):
+        script = self.make("setup.sh", b"echo hi", 0o700)
+        saved = attached.to_downloads(script, self.folder)
+        self.assertEqual(saved, self.folder / "setup.sh")
+        self.assertFalse(saved.stat().st_mode & 0o111)
+
+    def test_the_same_file_already_there_but_executable_is_not_handed_back(self):
+        script = self.make("setup.sh", b"echo hi")
+        (self.folder / "setup.sh").write_bytes(b"echo hi")
+        os.chmod(self.folder / "setup.sh", 0o700)
+        saved = attached.to_downloads(script, self.folder)
+        self.assertEqual(saved, self.folder / "setup (2).sh")
+        self.assertFalse(saved.stat().st_mode & 0o111)
+        self.assertEqual(saved.read_bytes(), b"echo hi")
+        # Saved again: the copy made just now, not a third one.
+        self.assertEqual(attached.to_downloads(script, self.folder), saved)
+        self.assertEqual(self.names(), ["setup (2).sh", "setup.sh"])
+
+    def test_the_same_file_is_found_again_and_a_different_one_gets_a_number(self):
+        pdf = self.make("plan.pdf", b"%PDF-1")
+        first = attached.to_downloads(pdf, self.folder)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), first)
+        pdf.write_bytes(b"%PDF-2")
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertEqual((self.folder / "plan.pdf").read_bytes(), b"%PDF-1")
+        self.assertEqual(self.names(), ["plan (2).pdf", "plan.pdf"])
+
+    def test_a_link_of_that_name_is_passed_over(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        elsewhere = self.made / "elsewhere.pdf"
+        elsewhere.write_bytes(b"%PDF")
+        (self.folder / "plan.pdf").symlink_to(elsewhere)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertTrue((self.folder / "plan.pdf").is_symlink())
+        self.assertEqual(elsewhere.read_bytes(), b"%PDF")
+
+    def test_a_disk_without_hard_links_says_so_and_leaves_nothing(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        with mock.patch.object(attached.os, "link", side_effect=PermissionError(1, "Operation not permitted")):
+            with self.assertRaises(OSError):
+                attached.to_downloads(pdf, self.folder)
+        self.assertEqual(self.names(), [])
+
+    def test_two_clicks_at_once_save_one_copy(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        real = os.link
+
+        def other_click_first(src, dst):
+            # The other click links its whole copy to the name between this one's look and its link.
+            (self.folder / "plan.pdf").write_bytes(b"%PDF")
+            os.chmod(self.folder / "plan.pdf", 0o600)
+            return real(src, dst)
+        with mock.patch.object(attached.os, "link", other_click_first):
+            self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan.pdf")
+        self.assertEqual(self.names(), ["plan.pdf"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_a_file_of_that_name_that_cannot_be_read_is_passed_over(self):
+        pdf = self.make("plan.pdf", b"%PDF")
+        locked = self.folder / "plan.pdf"
+        locked.write_bytes(b"%PDX")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o600)
+        self.assertEqual(attached.to_downloads(pdf, self.folder), self.folder / "plan (2).pdf")
+        self.assertEqual(self.names(), ["plan (2).pdf", "plan.pdf"])
 
 if __name__ == "__main__":
     unittest.main()

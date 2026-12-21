@@ -60,7 +60,13 @@ let paired = true;
 async function api(path, opts = {}) {
   const r = await fetch(path, {credentials: "same-origin", headers: H, ...opts});
   if (r.status === 401) { showPair(); throw new Error("unauthenticated"); }
-  return r.json();
+  const data = await r.json();
+  if (r.status === 409 && data.remote_review) {
+    const {reviewRemote} = await import("/app/destination.js");
+    const reviewed = reviewRemote(path, opts, r, data);
+    if (reviewed) return api(path, reviewed);
+  }
+  return data;
 }
 function show(tab) {
   document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === tab));
@@ -96,6 +102,7 @@ $("chatForm").onsubmit = async (e) => {
   $("input").value = ""; addMessage("user", text); $("thinking").textContent = "Working… approvals will appear in the Approvals tab.";
   try { const r = await api("/api/chat", {method: "POST", body: JSON.stringify({message: text, conversation: "web"})});
         addMessage("assistant", r.reply || r.error); speak(r.reply || ""); }
+  catch (err) { if (!$("input").value) $("input").value = text; addMessage("assistant", err.message); }
   finally { $("thinking").textContent = ""; }
 };
 

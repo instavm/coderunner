@@ -17,6 +17,7 @@ checkout, where folders are the code's layout (`src`, `utils`, `tests`); the che
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import pathlib
 from dataclasses import dataclass, field
@@ -58,26 +59,37 @@ def in_cloud_only(stat: os.stat_result) -> bool:
     return bool(getattr(stat, "st_flags", 0) & DATALESS)
 
 
-COPY_SAMPLE = 65536         # bytes hashed from the start, middle and end of a file to tell copies
+def file_identity(stat: os.stat_result) -> tuple[int, ...]:
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def revision(path: pathlib.Path) -> str | None:
+    """Opaque local revision for a read. Equal sizes and modification times survive some replacements."""
+    try:
+        stat = path.stat()
+    except (OSError, ValueError):
+        return None
+    return hashlib.sha256(repr(file_identity(stat)).encode("ascii")).hexdigest()
 
 
 def content_fingerprint(path: str) -> bytes | None:
-    """The file's size and the SHA-256 of bytes from its start, middle and end; None for a file only iCloud
-    holds (reading it would download it) or one that is gone."""
-    import hashlib
+    """Only identical bytes can share indexed passages. Stream the file with bounded memory."""
     try:
         stat = os.stat(path)
         if in_cloud_only(stat):
             return None
+        digest = hashlib.sha256()
         with open(path, "rb") as handle:
-            if stat.st_size <= 3 * COPY_SAMPLE:
-                sample = handle.read()
-            else:
-                sample = b""
-                for start in (0, (stat.st_size - COPY_SAMPLE) // 2, stat.st_size - COPY_SAMPLE):
-                    handle.seek(start)
-                    sample += handle.read(COPY_SAMPLE)
-        return stat.st_size.to_bytes(8, "little") + hashlib.sha256(sample).digest()
+            remaining = stat.st_size
+            while remaining:
+                block = handle.read(min(remaining, 256 * 1024))
+                if not block:
+                    return None
+                digest.update(block)
+                remaining -= len(block)
+            if file_identity(os.fstat(handle.fileno())) != file_identity(stat):
+                return None
+        return stat.st_size.to_bytes(8, "little") + digest.digest()
     except OSError:
         return None
 
@@ -160,7 +172,7 @@ class Folders:
     # ---- sharing ---------------------------------------------------------------
 
     def resolve(self, path: str) -> pathlib.Path:
-        """The real path of a shared-folder file the assistant may read, or FileAccessError."""
+        """Resolve shared files. Report a missing file only after the access checks succeed."""
         real = pathlib.Path(os.path.expanduser(attached.on_host(str(path)))).resolve()
         if attached.is_attached(real):          # a file the owner handed over in the app, kept under the home
             return real
@@ -173,7 +185,7 @@ class Folders:
         if real == state or state in real.parents or is_secret(real) or hidden or private or holds_key(real):
             raise FileAccessError(f"{path} may hold secrets or private app data and is never read")
         if not real.is_file():
-            raise FileAccessError(f"{path} is not a file")
+            raise FileNotFoundError(f"{path} is not a file")
         return real
 
     def add(self, folder: str) -> str:

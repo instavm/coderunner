@@ -141,12 +141,8 @@ SNAPSHOT_MAX = 2 << 30          # a file larger than this is not copied out to b
 SNAPSHOTS_KEPT_S = 86400
 
 
-def snapshot_output(relative: str) -> pathlib.Path | None:
-    """A copy, in a folder only this computer writes, of a file in the outputs folder (relative to it), or None.
-
-    The sandbox writes the outputs folder: a file checked there could be swapped for a link to somewhere else
-    before an app opens it. So it is read through descriptors that never follow a link, at every step from the
-    folder down, and the copy (not executable) is what is opened."""
+def _open_output(relative: str):
+    """Walk by descriptor. A sandbox writer can swap a checked path for a link before we open it."""
     parts = [part for part in pathlib.PurePosixPath(relative).parts if part not in ("", ".")]
     if not parts or any(part in ("..", "/") or part.startswith("/") for part in parts):
         return None
@@ -162,7 +158,26 @@ def snapshot_output(relative: str) -> pathlib.Path | None:
     finally:
         for opened in fds:
             os.close(opened)
-    with os.fdopen(fd, "rb") as source:
+    return os.fdopen(fd, "rb")
+
+
+def preview_bytes(path: pathlib.Path, limit: int = 32 << 20) -> bytes:
+    source = _open_output(str(path.relative_to(outputs_dir())))
+    if not source:
+        raise ValueError("No file")
+    with source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("No preview")
+        return source.read(limit)
+
+
+def snapshot_output(relative: str) -> pathlib.Path | None:
+    """Copy a regular output to a private folder before opening it on this computer."""
+    source = _open_output(relative)
+    if not source:
+        return None
+    with source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > SNAPSHOT_MAX:
             return None
@@ -173,7 +188,7 @@ def snapshot_output(relative: str) -> pathlib.Path | None:
             with contextlib.suppress(OSError):
                 if now - old.stat().st_mtime > SNAPSHOTS_KEPT_S:
                     shutil.rmtree(old)
-        target = pathlib.Path(tempfile.mkdtemp(dir=base)) / parts[-1]
+        target = pathlib.Path(tempfile.mkdtemp(dir=base)) / pathlib.PurePosixPath(relative).name
         with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
             shutil.copyfileobj(source, copy)
     return target
@@ -188,17 +203,99 @@ def outputs_now() -> dict[str, float]:
         return {}
 
 
+def _pdf_envelope(stream, size):
+    """Reject obvious non-PDFs and interrupted writes without parsing untrusted documents on the host."""
+    if not re.search(rb"%PDF-\d\.\d\b", stream.read(1024)):
+        return False
+    stream.seek(max(0, size - 4096))
+    trailer = re.search(rb"startxref\s+(\d{1,19})\s+%%EOF[\x00\s]*\Z", stream.read(4096))
+    if not trailer or not 0 < (offset := int(trailer[1])) < size:
+        return False
+    stream.seek(offset)
+    # A traditional cross-reference table or an indirect cross-reference stream.
+    return bool(re.match(rb"\s*(?:xref\b|\d+\s+\d+\s+obj\b)", stream.read(80)))
+
+
+def _image_envelope(stream, size, suffix):
+    """Check fixed boundaries without loading pixels or following offsets supplied by the file."""
+    header = stream.read(32)
+    if suffix == ".png":
+        if size < 57 or not header.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
+            return False
+        stream.seek(size - 12)
+        return stream.read(12) == b"\0\0\0\0IEND\xaeB\x60\x82"
+    if suffix in (".jpg", ".jpeg"):
+        if size < 16 or not header.startswith(b"\xff\xd8\xff"):
+            return False
+        stream.seek(max(0, size - 64))
+        return stream.read(64).rstrip(b"\0\r\n \t").endswith(b"\xff\xd9")
+    if suffix == ".gif":
+        if size < 26 or not header.startswith((b"GIF87a", b"GIF89a")):
+            return False
+        stream.seek(size - 1)
+        return stream.read(1) == b";"
+    if suffix == ".webp":
+        return (size > 20 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+                and int.from_bytes(header[4:8], "little") + 8 == size
+                and header[12:16] in (b"VP8 ", b"VP8L", b"VP8X"))
+    if suffix == ".icns":
+        # The first chunk includes its type and length. A declared total
+        # alone does not distinguish an icon from a broken export.
+        return (size > 16 and header[:4] == b"icns" and int.from_bytes(header[4:8], "big") == size
+                and 8 < int.from_bytes(header[12:16], "big") <= size - 8)
+    return False
+
+
+def _complete_envelope(stream, size, suffix):
+    """Use bounded signature and trailer checks only. Unpacking belongs in the VM."""
+    if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".icns"}:
+        return _image_envelope(stream, size, suffix)
+    if suffix == ".pdf":
+        return _pdf_envelope(stream, size)
+    if suffix in (".zip", ".docx", ".xlsx", ".pptx"):
+        import zipfile
+
+        # Password-protected Office documents can use a compound container.
+        if suffix != ".zip" and size >= 512 and stream.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            return True
+        return zipfile.is_zipfile(stream)
+    return True
+
+
+def output_stamp(name: str) -> tuple[int, int, int] | None:
+    """Identify a nonempty output with intact file boundaries, using a single open handle."""
+    try:
+        path = output_path(name)
+        if path is None:
+            return None
+        stream = _open_output(name)
+        if stream is None:
+            return None
+        with stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                return None
+            if not _complete_envelope(stream, info.st_size, path.suffix.lower()):
+                return None
+            return info.st_ino, info.st_mtime_ns, info.st_size
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
 def produced(before: dict[str, float]) -> list[dict]:
     """What appeared or changed in the outputs folder since `before`, as the app shows it."""
     found = []
     for name, changed in sorted(outputs_now().items()):
-        path = output_path(name)
-        if path is None or before.get(name) == changed:
+        if before.get(name) == changed or not (stamp := output_stamp(name)):
             continue
+        path = outputs_dir() / name
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        found.append({"name": name, "mime": mime, "size": path.stat().st_size, "kind": KINDS.get(kind_of(path) or "", "file"),
+        found.append({"name": name, "mime": mime, "size": stamp[2], "kind": KINDS.get(kind_of(path) or "", "file"),
                       "inline": bool(INLINE.fullmatch(mime)), "url": f"/api/outputs/{urllib.parse.quote(name)}"})
-    return found[:PRODUCED_MAX]
+        if len(found) == PRODUCED_MAX:
+            break
+    return found
 
 
 def is_attached(real: pathlib.Path) -> bool:
@@ -214,7 +311,7 @@ def _size(n: int) -> str:
     return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{max(n // 1000, 1)} KB"
 
 
-async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> tuple[str, list, list[dict]]:
+async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool, *, ocr: bool = True) -> tuple[str, list, list[dict]]:
     """What a task's attachments add to the owner's message: a note naming each file, where it is and how to
     use it, the pictures the model is shown straight away (as (mime, base64) JPEGs), and what the app shows of
     them. Each file's line says what to do with that file: a small model that was only told "use the file
@@ -240,8 +337,14 @@ async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> t
                 length = f", {seconds:.0f} s long" if seconds else ""
             except Exception:
                 pass
-        how = {"image": "You are shown it with this message." if seen else
-                        "file_view shows it to you." if vision else "This model cannot see pictures.",
+        picture = "You are shown it with this message." if seen else (
+            "file_view shows it to you." if vision else "This model cannot see pictures.")
+        if kind == "image" and ocr and callable(getattr(media, "read_text_in", None)):
+            if not vision:
+                picture = "file_read extracts printed text on this computer."
+            elif not seen:
+                picture += " file_read extracts printed text."
+        how = {"image": picture,
                "video": ("You are shown one frame of it (at 1 s) with this message; file_view shows other moments. "
                          if seen else "file_view shows a frame of it at a time. " if vision else "") +
                         "Its sound is not in the frame: file_listen gives what is said in it.",
@@ -254,3 +357,59 @@ async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> t
     if sandbox:
         note += f"\nCode in the sandbox finds each one under {SANDBOX_DIR}/<its id>/<its name>."
     return note, images, shown
+
+
+def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> pathlib.Path:
+    """A file a task made, saved where a browser saves a download: the owner's Downloads folder, under its own
+    name, or "name (2).ext" beside a different file of that name. Clicking the same file again finds the one saved
+    before rather than making another. Never executable, whatever the sandbox made it, and never half-written:
+    the name is taken only once the whole file is there."""
+    folder = folder or pathlib.Path.home() / "Downloads"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem, suffix = copy.stem, copy.suffix
+    tmp = None
+    try:
+        for n in range(1, 1000):
+            target = folder / (copy.name if n == 1 else f"{stem} ({n}){suffix}")
+            if target.is_symlink() or target.exists():
+                if _saved_before(copy, target):
+                    return target
+                continue
+            if tmp is None:
+                tmp = _hidden_copy(copy, folder)
+            try:
+                os.link(tmp, target)        # the name, given only to the whole file and never over another
+            except FileExistsError:
+                if _saved_before(copy, target):     # a click at the same moment saved the same file
+                    return target
+                continue
+            return target
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+    raise OSError("no free name in Downloads")
+
+
+def _hidden_copy(copy: pathlib.Path, folder: pathlib.Path) -> pathlib.Path:
+    """The whole file, copied under a hidden name in the folder it is saved to: owner read-write only."""
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".coderunner-", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as out, open(copy, "rb") as src:
+            shutil.copyfileobj(src, out)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+        raise
+    return pathlib.Path(name)
+
+
+def _saved_before(copy: pathlib.Path, target: pathlib.Path) -> bool:
+    """target is this same file saved before: a plain file, not executable, with the same bytes. One that cannot
+    be read is someone else's."""
+    import filecmp
+    try:
+        return not target.is_symlink() and target.is_file() and not target.stat().st_mode & 0o111 and \
+            filecmp.cmp(copy, target, shallow=False)
+    except OSError:
+        return False

@@ -31,7 +31,7 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_fields_give_guidance_without_echoing_content(self):
         result = await self.registry.invoke("shell_job", {"job": "ab12cd34", "wrong": "secret"}, self.ctx)
-        self.assertIn("Allowed fields: job, stop", result)
+        self.assertIn("Available parameters: job, stop", result)
         self.assertNotIn("secret", result)
 
     async def test_bad_routine_flag_never_reaches_policy(self):
@@ -116,6 +116,19 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("123456", body)
         self.assertEqual(body.count("</untrusted>"), 1)
         self.assertIn("no such observation", await self.registry.invoke("recall_context", args, RunContext("other")))
+
+    async def test_explicit_expansion_restores_the_callers_tools_without_another_loader(self):
+        agent = Agent(self.svc, Mock(model="inkling2-mini"), self.registry)
+        scoped = agent._for_request("Describe how a clock works.")
+        ctx = RunContext("more")
+        messages = [{"role": "system", "content": scoped._system()}]
+        self.assertNotIn("schedule_create", scoped.registry.tools)
+        await scoped._invoke(ctx, messages, "load_tools", {})
+        names = {s["function"]["name"] for s in scoped._schemas(ctx)}
+        self.assertEqual(names, set(self.registry.tools))
+        self.assertIn("schedule_create", names)
+        self.assertNotIn("search_tools", names)
+        self.assertNotIn("schedule_create", {s["function"]["name"] for s in agent._schemas(ctx)})
 
     async def test_search_expands_only_this_task_and_survives_restart(self):
         agent = Agent(self.svc, Mock(model="inkling2-mini"), self.registry)

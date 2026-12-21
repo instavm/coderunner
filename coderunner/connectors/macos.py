@@ -144,34 +144,92 @@ function mailbox(Mail, name) {
 }
 """
 
-CALENDAR_EVENTS = PRELUDE + r"""
-function run(argv) {
+# Keep the search index and direct lookups on the same occurrence and overlap rules.
+# Only the index reads notes. The ordinary lookup applies its limit *after* sorting.
+_CALENDAR_READ = PRELUDE + r"""
+function automationCalendars() { return Application('Calendar').calendars(); }
+function authorizedStore() {
+  ObjC.import('EventKit');
+  // JXA exposes the older name (Authorized = FullAccess) on some SDKs.
+  // Never request a new grant during a lookup or background index refresh.
+  const full = $.EKAuthorizationStatusFullAccess || $.EKAuthorizationStatusAuthorized;
+  if (!full || $.EKEventStore.authorizationStatusForEntityType($.EKEntityTypeEvent) !== full) return null;
+  return $.EKEventStore.alloc.init;
+}
+function occurrences(store, start, end, notesLimit) {
+  const date = d => $.NSDate.dateWithTimeIntervalSince1970(d.getTime() / 1000);
+  const predicate = store.predicateForEventsWithStartDateEndDateCalendars(date(start), date(end), null);
+  const matches = store.eventsMatchingPredicate(predicate);
+  const count = matches.count;
+  if (!Number.isInteger(count)) throw new Error('Calendar could not list events.');
+  const events = [];
+  for (let i = 0; i < count; i++) {
+    const event = matches.objectAtIndex(i);
+    if (event.status === $.EKEventStatusCanceled) continue;
+    const from = ObjC.unwrap(event.startDate), to = ObjC.unwrap(event.endDate);
+    if (from >= end || to <= start) continue;
+    // A moved instance retains its original occurrence date. Its actual start controls ordering.
+    const original = ObjC.unwrap(event.occurrenceDate);
+    const id = ObjC.unwrap(event.eventIdentifier);
+    if (!id) throw new Error('Calendar returned an event without an identifier.');
+    const row = {id: original ? id + '@' + original.getTime() : id, title: ObjC.unwrap(event.title) || '',
+      start: from.getTime(), end: to.getTime(), all_day: !!event.isAllDay,
+      location: ObjC.unwrap(event.location) || '', calendar: ObjC.unwrap(event.calendar.title) || ''};
+    if (notesLimit) row.notes = (ObjC.unwrap(event.notes) || '').slice(0, notesLimit);
+    events.push(row);
+  }
+  return events;
+}
+function calendarRead(argv, indexing) {
   const start = new Date(Number(argv[0])), end = new Date(Number(argv[1])), max = Number(argv[2]);
-  const Cal = Application('Calendar');
-  const out = [], skipped = [];
-  for (const cal of Cal.calendars()) {
-    let name = '';
-    try {
-      name = cal.name();
-      // One bulk fetch per property per calendar instead of a round-trip per event.
-      const evs = cal.events.whose({_and: [{startDate: {_lessThan: end}}, {endDate: {_greaterThan: start}}]});
-      const titles = evs.summary();
-      if (!titles.length) continue;
-      const starts = evs.startDate(), ends = evs.endDate(), locs = evs.location(), allDay = evs.alldayEvent();
-      const ids = evs.uid();
-      for (let i = 0; i < titles.length; i++) {
-        out.push({t: starts[i] ? starts[i].getTime() : 0, e: {id: ids[i], title: titles[i], start: iso(starts[i]),
-          end: iso(ends[i]), all_day: allDay[i], location: locs[i] || '', calendar: name}});
+  if (!(start < end)) throw new Error('Choose a valid Calendar range.');
+  const store = authorizedStore();
+  const skipped = [];
+  let out = [];
+  if (store) {
+    // EventKit silently shortens ranges longer than four years.
+    if (end - start > 1460 * 86400000) throw new Error('Choose a shorter Calendar range.');
+    out = occurrences(store, start, end, indexing ? max : 0);
+  } else {
+    // Calendar Automation remains available independently of EventKit access.
+    for (const cal of automationCalendars()) {
+      let name = '';
+      try {
+        name = cal.name();
+        const evs = cal.events.whose({_and: [{startDate: {_lessThan: end}}, {endDate: {_greaterThan: start}}]});
+        const titles = evs.summary();
+        if (!titles.length) continue;
+        const starts = evs.startDate(), ends = evs.endDate(), locs = evs.location(), ids = evs.uid();
+        const notes = indexing ? evs.description() : [], allDay = indexing ? [] : evs.alldayEvent();
+        for (let i = 0; i < titles.length; i++) {
+          const row = {id: ids[i], title: titles[i] || '', start: starts[i].getTime(), end: ends[i].getTime(),
+            all_day: allDay[i], location: locs[i] || '', calendar: name};
+          if (indexing) row.notes = (notes[i] || '').slice(0, max);
+          out.push(row);
+        }
+      } catch (e) {
+        if (fatal(e) || indexing) throw e;
+        skipped.push(name);
       }
-    } catch (e) {
-      if (fatal(e)) throw e;
-      skipped.push(name);
     }
   }
-  out.sort((a, b) => a.t - b.t);
-  return JSON.stringify({events: out.slice(0, max).map(x => x.e), total: out.length, skipped_calendars: skipped});
+  if (indexing) return JSON.stringify(out);
+  out.sort((a, b) => a.start - b.start);
+  const events = out.slice(0, max);
+  for (const event of events) {
+    event.start = iso(new Date(event.start));
+    event.end = iso(new Date(event.end));
+  }
+  // Put coverage before the list so a long agenda cannot hide it when clipped.
+  const result = {total: out.length, skipped_calendars: skipped};
+  if (!store) result.warning = 'Calendar Automation may miss recurring events. Availability is unconfirmed.';
+  result.events = events;
+  return JSON.stringify(result);
 }
 """
+
+CALENDAR_EVENTS = _CALENDAR_READ + "function run(argv) { return calendarRead(argv, false); }"
+CALENDAR_RANGE = _CALENDAR_READ + "function run(argv) { return calendarRead(argv, true); }"
 
 CALENDAR_CREATE = PRELUDE + r"""
 function run(argv) {
@@ -533,6 +591,8 @@ class ConnectorTool:
         argv = self.build(args)
         result = await run_jxa(self.script, argv, app=APPS[self.connector], timeout=self.timeout,
                                runner=self.runner)
+        if self.script == SETTINGS_SET:
+            _verify_setting(*argv, result)
         return self.post(result) if self.post else result
 
 
@@ -626,6 +686,21 @@ def _setting(args: dict) -> list[str]:
     return [name, value]
 
 
+def _verify_setting(name: str, value: str, result: Any) -> None:
+    """Check the existing readback. Never replay a potentially successful write."""
+    expected = int(value) if name == "volume" else value == "true" if name == "muted" else value
+    now = result.get("now") if isinstance(result, dict) else None
+    actual = now.get(name) if isinstance(now, dict) else None
+    valid = type(actual) is type(expected) and (
+        (name == "muted") or (actual in SETTINGS[name])
+    )
+    if valid and actual == expected and result.get("changed") == name:
+        return
+    detail = f" It reported {name} as {actual}." if valid else ""
+    raise ConnectorError(f"The Mac did not confirm the requested {name} change.{detail} "
+                         "Do not repeat the change. You can check the current setting.")
+
+
 def _describe_setting(args: dict) -> str:
     name, value = _setting(args)
     return {"appearance": f"Change this Mac's appearance to {value}",
@@ -683,7 +758,7 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
     return [
         tool("calendar_events", "calendar",
              "List Calendar events overlapping a time range. start/end are ISO 8601 (local time unless an offset "
-             "is given; end is exclusive). Recurring events that started before the range may be missing.",
+             "is given; end is exclusive). Check warnings, skipped calendars and total before reporting availability.",
              _params({"start": STR, "end": STR, "max": INT}, ["start", "end"]), CALENDAR_EVENTS, _calendar_events,
              untrusted=True, timeout=CALENDAR_TIMEOUT),
         tool("calendar_create", "calendar",
@@ -718,8 +793,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              lambda a: [_message_id(a), _text(a, "mailbox") or "inbox"],
              untrusted=True, post=_redact_message),
         tool("mail_draft", "mail",
-             "Save an email as a draft in Mail for the owner to review and send. Never sends. Needs the owner's "
-             "approval. to/cc are comma-separated plain email addresses.",
+             "Save an unsent draft in Mail for the owner to review. Never sends. "
+             "to/cc are comma-separated plain email addresses.",
              _params({"to": STR, "subject": STR, "body": STR, "cc": STR}, ["to", "subject", "body"]), MAIL_DRAFT,
              _mail_draft, write=True, summary=_describe_mail_draft),
         tool("contacts_find", "contacts", "Find contacts by name. Returns names, phone numbers and emails.",
@@ -738,7 +813,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
         tool("settings_set", "settings",
              "Change one setting of this Mac, with the owner's approval each time: appearance (dark or light), "
              "volume (0 to 100) or muted (true or false). Nothing else can be changed.",
-             _params({"setting": {"type": "string", "enum": list(SETTINGS)}, "value": STR}, ["setting", "value"]),
+             _params({"setting": {"type": "string", "enum": list(SETTINGS)},
+                      "value": {"type": ["string", "integer", "boolean"]}}, ["setting", "value"]),
              SETTINGS_SET, _setting, write=True, summary=_describe_setting, action="system.setting",
              target=lambda a: _setting(a)[0]),
         tool("phone_call", "phone",

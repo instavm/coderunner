@@ -24,13 +24,14 @@ import dataclasses
 import datetime
 import os
 import pathlib
+import re
 import sys
 import time
 
 import httpx
 
 from . import power
-from .discover import Folders, Found, content_fingerprint, in_cloud_only
+from .discover import Folders, Found, content_fingerprint, file_identity, in_cloud_only
 from .embed import Embedder
 from .extract import NAME_ONLY, Extractor, Media, Piece, Skipped, Transcriber
 from .kinds import MEDIA, is_code
@@ -102,6 +103,18 @@ class FileIndex:
 
     def resolve(self, path: str) -> pathlib.Path:
         return self.folders.resolve(path)
+
+    def indexed_names(self, name: str) -> list[str]:
+        """At most two exact local matches. The caller still has to authorize the read."""
+        if not name or name.startswith((".", "~")) or "/" in name or "\\" in name or ":" in name:
+            return []
+        suffix = "/" + name
+        matches = [row["path"] for row in self.store.query(
+            "SELECT path FROM files WHERE path LIKE '/%' AND substr(path, -length(?)) = ? LIMIT 2",
+            (suffix, suffix))]
+        if self.paused and not matches:
+            return [r["path"] for r in self._live_names(name, None, 2, exact=True)]
+        return matches
 
     def add_root(self, folder: str) -> str:
         real = self.folders.add(folder)
@@ -248,14 +261,26 @@ class FileIndex:
                                    (row["id"], Extractor.own_name(pathlib.Path(row["path"]), row["kind"])))
 
     @staticmethod
-    def _matches(row: dict, found: Found) -> bool:
+    def _matches(row: dict, found: Found, *, moved: bool = False) -> bool:
         """Whether an indexed row describes `found` as it is now."""
         if row["kind"] != found.kind or (row["profile"] or "") != found.profile:
             return False
         if found.folder:
             return row["mtime"] == found.mtime
-        return row["size"] == found.size and row["mtime"] == found.mtime \
-            and (row["part"] or "").startswith(NAME_ONLY) == found.remote
+        if (row["size"] != found.size or row["mtime"] != found.mtime
+                or (row["part"] or "").startswith(NAME_ONLY) != found.remote):
+            return False
+        if row["inode"] and (row["device"], row["inode"]) != (found.device, found.inode):
+            return False
+        if found.remote or found.evicted:
+            return True  # Never fetch cloud-only content to check a revision.
+        if moved:
+            # A rename changes ctime. Reuse vectors only after verifying the bytes.
+            return bool(row["digest"] and content_fingerprint(str(found.path)) == row["digest"])
+        if row["ctime_ns"] is None:
+            # An older database has no change time. Recheck files modified since indexing.
+            return found.stat.st_ctime_ns <= (row["indexed"] or 0) * 1_000_000_000
+        return row["ctime_ns"] == found.stat.st_ctime_ns
 
     async def _scan(self) -> int:
         # Entries from the app sources (mail://..., note://...) are not the walk's to find or forget.
@@ -265,22 +290,28 @@ class FileIndex:
             # the daemon answering for that long.
             with self.store.reader() as db:
                 return {r["path"]: dict(r) for r in db.execute(
-                    "SELECT path, kind, size, mtime, profile, device, inode, "
+                    "SELECT path, kind, size, mtime, profile, device, inode, ctime_ns, indexed, digest, "
                     "(SELECT part FROM file_chunks c WHERE c.path = f.path LIMIT 1) AS part FROM files f "
                     "WHERE path NOT LIKE '%://%'")}
         known = await asyncio.to_thread(read_known)
 
         def walk():
             changed, seen, identities = [], set(), []
+            # Older builds sampled three 64 KiB windows. Recheck the groups that
+            # could have shared incorrect text, leaving singleton files alone.
+            sampled = collections.Counter(r["digest"] for r in known.values()
+                                          if r["ctime_ns"] is None and r["digest"] and r["size"] > 3 * 65536)
             files = 0
             for found in self.folders.walk():
                 key = str(found.path)
                 seen.add(key)
                 files += not found.folder
                 row = known.get(key)
-                if row and self._matches(row, found):
+                suspect = (row and row["ctime_ns"] is None and sampled[row["digest"]] > 1
+                           and not found.remote and not found.evicted)
+                if row and not suspect and self._matches(row, found):
                     if not row["inode"] and found.inode:
-                        identities.append((found.device, found.inode, key))
+                        identities.append((found.device, found.inode, found.stat.st_ctime_ns, key))
                     continue
                 changed.append(found)
             gone = {p for p in known if p not in seen}
@@ -297,7 +328,7 @@ class FileIndex:
                     key = str(found.path)
                     old = by_identity.get((found.device, found.inode, found.size, found.mtime, found.kind)) \
                         if known.get(key) is None and found.inode else None
-                    if old and self._matches(known[old], found):
+                    if old and self._matches(known[old], found, moved=True):
                         moves.append((old, found))
                         del by_identity[(found.device, found.inode, found.size, found.mtime, found.kind)]
                         gone.discard(old)
@@ -312,8 +343,8 @@ class FileIndex:
         self._files = files
         if identities:
             with self.store.transaction():
-                for device, inode, path in identities:
-                    self.store.execute("UPDATE files SET device = ?, inode = ? WHERE path = ?", (device, inode, path))
+                for identity in identities:
+                    self.store.execute("UPDATE files SET device = ?, inode = ?, ctime_ns = ? WHERE path = ?", identity)
         moved = 0
         for old, found in moves:
             if self._move(old, found):
@@ -336,8 +367,8 @@ class FileIndex:
             with self.store.transaction():
                 if self.store.one("SELECT 1 AS x FROM files WHERE path = ?", (new,)):
                     return False
-                self.store.execute("UPDATE files SET path = ?, device = ?, inode = ? WHERE path = ?",
-                                   (new, found.device, found.inode, old))
+                self.store.execute("UPDATE files SET path = ?, device = ?, inode = ?, ctime_ns = ? WHERE path = ?",
+                                   (new, found.device, found.inode, found.stat.st_ctime_ns, old))
                 self.store.execute("UPDATE file_chunks SET path = ? WHERE path = ?", (new, old))
                 if os.path.basename(old) != found.path.name:
                     rows = self.store.query("SELECT id FROM file_chunks WHERE path = ? AND modality = 'name'", (new,))
@@ -419,7 +450,28 @@ class FileIndex:
                 except Exception as exc:          # the name is still worth finding
                     return found, [extractor.name(found.path, kind=found.kind)], str(exc)[:300], digest
 
-        groups = [batch[i:i + GROUP] for i in range(0, len(batch), GROUP)]
+        def changed_while_reading(group):
+            # The fingerprint and extracted passages must belong to the same revision.
+            # Do the stat calls off the event loop, once per batch.
+            changed = set()
+            for found, _, _, _ in group:
+                if found.folder or found.remote or found.evicted:
+                    continue
+                try:
+                    if file_identity(found.path.lstat()) == file_identity(found.stat):
+                        continue
+                except OSError:
+                    pass
+                changed.add(str(found.path))
+            return changed
+
+        # A failed media encoder must not roll back a batch of unrelated documents.
+        # Commit text first, then use independent batches for each media encoder.
+        partitions = {"text": []}
+        for found in batch:
+            kind = found.kind if self.embedder is not None and found.kind in MEDIA else "text"
+            partitions.setdefault(kind, []).append(found)
+        groups = [items[i:i + GROUP] for items in partitions.values() for i in range(0, len(items), GROUP)]
         upcoming = asyncio.gather(*map(read, groups[0]))
         done = failed = 0
         try:
@@ -437,10 +489,26 @@ class FileIndex:
                                 self._queue.appendleft(item)
                     break
                 files = [file for file in await upcoming if file is not None]
+                if changed := await asyncio.to_thread(changed_while_reading, files):
+                    files = [item for item in files if str(item[0].path) not in changed]
+                    self._drop(list(changed))
+                    await self.changed(changed)
                 # Read the next group while this one is embedded.
                 upcoming = asyncio.gather(*map(read, groups[number + 1])) if number + 1 < len(groups) else None
                 inputs = [piece.embed for _, pieces, _, _ in files for piece in pieces if piece.embed is not None]
-                vectors = await self.embedder.embed(inputs) if self.embedder is not None and inputs else []
+                try:
+                    vectors = await self.embedder.embed(inputs) if self.embedder is not None and inputs else []
+                    if self.embedder is not None and len(vectors) != len(inputs):
+                        raise httpx.DecodingError("Incomplete embedding response")
+                except httpx.HTTPStatusError as exc:
+                    if not files or files[0][0].kind not in MEDIA or not exc.response.is_server_error:
+                        raise
+                    # Leave the failed files uncommitted for the next scan. A different
+                    # local encoder can still serve the remaining groups.
+                    failed += len(files)
+                    self.audit.write("files.media_unavailable", kind=files[0][0].kind, count=len(files),
+                                     status=exc.response.status_code)
+                    continue
                 self._write(files, vectors)
                 # A file skipped on purpose (generated code) is indexed by its name: it counts as done.
                 done += sum(1 for found, _, error, _ in files
@@ -452,6 +520,7 @@ class FileIndex:
                 upcoming.cancel()
                 with contextlib.suppress(BaseException):
                     await upcoming
+            failed += sum(not item.folder for group in groups[number:] for item in group)
             self.audit.write("files.embedding_unavailable", error=str(exc)[:200])
         return done, failed
 
@@ -470,9 +539,10 @@ class FileIndex:
                     continue
                 self.store.execute(
                     "INSERT INTO files(path, kind, size, mtime, indexed, chunks, error, digest, device, inode, "
-                    "profile, holds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "profile, holds, ctime_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (str(found.path), kind, found.size, found.mtime, time.time(), len(pieces), error, digest,
-                     found.device, found.inode, found.profile, " ".join(found.holds)))
+                     found.device, found.inode, found.profile, " ".join(found.holds),
+                     found.stat.st_ctime_ns if isinstance(found, Found) else None))
                 for i, piece in enumerate(pieces):
                     if piece.average_of:
                         # A derived piece (the whole video): the mean of the file's pieces it names, normalized.
@@ -709,20 +779,91 @@ class FileIndex:
 
     # ---- search and status ---------------------------------------------------------
 
+    def _permitted_results(self, rows: list[dict]) -> list[dict]:
+        """Search can finish after an app was disabled, while its entries still exist on disk."""
+        enabled = set(self.sources.enabled())
+        return [row for row in rows if (source := is_source_path(row["path"])) is None or source in enabled]
+
+    def _live_names(self, query: str, kind: str | None, limit: int, *, exact: bool = False) -> list[dict]:
+        """Bounded name-only lookup during an indexing pause. Never hydrate, embed or store a file."""
+        if not exact and len(query) > 2 and query[0] == query[-1] == '"':
+            query = query[1:-1]
+        if len(query) > 200 or any(char in query for char in '/\\:*?"'):
+            return []
+        words = set(re.findall(r"[^\W_]+", query.casefold()))
+        if not words or kind == "folder":
+            return []
+        found = []
+        roots = self.roots()
+        todo = collections.deque(dict.fromkeys(roots))
+        seen = set()
+        complete = True
+        remaining = 2000
+        deadline = time.monotonic() + .25
+        while todo and remaining > 0 and time.monotonic() < deadline:
+            folder = todo.popleft()
+            if folder in seen:
+                continue
+            seen.add(folder)
+            try:
+                if in_cloud_only(folder.lstat()) or folder.is_symlink():
+                    continue
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        remaining -= 1
+                        if remaining < 0 or time.monotonic() >= deadline:
+                            complete = False
+                            break
+                        if entry.name.startswith(".") or entry.is_symlink():
+                            continue
+                        path = pathlib.Path(entry.path)
+                        if entry.is_dir(follow_symlinks=False):
+                            if len(todo) >= 48:
+                                complete = False
+                            elif self.folders.folder_start(path) and not in_cloud_only(path.lstat()):
+                                todo.append(path)
+                            continue
+                        if exact and entry.name != query:
+                            continue
+                        if not entry.is_file(follow_symlinks=False) or not words <= set(
+                                re.findall(r"[^\W_]+", entry.name.casefold())):
+                            continue
+                        item = self.folders.check(path)
+                        if not item or in_cloud_only(item.stat) or (kind and kind != item.kind):
+                            continue
+                        try:
+                            if self.resolve(str(path)) != path:
+                                continue
+                        except OSError:
+                            continue
+                        found.append({"path": str(path), "kind": item.kind, "size": item.stat.st_size,
+                                      "snippet": "", "part": "filename only, not indexed"})
+                        if len(found) >= min(max(limit, 1), 30):
+                            return found
+            except OSError:
+                complete = False
+                continue
+        # A partial search can offer candidates but cannot establish a unique basename.
+        return [] if exact and (todo or not complete) else found
+
     async def search(self, query: str, kind: str | None = None, limit: int = 8, typing: bool = False) -> list[dict]:
-        return await self.searcher.search(query, kind, limit, typing=typing)
+        results = self._permitted_results(await self.searcher.search(query, kind, limit, typing=typing))
+        if not results and self.paused and not typing:
+            results = await asyncio.to_thread(self._live_names, query, kind, limit)
+        return results
 
     async def keywords(self, query: str, kind: str | None = None, limit: int = 8) -> list[dict]:
         """The instant answer while a question is typed: the word index alone, no model."""
-        return await asyncio.to_thread(self.searcher.keywords, query, kind, limit)
+        return self._permitted_results(await asyncio.to_thread(self.searcher.keywords, query, kind, limit))
 
     def listing(self, kind: str | None = None, limit: int = 20) -> list[dict]:
         """The most recently changed indexed files, for a search without a query."""
         rows = self.store.query("SELECT path, kind, size, mtime FROM files WHERE error = '' AND kind != 'folder' "
                                 "AND (? IS NULL OR kind = ?) ORDER BY mtime DESC LIMIT ?",
                                 (kind, kind, max(1, min(int(limit), 50))))
-        return [{"path": r["path"], "kind": r["kind"], "size": r["size"],
-                 "modified": datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d")} for r in rows]
+        return self._permitted_results([
+            {"path": r["path"], "kind": r["kind"], "size": r["size"],
+             "modified": datetime.datetime.fromtimestamp(r["mtime"]).strftime("%Y-%m-%d")} for r in rows])
 
     def status(self) -> dict:
         rows = self.store.query("SELECT kind, COUNT(*) AS n, SUM(error != '') AS failed FROM files GROUP BY kind")

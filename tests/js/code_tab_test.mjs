@@ -46,7 +46,7 @@ function load() {
   vm.createContext(ctx);
   vm.runInContext(source, ctx);
   const shown = () => ctx.$("codeView").kids.map((row) => row.kids?.[1]?.textContent ?? row.textContent).join("\n");
-  return {...ctx.t, asked, shown};
+  return {...ctx.t, state: ctx.state, running: ctx.state.running, asked, shown, tabs: () => ctx.$("codeFiles").kids};
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const write = (path, body) => ({type: "file", conversation: "c1", path, body, lines: body.split("\n").length, op: "write"});
@@ -56,9 +56,38 @@ const write = (path, body) => ({type: "file", conversation: "c1", path, body, li
   const p = load();
   p.setView("terminal", false);
   p.followTo("write_file", "t1");
+  assert.equal(p.view(), "terminal", "wait for the first file before switching");
   p.codeSaw(write("app.py", "print(1)"), true, "t1");
   assert.equal(p.view(), "code");
   assert.equal(p.shown(), "print(1)");
+}
+// Selecting a file pins that tab for the current task only. Other threads and
+// background browser work do not replace the file the owner is reading.
+{
+  const p = load();
+  p.codeSaw(write("app.py", "first"), true, "t1");
+  p.tabs()[0].onclick();
+  p.codeSaw(write("other.py", "second"), true, "t1");
+  p.followTo("browser_open", "t1");
+  p.codeSaw({...write("private.py", "third"), conversation: "c2"}, true, "t3");
+  assert.equal(p.view(), "code");
+  assert.equal(p.shown(), "first");
+  assert.equal(p.tabs().length, 2);
+  p.followTo("run_shell", "t2");
+  assert.equal(p.view(), "code", "an unregistered task must not switch the workspace");
+  p.running.delete("t1");
+  p.running.set("t2", {conversation: "c1"});
+  p.running.set("t3", {conversation: "c2"});
+  p.codeSaw(write("new.py", "next task"), true, "t2");
+  assert.equal(p.shown(), "next task");
+  p.followTo("run_shell", "t2");
+  assert.equal(p.view(), "terminal");
+  p.followTo("browser_open", "t3");
+  assert.equal(p.view(), "terminal", "another chat must not take over the foreground");
+  p.followTo("web_read", "t2");
+  assert.equal(p.view(), "terminal", "a background fetch has no visible browser");
+  p.followTo("browser_open", "t2");
+  assert.equal(p.view(), "screen");
 }
 // A tab the owner picked holds: the first file does not take the panel away from it.
 {
@@ -136,6 +165,7 @@ const read = (path) => `/api/sandbox/file?path=${encodeURIComponent(path)}`;
   p.codeSaw(cutWrite("big.js"), true, "t1");
   p.setView("code", false);
   p.codeSaw(write("other.py", "other"), true, "t2");
+  p.state.conversation = "c2";   // The owner switched threads while the read was in flight.
   p.codeSaw({...write("next.py", "next"), conversation: "c2"}, true, "t3");
   p.asked[0].resolve({body: big + "end", lines: 1, cut: false});
   await settle();

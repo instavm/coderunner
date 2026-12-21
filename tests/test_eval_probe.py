@@ -334,7 +334,7 @@ class ProbeAndEvalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(server_tasks.limit(svc8), 1)
         self.assertEqual(cmd8[cmd8.index("-np") + 1], str(server_tasks.limit(svc8) + 1))
 
-        cfg64 = Config({"sandbox": {"memory_gb": 4}}, path=self.home / "c64.json")
+        cfg64 = Config({"sandbox": {"memory_gb": 4}, "models": {"context": 65536}}, path=self.home / "c64.json")
         hw64 = _apple(64, "Apple M4 Max", sandbox=4)
         svc64 = SimpleNamespace(config=cfg64, hardware=hw64, remote=None, llm=None)
         rt64 = runtimes.LlamaCppRuntime(cfg64, hw=hw64)

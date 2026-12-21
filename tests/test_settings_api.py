@@ -94,6 +94,20 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(json.dumps(json_safe(plan), allow_nan=False)),
                          {"rejected": [{"id": "big", "step_s": None}, {"id": "ok", "step_s": 12.5}], "nan": None})
 
+    async def test_automatic_setup_uses_the_planner_and_requires_owner(self):
+        self.daemon.setup.start = mock.Mock(return_value=True)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+            body = dict(action="automatic", model="stale-selection")
+            self.assertEqual((await c.post("/api/models", json=body)).status_code, 401)
+            self.daemon.setup.start.assert_not_called()
+            with mock.patch("coderunner.models.profiles.ensure") as preserve:
+                response = await c.post("/api/models", headers=self.headers, json=body)
+            self.assertEqual(response.status_code, 200)
+            preserve.assert_called_once_with(self.svc.config)
+            self.daemon.setup.start.assert_called_once_with(model=None, local=True, accept_license=False)
+            self.assertEqual((await c.post("/api/models", headers=self.headers,
+                                           json={"action": "switch"})).status_code, 400)
+
     async def test_settings_allowlist_and_restart_flag(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
             # Unauthorized fails closed
@@ -122,6 +136,19 @@ class SettingsApiTests(unittest.IsolatedAsyncioTestCase):
             r4 = await c.post("/api/restart", headers=self.headers, json={})
             self.assertEqual(r4.status_code, 200)
             self.assertEqual(self.daemon.restarts, 1)
+
+    async def test_manual_remote_routine_needs_consent_for_this_prompt(self):
+        self.svc.remote = {"provider": "anthropic"}
+        sid = self.svc.scheduler.add("Brief", "weekdays 08:00", "Read my calendar")["id"]
+        path = f"/api/schedules/{sid}/run"
+        with mock.patch.object(self.daemon.tasks, "start", return_value={"id": "test"}) as start:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1") as c:
+                check = await c.post(path, headers=self.headers, json={})
+                self.assertEqual(check.status_code, 409)
+                start.assert_not_called()
+                body = {"remote_review": check.json()["remote_review"], "confirm_remote": True}
+                self.assertEqual((await c.post(path, headers=self.headers, json=body)).status_code, 200)
+                start.assert_called_once()
 
     async def test_connectors_browser_memories_schedules_and_focus(self):
         self.svc.store.execute("INSERT INTO memories(text, tags, source, created) VALUES (?, ?, ?, ?)",
