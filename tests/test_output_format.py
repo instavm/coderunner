@@ -215,6 +215,13 @@ class FormatTests(unittest.TestCase):
         tools = [charge, paid, paid]
         wrong = "AB-2 | GBP 171.87"
         self.assertIn("GBP 156.87", fmt.check_draft(contract, wrong, 2, tools))
+        self.assertIn("GBP 156.87", fmt.balance_mismatch(contract, "AB-2 | 171.87", tools))
+        self.assertFalse(fmt.balance_mismatch(contract, "AB-2 | 156.87", tools))
+        for other in ("€171.87", "$171.87", "USD 171.87", "171.87?", "171.87 EUR", "171.871"):
+            self.assertFalse(fmt.balance_mismatch(contract, f"AB-2 | {other}", tools))
+        bare = "AB-2 | 171.87"
+        self.assertFalse(fmt.balance_mismatch(contract.replace("GBP amount", "amount"), bare, tools))
+        self.assertFalse(fmt.balance_mismatch(contract, bare, tools + [doc("extra", ["AB-2 credit USD 3"])]))
         self.assertFalse(fmt.balance_mismatch(contract, "AB-2 | GBP 156.87", tools))
         good = "AB-2 | GBP 156.87"
         note = "\n\nThe GBP 15 reversal was excluded."
@@ -272,6 +279,27 @@ class FormatTests(unittest.TestCase):
             self.assertEqual(complete(body=text.replace(old, value)), draft)
         self.assertEqual(complete(contract=request.replace("due", "outstanding")), draft)
         self.assertEqual(complete(draft + "\nPayment unverified"), draft + "\nPayment unverified")
+
+    def test_partial_template_uses_only_the_verified_day_or_month(self):
+        tools = [dict(role="tool", content='<untrusted source="file_read">\nitems (lines 1-2 of 2):\n'
+                      'RF-1 billed CAD 200, due 9 October\nRF-1 credit CAD 11\n</untrusted>')]
+        for label, partial, expected in [
+            ("D Month", "D October", "9 October"),
+            ("D Month", "9 Month", "9 October"),
+            ("Month DD", "October DD", "October 09"),
+            ("Month DD", "Month 09", "October 09"),
+            ("DD Month", "October", "09 October"),
+            ("Month D", "October D", "October 9"),
+        ]:
+            request = f"What is due on the balance? Reply only Reference ID | {label} | CAD amount."
+            row = f"RF-1 | {partial} | CAD 189"
+            self.assertEqual(fmt.complete_due_date(request, row, tools), f"RF-1 | {expected} | CAD 189")
+            for mismatch in (label, "10 Month", "D September", "D October?", "October 8", "9 October 2028"):
+                draft = row.replace(partial, mismatch)
+                self.assertEqual(fmt.complete_due_date(request, draft, tools), draft)
+            for draft in (row.replace("189", "199"), row.replace("RF-1", "RF-2")):
+                self.assertEqual(fmt.complete_due_date(request, draft, tools), draft)
+            self.assertEqual(fmt.complete_due_date(request, row, []), row)
 
     def test_reorder_due_date_only_when_both_parts_and_the_balance_match(self):
         contract = "Check the balance and due date. Give just Account ID | GBP amount | D Month."
