@@ -1712,6 +1712,31 @@ class AgentIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(fake.requests), 3)
             self.assertIn("3 days", fake.requests[-1]["messages"][-1]["content"])
 
+    async def test_reviewed_answer_uses_a_verified_footer_without_a_second_rewrite(self):
+        from test_agent import ReadingBrowser
+
+        url = "https://example.com/paths"
+        rows = ("- East: 13 km on a paved surface beside the lake, with steps at the entrance "
+                "and a steep climb at the end.\n"
+                "- West: 19 km on a gravel track through the forest, with a level entrance "
+                "and a bridge over the river.\nDifference: 6 km.")
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser = ReadingBrowser(rows)
+            svc.llm = LLM(fake.base_url, "test")
+            self.addAsyncCleanup(svc.llm.aclose)
+            svc.registry = build_registry(svc)
+            fake.script = [tool_call("browser_open", {"url": url}),
+                           {"role": "assistant", "content": "The paths are 13 and 19 km.\n\n" + rows},
+                           {"role": "assistant", "content": rows},
+                           {"role": "assistant", "content": "A new suggestion. " + rows + " " + url}]
+            result = await Agent(svc, svc.llm, svc.registry).run(
+                RunContext("paths"), "Give one line per path, then the difference.")
+            self.assertEqual(len(fake.requests), 3)
+            self.assertIn("one line per item", fake.requests[-1]["messages"][-1]["content"])
+            self.assertTrue(result.startswith(rows))
+            self.assertEqual(result.count(url), 1)
+
     async def test_comparison_with_a_duplicate_preface_gets_one_recheck_before_display(self):
         with FakeOpenAI() as fake:
             svc = Svc()

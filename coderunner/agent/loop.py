@@ -1341,8 +1341,10 @@ class Agent:
                         or compaction.SUMMARY_TIMEOUT_S)
         try:
             # Reasoning off and the tools switched off, not left out: the request then extends the last one.
-            reply = await self._turn(ctx, ask, False, {"max_tokens": compaction.SUMMARY_TOKENS}, timeout=timeout,
-                                     tool_choice="none")
+            options = {"max_tokens": compaction.SUMMARY_TOKENS}
+            if isinstance(self.llm, LLM):
+                options["_compacting"] = True
+            reply = await self._turn(ctx, ask, False, options, timeout=timeout, tool_choice="none")
         except (asyncio.TimeoutError, TimeoutError):
             return "", "timeout", {}
         except LLMError:
@@ -3005,6 +3007,12 @@ class Agent:
             brief = (web_focus.BRIEF.search(text) or verify.strict_rows(text)
                      or output_format.scalar(contract)) and not ctx.heard
             native_sources = (self.focused_web or bool(brief)) and not asked
+            # Preserve an already reviewed answer when the only remaining
+            # work is attaching sources. Other checks still run below.
+            if (review_draft and not native_sources and not asked and read_pages and not private_only
+                    and len(final) >= LINKS_MIN_CHARS and not HAS_LINK.search(final)):
+                native_sources = bool(verify.sources_line(text, final, verified_pages,
+                                                          min_chars_for_links=LINKS_MIN_CHARS, messages=messages))
             needs_links = (read_pages and not private_only and not HAS_LINK.search(final)
                            and (asked or (not native_sources and len(final) >= LINKS_MIN_CHARS)))
             add_prefix = ADD_LINKS.format(asked=", and I asked for them" if asked else "") if needs_links else ""

@@ -395,6 +395,7 @@ class LLM:
 
     async def _chat(self, messages: list[dict], tools: list[dict] | None = None,
                     tool_choice: str | dict | None = None, think: bool | None = None, **options: Any) -> dict:
+        compacting = options.pop("_compacting", False)
         payload: dict[str, Any] = {"model": self.model, "messages": messages, "stream": False, **options}
         quiet = think is False and not self._always_thinks
         if quiet:
@@ -413,6 +414,10 @@ class LLM:
                         and (payload.get("parallel_tool_calls") is False
                              or consecutive_pages(messages, finished=False))):
                     allowance = 512
+                # A summary has to fit all its sections in one short reply.
+                # Leave most of the budget for the notes that survive the trim.
+                if compacting and tool_choice == "none":
+                    allowance = min(allowance, 128)
                 payload.setdefault("reasoning_budget_tokens", allowance)
         elif self.think_kwargs:
             payload["chat_template_kwargs"] = dict(self.think_kwargs)

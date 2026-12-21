@@ -32,6 +32,24 @@ class DirectBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.client._client = httpx.AsyncClient(base_url=self.client.base_url, transport=httpx.MockTransport(respond))
         self.addAsyncCleanup(self.client.aclose)
 
+    async def test_compaction_reserves_space_for_notes_without_changing_other_replies(self):
+        from coderunner.agent import Agent, RunContext, build_registry, compaction
+        from fakes import Svc
+
+        svc = Svc()
+        self.addCleanup(svc.store.close)
+        agent = Agent(svc, self.client, build_registry(svc))
+        ctx = RunContext("summary")
+        await agent._summary(ctx, [])
+        await agent._summary(ctx, [])
+        await self.client.chat([], think=False, max_tokens=compaction.SUMMARY_TOKENS, tool_choice="none")
+        self.assertEqual([r.get("reasoning_budget_tokens") for r in self.requests], [None, 128, 350])
+        self.reject = True
+        await agent._summary(ctx, [])
+        self.assertEqual([r.get("reasoning_budget_tokens") for r in self.requests[-2:]], [128, None])
+        self.assertTrue(all(r["max_tokens"] == compaction.SUMMARY_TOKENS for r in self.requests))
+        self.assertTrue(all("_compacting" not in r for r in self.requests))
+
     async def test_only_direct_calls_after_evidence_receive_a_reserve(self):
         for direct, limit in ((False, 2048), (False, 700), (None, 2048), (True, 4096), (False, 16), (False, 2048)):
             await self.client.chat([], think=direct, max_tokens=limit, id_slot=1)
