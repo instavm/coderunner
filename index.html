@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Install CodeRunner for Mac</title>
+<style>
+:root{color-scheme:light dark;font:17px/1.55 system-ui;--blue:light-dark(#1c53ac,#91bbff)}
+body{max-width:43rem;margin:10vh auto;padding:0 1.25rem}
+h1{font-size:clamp(2.3rem,7vw,3.8rem);letter-spacing:-.05em;line-height:1.08;margin-bottom:1rem}
+h2{font-size:1.2rem;margin-top:2rem;letter-spacing:-.02em}
+a,b{color:var(--blue)}section{display:flex;align-items:center;gap:1rem;justify-content:space-between;flex-wrap:wrap;background:light-dark(#f1f4f9,#232936);border-radius:14px;padding:1rem}
+code{font-size:.86rem;overflow-wrap:anywhere}button{font:inherit;font-size:.9rem;padding:.45rem .9rem;color:white;background:#235ac1;border:0;border-radius:8px;cursor:pointer}
+footer{border-top:1px solid #8886;margin-top:2rem;padding-top:1rem;font-size:.9rem}
+</style>
+<main>
+<b>CodeRunner for Mac</b>
+<h1>A private assistant for everyday tasks.</h1>
+<p>Compare bills, find a document or turn a spreadsheet into a report. CodeRunner chooses a local model for your Mac and shows you its work.</p>
+<h2>Install on Apple silicon with macOS 26 or later</h2>
+<p>Open Terminal, paste this command and press Return.</p>
+<section><code id="command">curl -fsSL https://instavm.github.io/coderunner/install.sh | sh</code>
+<button type="button" aria-live="polite">Copy command</button></section>
+<p>Setup may ask for your Mac password to install Apple’s container tools. When the app opens, review the download size and start setup. You can review the <a href="install.sh">installer</a> and <a href="https://github.com/instavm/coderunner/blob/a555d164d3f43e780119d947ae372b0805b77674/install.sh">setup steps</a> first.</p>
+<h2>What stays on your Mac?</h2>
+<p>Model processing and file indexing run locally by default. Browsing, connected services and optional remote models can send information off your Mac.</p>
+<footer><a href="https://github.com/instavm/coderunner">Project and Linux instructions</a> · <a href="https://github.com/instavm/coderunner/issues">Get help</a></footer>
+</main>
+<script>
+const button = document.querySelector("button");
+button.onclick = async () => {
+  const cmd = document.querySelector("code");
+  try {
+    await navigator.clipboard.writeText(cmd.textContent);
+    button.textContent = "Copied";
+  } catch {
+    window.getSelection().selectAllChildren(cmd);
+    button.textContent = "Press ⌘C";
+  }
+};
+</script>
+</html>
