@@ -2472,7 +2472,9 @@ class Agent:
                 if (contract and not conflict and not retried_math and not ctx.heard and not ctx.denied_documents
                         and ctx.documents_read and text == ctx.request):
                     candidate = output_format.complete_due_date(contract, candidate, messages)
-                    response_check = output_format.check_draft(contract, candidate, len(ctx.documents_read), messages)
+                    response_check = output_format.check_draft(
+                        contract, candidate, len(ctx.documents_read), messages,
+                        scheduled=str(ctx.origin).startswith("schedule:"))
                     conflict = response_check
                 if not conflict and not retried_math and (ctx.documents_read or ctx.trail) and price_gap(candidate):
                     response_check = ("Check the requested name and its value together in the records already read. "
