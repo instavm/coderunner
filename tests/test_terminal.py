@@ -214,8 +214,9 @@ class OwnerTypingTests(unittest.IsolatedAsyncioTestCase):
         svc.sandbox, svc.terminal = Sandbox(), use
         tools = {t.name: t for t in sandbox_tools(svc)}
         emitted = []
-        ctx = mock.Mock(content_tainted=False, private_sources=False, origin="test", events=None,
-                        emit=emitted.append)
+        from coderunner.agent import RunContext
+        ctx = RunContext("terminal:test", origin="test")
+        ctx.emit = emitted.append
         with mock.patch.object(svc.policy, "check", mock.AsyncMock(return_value=True)):
             use.typed()
             started = now[0]

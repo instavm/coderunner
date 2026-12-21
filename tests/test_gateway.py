@@ -36,7 +36,9 @@ class SandboxGatewayTests(unittest.IsolatedAsyncioTestCase):
             svc = Svc()
             svc.llm = LLM(fake.base_url, "qwen-test")
             app = sandbox_app(svc)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as client:
+            self.addAsyncCleanup(svc.llm.aclose)
+            async with (app.app.router.lifespan_context(app.app),
+                        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as client):
                 self.assertEqual((await client.get("/health")).status_code, 200)
                 self.assertEqual((await client.post("/v1/chat/completions", json={})).status_code, 401)
                 wrong = {"Authorization": "Bearer " + ADMIN}
@@ -54,18 +56,17 @@ class SandboxGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"streamed", body)
                 # The sandbox surface has no owner endpoints.
                 self.assertEqual((await client.get("/api/approvals", headers=ok)).status_code, 404)
-                await svc.llm.aclose()
-
 
     async def test_no_fetch_in_none_mode(self):
         svc = Svc({"sandbox": {"network": "none"}})
         svc.llm = LLM("http://127.0.0.1:9/v1", "m")
         app = sandbox_app(svc)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as client:
+        self.addAsyncCleanup(svc.llm.aclose)
+        async with (app.app.router.lifespan_context(app.app),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gw") as client):
             response = await client.post("/v1/egress/fetch", headers={"Authorization": "Bearer " + SANDBOX},
                                          json={"url": "https://pypi.org/"})
             self.assertEqual(response.status_code, 403)
-        await svc.llm.aclose()
 
 
 class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
@@ -77,6 +78,33 @@ class AdminGatewayTests(unittest.IsolatedAsyncioTestCase):
 
     def client(self, base="http://127.0.0.1:8224"):
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=base)
+
+    async def test_chat_confirms_destination_before_forwarding_history(self):
+        self.svc.llm = LLM("https://inference.example.org/v1", "sample")
+        self.addAsyncCleanup(self.svc.llm.aclose)
+        async with self.client() as client:
+            body = {"message": "Check my itinerary"}
+            headers = {"Authorization": "Bearer " + ADMIN}
+            review = await client.post("/api/chat", json=body, headers=headers)
+            self.assertEqual((review.status_code, review.json()["destination"]), (409, "inference.example.org"))
+            self.assertFalse(self.daemon.messages)
+            body.update(confirm_remote=True, remote_review=review.json()["remote_review"])
+            sent = await client.post("/api/chat", json=body, headers=headers)
+            self.assertEqual(sent.json()["reply"], "echo: Check my itinerary")
+
+    def test_cli_does_not_grant_remote_consent_for_piped_input(self):
+        from coderunner import cli
+        requests = []
+
+        def request(config, method, path, body=None, **kwargs):
+            if method == "GET":
+                return []
+            requests.append(body)
+            return {"destination": "server.example", "remote_review": "test"}
+
+        with mock.patch.object(cli, "_admin", request), mock.patch("sys.stdin.isatty", return_value=False):
+            self.assertIn("Nothing sent", cli._chat_once(self.svc.config, "Check receipts", "one"))
+        self.assertEqual(len(requests), 1)
 
     async def test_voice_messages_are_transcribed_and_removed(self):
         class FakeVoice:

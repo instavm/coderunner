@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import pathlib
 import platform
 import shutil
@@ -112,11 +113,21 @@ class CoreMLRuntime(Runtime):
     def running(self) -> bool:
         return _ok(f"http://127.0.0.1:{self.port}/health")
 
+    @staticmethod
+    def server_environment() -> dict[str, str]:
+        # The native binding can release Python-owned input buffers on Core ML's
+        # reset queue. Use the system allocator in this helper process only.
+        # -I ignores PYTHONMALLOC, so explicitly filter Python startup overrides,
+        # disable the user site (-s) and exclude the script directory on 3.11+.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("PYTHON") and k != "__PYVENV_LAUNCHER__"}
+        return dict(env, PYTHONMALLOC="malloc", PYTHONSAFEPATH="1")
+
     def command(self, entry: dict) -> list[str]:
         config = self.config
         get = config.get if config is not None else (lambda key, default=None: default)
         art = self.artifact(entry)
-        return [self.python() or sys.executable, "-I", str(SERVER), "--folder", str(self.folder(entry)),
+        return [self.python() or sys.executable, "-s", str(SERVER), "--folder", str(self.folder(entry)),
                 "--name", self.model_id(entry), "--port", str(self.port),
                 "--digest", art.get("text_weights") or art.get("revision", ""),
                 "--idle", str(idle_seconds(config)),
@@ -131,7 +142,7 @@ class CoreMLRuntime(Runtime):
         if not self.available():
             raise RuntimeError("The Core ML runtime is not installed; run `coderunner models setup`")
         entry = catalog.get((self.config.get("models.embedding_entry") if self.config else None) or "embeddinggemma-2")
-        proc = _launch("coreml-server", "python", self.command(entry))
+        proc = _launch("coreml-server", "python", self.command(entry), env=self.server_environment())
         _wait_ready(self.running, proc, timeout, "the Core ML server", str(paths.assistant_dir() / "logs" / "coreml-server.log"))
 
     def stop(self) -> None:

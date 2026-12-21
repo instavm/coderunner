@@ -25,9 +25,9 @@ const path = require("path");
 const PARTITION = "persist:coderunner-browser";
 const ORIGIN = "coderunner-app";
 // Protocol domains a tab session may use: what the broker needs, as for the extension. Nothing that reads the
-// session's cookies or storage, or reaches the app itself; of Network only the request events (readiness).
+// session's cookies or storage, or reaches the app itself. Network is limited to readiness and tab cache control.
 const DOMAINS = new Set(["Accessibility", "DOM", "DOMSnapshot", "Emulation", "Fetch", "Input", "Page", "Runtime"]);
-const ALSO = new Set(["Network.enable", "Network.disable"]);
+const ALSO = new Set(["Network.enable", "Network.disable", "Network.setCacheDisabled"]);
 const BLOCKED = new Set(["Page.setDownloadBehavior"]);
 const AUTO_ATTACH = {autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{type: "iframe"}]};
 const RETRY_MS = 3000;
@@ -96,8 +96,10 @@ class AppBrowser {
   async still() {
     const contents = this.tabs.get(this.active)?.view.webContents;
     if (!contents || contents.isDestroyed()) return "";
+    const url = contents.getURL();
     try {
       const image = await contents.capturePage();
+      if (contents !== this.tabs.get(this.active)?.view.webContents || contents.isDestroyed() || contents.getURL() !== url) return "";
       if (!image || image.isEmpty()) return "";
       return `data:image/jpeg;base64,${image.toJPEG(80).toString("base64")}`;
     } catch {
@@ -332,21 +334,23 @@ class AppBrowser {
   // The owner's buttons and address field.
   async act(request) {
     const action = String(request?.action || "");
-    const tab = this.tabs.get(Number(request?.id)) || this.tabs.get(this.active);
-    const contents = tab?.view.webContents;
     if (action === "new") return void await this.createTab(addressOf(request?.url) || "about:blank");
     // The "..." menu beside the address.
     if (action === "keep") { this.setKeep(request?.url === "quit" ? "quit" : "always"); this.changed(); return this.keep(); }
     if (action === "clear") return this.clearData();
-    if (action === "still") return this.still();
-    if (action === "open-outside" || action === "copy") {
+    // A tab can disappear between a click and its delivery. Never substitute its successor.
+    if (action === "select") return this.select(Number(request.id));
+    if (action === "close") return this.closeTab(Number(request.id));
+    if (request?.id && Number(request.id) !== this.active) return false;
+    const contents = this.tabs.get(this.active)?.view.webContents;
+    if (action === "still" || action === "open-outside" || action === "copy") {
       const url = contents && !contents.isDestroyed() ? contents.getURL() : "";
+      if (request.id && request.url !== url) return false;
+      if (action === "still") return this.still();
       if (!/^https?:\/\//i.test(url)) return false;          // only a web page's address leaves the browser
       if (action === "copy") this.writeClipboard(url); else await this.openExternal(url);
       return true;
     }
-    if (action === "select") return this.select(Number(request.id));
-    if (action === "close") return tab && this.closeTab(tab.id);
     if (!contents || contents.isDestroyed()) {
       if (action === "go" && addressOf(request?.url)) await this.createTab(addressOf(request.url));
       return;

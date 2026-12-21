@@ -136,7 +136,7 @@ def install(progress: Callable[[str], None] | None = None) -> str:
 
 NAME = "CodeRunner"
 BUNDLE_ID = "io.instavm.coderunner"
-BUNDLE_VERSION = 2           # raise when what is written into the bundle changes
+BUNDLE_VERSION = 3           # raise when what is written into the bundle changes
 
 
 def bundle_dir() -> pathlib.Path:
@@ -206,7 +206,14 @@ def opener(folder: pathlib.Path, app: pathlib.Path) -> None:
 const fs = require("fs");
 const path = require("path");
 const APP = {json.dumps(str(app))};
-const given = process.argv.slice(1).find((arg) => !arg.startsWith("-") && fs.existsSync(path.join(arg, "main.js")));
+const args = process.argv.slice(process.versions.electron ? 1 : 2);
+const given = args.find((arg) => !arg.startsWith("-") && fs.existsSync(path.join(arg, "main.js")));
+// This launcher accepts app directories. Falling back to the desktop for a test
+// script opens a visible app on the user's profile and never runs the check.
+if (!given && args.some(arg => !arg.startsWith("-") && /[.][cm]?js$/i.test(arg))) {{
+  console.error("Use the development Electron binary to run a script.");
+  process.exit(1);
+}}
 if (!process.env.CODERUNNER_HOME) process.env.CODERUNNER_HOME = {json.dumps(str(paths.home()))};
 require(path.join(given ? path.resolve(given) : APP, "main.js"));
 """)

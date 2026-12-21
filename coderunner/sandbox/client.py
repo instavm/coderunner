@@ -50,8 +50,10 @@ class SandboxClient:
             self.last_error = exc
             return False
 
-    async def execute(self, code: str, session_id: str | None = None) -> dict:
+    async def execute(self, code: str, session_id: str | None = None, *, inventory: bool = False) -> dict:
         payload: dict[str, Any] = {"command": code}
+        if inventory:
+            payload["inventory"] = True
         if session_id:
             payload["session_id"] = session_id
         response = await self._client.post("/execute", json=payload)

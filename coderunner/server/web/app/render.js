@@ -225,6 +225,7 @@ export function blocks(text) {
       for (i += 1; i < lines.length && !/^\s*```\s*$/.test(lines[i]); i++) body.push(lines[i]);
       const pre = el("pre", "md-pre");
       pre.appendChild(el("code", "", body.join("\n")));
+      if (i < lines.length) pre.setAttribute("data-complete", "true");
       out.push(pre);
       list = null; para = null;
       continue;

@@ -387,6 +387,18 @@ class FakeCoreML(coreml.CoreMLRuntime):
 
 
 class RuntimeTests(TempHome):
+    def test_helper_allocator_is_isolated_from_parent_and_startup_overrides(self):
+        import os
+        with mock.patch.dict(os.environ, {"PYTHONMALLOC": "debug", "PYTHONPATH": "extra",
+                                          "PYTHONHOME": "extra", "PYTHONSTARTUP": "startup.py",
+                                          "__PYVENV_LAUNCHER__": "other"}):
+            env = coreml.CoreMLRuntime.server_environment()
+            self.assertEqual({k: v for k, v in env.items() if k.startswith("PYTHON")},
+                             {"PYTHONMALLOC": "malloc", "PYTHONSAFEPATH": "1"})
+            self.assertNotIn("__PYVENV_LAUNCHER__", env)
+            self.assertEqual(os.environ["PYTHONMALLOC"], "debug")
+
+
     def test_server_command_carries_idle_release_and_the_media_model(self):
         cfg = self.config()
         cfg.set("models.idle_unload_minutes", 5)
@@ -394,7 +406,7 @@ class RuntimeTests(TempHome):
         cfg.set("models.embedding_media_url", "http://127.0.0.1:11434/v1")
         rt = coreml.CoreMLRuntime(cfg)
         cmd = rt.command(catalog.get("embeddinggemma-2"))
-        self.assertEqual(cmd[1:3], ["-I", str(coreml.SERVER)])
+        self.assertEqual(cmd[1:3], ["-s", str(coreml.SERVER)])
         for flag, value in (("--idle", "300"), ("--media-model", "embeddinggemma-2"), ("--name", "coderunner-embeddinggemma-2"),
                             ("--media-url", "http://127.0.0.1:11434/v1"), ("--port", str(coreml.PORT))):
             self.assertEqual(cmd[cmd.index(flag) + 1], value)

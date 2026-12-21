@@ -54,6 +54,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsqlite3-dev \
     wkhtmltopdf \
     poppler-utils \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    qrencode \
     default-jre \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 

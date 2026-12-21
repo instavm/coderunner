@@ -278,15 +278,71 @@ class LoadTests(unittest.TestCase):
 
 @unittest.skipUnless(platform.system() == "Darwin" and shutil.which("osacompile"), "needs macOS")
 class ScriptSyntaxTests(unittest.TestCase):
-    """Compiles every script without running it, so no app is contacted."""
+    """Compile production scripts and exercise fixtures without contacting any apps."""
 
     def test_scripts_compile(self):
         with tempfile.TemporaryDirectory() as tmp:
             scripts = [(t.name, t.script) for t in all_tools()] + list(macos.PROBES.items())
+            scripts.append(("calendar_range", macos.CALENDAR_RANGE))
             for name, script in scripts:
                 result = subprocess.run(["osacompile", "-l", "JavaScript", "-o", os.path.join(tmp, name + ".scpt"),
                                          "-e", script], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+
+    def test_calendar_occurrences_use_local_times_and_separate_moved_instances(self):
+        # Use real NSDate bridging with an in-memory event list. Never open the calendar store.
+        fixture = r"""
+        function authorizedStore() {
+          ObjC.import('EventKit');
+          const date = s => $.NSDate.dateWithTimeIntervalSince1970(s);
+          function event(start, original, status) {
+            return {status, startDate: date(start), endDate: date(start + 60), occurrenceDate: date(original),
+              eventIdentifier: $('series'), title: $('Lunch'), isAllDay: false, location: $(),
+              calendar: {title: $('Home')}, notes: $('Private note')};
+          }
+          const rows = [event(400, 300, 0), event(100, 100, 0), event(200, 200, $.EKEventStatusCanceled),
+                        event(40, 40, 0), event(500, 500, 0)];
+          return {predicateForEventsWithStartDateEndDateCalendars(a, b, calendars) {
+            if (a.timeIntervalSince1970 !== 100 || b.timeIntervalSince1970 !== 500 || calendars !== null)
+              throw Error('Incorrect date range');
+          }, eventsMatchingPredicate() {return {count: rows.length, objectAtIndex: i => rows[i]};}};
+        }
+        """
+
+        def lookup(script, limit):
+            script = fixture + script[script.index("function occurrences("):]
+            # iso is used only by the direct lookup.
+            return asyncio.run(macos.run_jxa(macos.PRELUDE + script, ["100000", "500000", limit], app="Test"))
+
+        result = lookup(macos.CALENDAR_EVENTS, "1")
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(len(result["events"]), 1)
+        first = result["events"][0]
+        self.assertEqual(first["id"], "series@100000")
+        self.assertEqual(first["start"], datetime.fromtimestamp(100).astimezone().isoformat())
+        self.assertNotIn("notes", first)
+        indexed = {row["id"]: row for row in lookup(macos.CALENDAR_RANGE, "7")}
+        self.assertEqual(set(indexed), {"series@100000", "series@300000"})
+        self.assertEqual(indexed["series@300000"]["start"], 400000)
+        self.assertEqual(indexed["series@300000"]["notes"], "Private")
+
+    def test_calendar_automation_reports_partial_coverage(self):
+        fixture = """
+        function authorizedStore() { return null; }
+        function automationCalendars() {
+          return [{name: () => 'Unavailable', events: {whose() { throw Error('Offline'); }}}];
+        }
+        """
+
+        def lookup(script):
+            script = fixture + script[script.index("function calendarRead("):]
+            return asyncio.run(macos.run_jxa(macos.PRELUDE + script, ["100000", "500000", "10"], app="Test"))
+
+        result = lookup(macos.CALENDAR_EVENTS)
+        self.assertIn("recurring", result["warning"])
+        self.assertEqual(result["skipped_calendars"], ["Unavailable"])
+        with self.assertRaisesRegex(ConnectorError, "Offline"):
+            lookup(macos.CALENDAR_RANGE)
 
     def test_argv_round_trip_through_osascript(self):
         values = [HOSTILE, "-e", "--", "", "é ✓\nsecond line"]
@@ -296,6 +352,40 @@ class ScriptSyntaxTests(unittest.TestCase):
 
 
 class RedactTests(unittest.TestCase):
+    def test_nested_redirects_and_fragment_fields_do_not_hide_private_links(self):
+        from urllib.parse import quote
+        from coderunner.connectors.redact import private_browser_url, redact_browser_links
+
+        public = "https://archive.example/rooms?postcode=4061&ticketCount=4#section-2"
+        private = "https://archive.example/floor#access_token=fixture-marker"
+        for _ in range(3):
+            private = "https://guide.example/return?next=" + quote(private, safe="")
+            public = "https://guide.example/return?next=" + quote(public, safe="")
+            self.assertFalse(private_browser_url(public))
+            self.assertEqual(redact_browser_links(public), public)
+            self.assertTrue(private_browser_url(private))
+            self.assertEqual(redact_browser_links(private), "[redacted link]")
+        for link in ("https://gallery.example/#/return?accessToken=fixture-marker",
+                     "https://gallery.example/#idToken=fixture-marker",
+                     "https://gallery.example/visit?next=" + quote("https://door:fixture-marker@art.example/", safe=""),
+                     "https://gallery.example/visit?next=" + quote("//door:fixture-marker@art.example/", safe=""),
+                     "/visit?day=2&#38;sessionId=fixture-marker",
+                     "catalog/map.html?signature=fixture-marker",
+                     "./map#refreshToken=fixture-marker"):
+            with self.subTest(link=link):
+                self.assertEqual(redact_browser_links(f"Map ({link}). Next {public}"),
+                                 f"Map ([redacted link]). Next {public}")
+
+    def test_browser_links_keep_search_filters_and_mask_credentials(self):
+        from coderunner.connectors.redact import redact_browser_links
+        safe = "https://example.org/report?postcode=12345&room=21&date=2029-04-22"
+        for link in ("/file?sig=fixture", "?sessionId=fixture", "//example.org/path?api-key=fixture",
+                     "https://example.org/callback#access_token=fixture", "https://example.org/?a=1&amp;AUTH=fixture",
+                     "https://example.org/return?next=%2Freport%3Ftoken%3Dfixture"):
+            with self.subTest(link=link):
+                self.assertEqual(redact_browser_links(f"See {link}. Next {safe}"), f"See [redacted link]. Next {safe}")
+        self.assertEqual(redact_browser_links("Hours 08:00–17:30. Room 4021."), "Hours 08:00–17:30. Room 4021.")
+
     def test_masks_codes_links_and_tokens(self):
         cases = {
             "Your verification code is 482913.": "Your verification code is [redacted code].",

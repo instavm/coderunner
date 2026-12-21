@@ -19,21 +19,23 @@ func fail(_ message: String, _ code: Int32) -> Never {
 
 func pickLocale(_ wanted: String) async -> Locale? {
     let locale = wanted == "auto" || wanted.isEmpty ? Locale.current : Locale(identifier: wanted)
-    if let exact = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
+    let supported = await SpeechTranscriber.supportedLocales
+    if let exact = supported.first(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) {
         return exact
     }
     // A bare language ("en", "hi") or an unsupported region: take a supported locale of that language,
     // preferring the user's own region.
     let language = locale.language.languageCode?.identifier ?? wanted
     let region = Locale.current.region?.identifier
-    let same = await SpeechTranscriber.supportedLocales.filter { $0.language.languageCode?.identifier == language }
+    let same = supported.filter { $0.language.languageCode?.identifier == language }
     return same.first { $0.region?.identifier == region } ?? same.first
 }
 
 func prepare(_ wanted: String) async throws -> SpeechTranscriber {
-    guard SpeechTranscriber.isAvailable else { fail("speech transcription is not available on this Mac", 3) }
     guard let locale = await pickLocale(wanted) else { fail("no on-device speech model for \(wanted)", 3) }
-    let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
+    // Explicit options work across SDKs with different names for the offline preset.
+    let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [],
+                                        attributeOptions: [])
     // Listed locales can still have no model for this Mac (Hindi: installation reports "Not Installing").
     if await AssetInventory.status(forModules: [transcriber]) == .unsupported {
         fail("no on-device speech model for \(wanted) on this Mac", 3)
@@ -84,7 +86,7 @@ case "prepare" where args.count == 3:
 case "locales":
     let supported = await SpeechTranscriber.supportedLocales.map { $0.identifier(.bcp47) }
     let installed = await SpeechTranscriber.installedLocales.map { $0.identifier(.bcp47) }
-    let info: [String: Any] = ["available": SpeechTranscriber.isAvailable, "supported": supported.sorted(),
+    let info: [String: Any] = ["available": !supported.isEmpty, "supported": supported.sorted(),
                                "installed": installed.sorted()]
     print(String(data: try! JSONSerialization.data(withJSONObject: info), encoding: .utf8)!)
 default:

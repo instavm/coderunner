@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import struct
 import time
 import zlib
@@ -37,7 +38,8 @@ def solid_png(size: int = 64, rgb: tuple[int, int, int] = (255, 0, 0)) -> bytes:
 def _args(call: dict) -> dict:
     raw = call.get("function", {}).get("arguments") or {}
     try:
-        return json.loads(raw) if isinstance(raw, str) else dict(raw)
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        return parsed if isinstance(parsed, dict) else {}
     except (json.JSONDecodeError, TypeError, ValueError):
         return {}
 
@@ -54,10 +56,12 @@ def check_add(reply: dict) -> tuple[bool, str]:
     calls = _calls(reply)
     if not calls:
         return False, f"no tool call; replied {reply.get('content', '')[:120]!r}"
+    if len(calls) != 1:
+        return False, f"expected one tool call, got {len(calls)}"
     name, args = calls[0]
     if name != "add_numbers":
         return False, f"called {name} instead of add_numbers"
-    if _is_int(args.get("a"), 3) and _is_int(args.get("b"), 7):
+    if set(args) == {"a", "b"} and _is_int(args["a"], 3) and _is_int(args["b"], 7):
         return True, "add_numbers(a=3, b=7)"
     return False, f"wrong arguments {json.dumps(args)}; expected a=3, b=7"
 
@@ -66,23 +70,29 @@ def check_weather(reply: dict) -> tuple[bool, str]:
     calls = _calls(reply)
     if not calls:
         return False, f"no tool call; replied {reply.get('content', '')[:120]!r}"
+    if len(calls) != 1:
+        return False, f"expected one tool call, got {len(calls)}"
     name, args = calls[0]
     city = str(args.get("city", ""))
-    if name == "get_weather" and city.strip().lower().startswith("paris"):
+    if name == "get_weather" and set(args) == {"city"} and re.fullmatch(r"paris(?:,?\s+(?:france|fr))?", city.strip(), re.I):
         return True, f"get_weather(city={city!r})"
     return False, f"called {name}({json.dumps(args)}); expected get_weather(city='Paris')"
 
 
-def check_ready(reply: dict) -> tuple[bool, str]:
+def _one_word(reply: dict, expected: str) -> tuple[bool, str]:
     if reply.get("tool_calls"):
         return False, f"called a tool: {_calls(reply)[0][0]}"
-    content = reply.get("content", "")
-    return ("ready" in content.lower()), f"replied {content[:120]!r}"
+    content = reply.get("content") or ""
+    word = content.strip().rstrip(".!").strip("*_`'\"").casefold()
+    return word == expected, f"replied {content[:120]!r}"
+
+
+def check_ready(reply: dict) -> tuple[bool, str]:
+    return _one_word(reply, "ready")
 
 
 def check_red(reply: dict) -> tuple[bool, str]:
-    content = reply.get("content", "")
-    return ("red" in content.lower()), f"replied {content[:120]!r}"
+    return _one_word(reply, "red")
 
 
 def cases(vision: bool) -> list[tuple[str, list[dict], list[dict] | None, object]]:
@@ -115,6 +125,8 @@ async def run(base_url: str, model: str, vision: bool = False, api_key: str = ""
             try:
                 reply = await llm.chat(messages, tools=tools, temperature=0)
                 passed, detail = verify(reply)
+                if reply.get("finish_reason") in ("length", "content_filter", "error"):
+                    passed, detail = False, f"unfinished response ({reply['finish_reason']})"
                 tokens += int((reply.get("usage") or {}).get("completion_tokens") or 0)
             except Exception as exc:  # report any runtime failure as a failed check
                 passed, detail = False, f"{type(exc).__name__}: {exc}"[:300]

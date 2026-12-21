@@ -87,6 +87,7 @@ class Encoder:
         self.busy = False
         self.urgent = 0                             # searches waiting: indexing yields to them between texts
         self.models: dict[object, object] = {}
+        self.cpu_packages: set[str] = set()
         self.tokenizer = self.table = self.positions = None
 
     @property
@@ -110,22 +111,33 @@ class Encoder:
             shutil.rmtree(staging, ignore_errors=True)
         return path
 
+    def _open_model(self, package: str, function: str | None):
+        """Retry the same compiled weights locally if the accelerator cannot load them."""
+        import coremltools as ct
+        path = str(self._compiled(package))
+        options = {"function_name": function} if function else {}
+        units = "CPU_ONLY" if package in self.cpu_packages else self.units
+        try:
+            return ct.models.CompiledMLModel(path, compute_units=getattr(ct.ComputeUnit, units), **options)
+        except RuntimeError:
+            if units == "CPU_ONLY":
+                raise
+            model = ct.models.CompiledMLModel(path, compute_units=ct.ComputeUnit.CPU_ONLY, **options)
+            # Avoid recompiling each sequence length on an unavailable accelerator.
+            # Keep unrelated encoders on their preferred device.
+            self.cpu_packages.add(package)
+            print(f"Core ML could not load an encoder with {units}. Using the CPU locally.", file=sys.stderr, flush=True)
+            return model
+
     def _model(self, size: int):
         if size not in self.models:
-            import coremltools as ct
-            # The first load of each function compiles it for the Neural Engine; Core ML caches that, so later
-            # loads take about a second.
-            self.models[size] = ct.models.CompiledMLModel(str(self._compiled()), function_name=f"embed_{size}",
-                                                          compute_units=getattr(ct.ComputeUnit, self.units))
+            self.models[size] = self._open_model(PACKAGE, f"embed_{size}")
         return self.models[size]
 
     def _encoder(self, name: str, function: str | None = None):
         key = (name, function)
         if key not in self.models:
-            import coremltools as ct
-            options = {"function_name": function} if function else {}
-            self.models[key] = ct.models.CompiledMLModel(str(self._compiled(self.config[name]["package"])),
-                                                         compute_units=getattr(ct.ComputeUnit, self.units), **options)
+            self.models[key] = self._open_model(self.config[name]["package"], function)
         return self.models[key]
 
     def _load(self) -> None:

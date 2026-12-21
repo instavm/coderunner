@@ -17,7 +17,8 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
-from .digest import normal_url
+from ..connectors.redact import private_browser_url
+from .digest import browser_headers, normal_url
 
 # Pages that are clearly dead / error pages even though the browser loaded them without throwing an exception.
 NOT_FOUND_TITLE = re.compile(
@@ -96,7 +97,7 @@ def result_list(url: str) -> tuple[str, str] | None:
 
 BROWSER_PAGE_TOOLS = frozenset({
     "browser_open", "browser_navigate", "browser_snapshot", "browser_click",
-    "browser_batch", "browser_back", "browser_type", "browser_select",
+    "browser_batch", "browser_back", "browser_type", "browser_select", "browser_scroll", "browser_press",
 })
 
 PLAN_STUCK_ANSWER = (
@@ -130,31 +131,6 @@ def is_search_url(url: str) -> bool:
     site = reg_host(url)
     return (host in SEARCH_HOSTS or site in SEARCH_HOSTS or bool(COUNTRY_GOOGLE.fullmatch(site))
             or host.endswith(".search.yahoo.com"))
-
-
-def _extract_headers(result: str) -> tuple[str, str, str]:
-    """Extract (url, title, body) from a browser tool result string."""
-    lines = result.splitlines()
-    url = title = ""
-    body_lines: list[str] = []
-    in_body = False
-    for line in lines:
-        s = line.strip()
-        if s.startswith("<untrusted ") or s == "</untrusted>":
-            continue
-        if not in_body and s.startswith("url: "):
-            url = s[5:].strip()
-            continue
-        if not in_body and s.startswith("title: "):
-            title = s[7:].strip()
-            continue
-        if not in_body and re.match(r"^(?:tab|navigated|note|list|dialog|new_tabs|picked|tab_note|opened_instead):\s",
-                                    s):
-            continue
-        if s or in_body:
-            in_body = True
-            body_lines.append(line)
-    return url, title, "\n".join(body_lines).strip()
 
 
 def _slug_tokens(text: str) -> set[str]:
@@ -198,15 +174,24 @@ def classify_dead_page(name: str, args: dict[str, Any], result: str) -> tuple[st
     """Inspect a browser tool result for silent dead ends.
 
     Returns (kind, url, title) where kind is "" (healthy) or one of:
-    "not_found" | "bot_wall" | "redirect_mismatch" | "empty_page".
+    "not_found" | "bot_wall" | "redirect_mismatch" | "empty_page" | "invalid_search".
     """
     if name not in BROWSER_PAGE_TOOLS or not isinstance(result, str) or result.startswith("Error:"):
         return "", "", ""
-    url, title, body = _extract_headers(result)
+    headers, lines = browser_headers(result.splitlines())
+    url, title, body = headers.get("url", ""), headers.get("title", ""), "\n".join(lines).strip()
     if not url and not title:
         return "", "", ""
-    if name == "browser_open" and re.search(r"^opened_instead: ", result, re.M):
+    if name == "browser_open" and "opened_instead" in headers:
         return "", url, title          # a missing address already gave way to the site's home page (tools.open_)
+    return classify_landing(name, args, url, title, body)
+
+
+def classify_landing(name: str, args: dict[str, Any], url: str, title: str, body: str) -> tuple[str, str, str]:
+    """Classify one page independently of the formatting of the surrounding tool result."""
+    # A redacted header is not a host. Keep the title/body for dead-page checks.
+    if not url.startswith(("https://", "http://")) or private_browser_url(url):
+        url = ""
     if is_search_url(url):
         return "", url, title
 
@@ -222,6 +207,13 @@ def classify_dead_page(name: str, args: dict[str, Any], result: str) -> tuple[st
     if name == "browser_open" and isinstance(args.get("url"), str):
         if _redirect_mismatched(str(args["url"]), url, title):
             return "redirect_mismatch", url, title
+
+    # An HTTP 200 can be a rejected form. Require a failure heading and
+    # validation feedback, not an ordinary search with no matches.
+    if (short_body and re.search(r"(?im)^#{1,3} (?:we (?:couldn['’]t|could not|can['’]t) "
+                                 r"(?:run|process|complete) (?:that|your|this) search|invalid search)\b", body)
+            and re.search(r"\b(?:invalid|missing|not valid|required)\b", body, re.I)):
+        return "invalid_search", url, title
 
     # A newly opened page with almost no visible text (empty SPA shell or silent block).
     if name == "browser_open" and len(body) < 80 and not title:
@@ -255,6 +247,12 @@ class RunMonitor:
     result_pages: dict[str, set[str]] = field(default_factory=dict)   # a list of results -> its pages read
     paged_noted: set[str] = field(default_factory=set)
 
+    def new_request(self) -> None:
+        """Allow one new attempt after a missing or empty page, without citing the failed read."""
+        for url, (kind, count) in self.dead_urls.items():
+            if kind in {"not_found", "empty_page"} and count >= 2:
+                self.dead_urls[url] = (kind, 1)
+
     def precheck_open(self, url: str) -> str:
         """If the exact URL already returned a 404/wall twice, short-circuit instead of wasting a reload."""
         norm = normal_url(url)
@@ -269,7 +267,8 @@ class RunMonitor:
         return ""
 
     def record_call(
-        self, name: str, args: dict[str, Any], result: str, step: int, failed: bool
+        self, name: str, args: dict[str, Any], result: str, step: int, failed: bool,
+        *, landing: tuple[str, str, str] | None = None,
     ) -> dict[str, Any]:
         """Inspect one completed tool call and return adaptive guidance signals.
 
@@ -283,7 +282,7 @@ class RunMonitor:
             out["needs_think"] = True
             return out
 
-        dead_kind, url, title = classify_dead_page(name, args, result)
+        dead_kind, url, title = landing or classify_dead_page(name, args, result)
         if dead_kind:
             out["dead_kind"] = dead_kind
             out["needs_think"] = True
@@ -313,6 +312,9 @@ class RunMonitor:
                     f"\nNote: that URL returned a 404 / error page on {host}. Do not guess another URL path — "
                     f"use browser_search for a working link or use the site's own search box."
                 )
+            elif dead_kind == "invalid_search":
+                out["note"] = ("\nThe site rejected those search details. Use its form and select the suggested "
+                               "values instead of constructing another address.")
             elif dead_kind == "redirect_mismatch":
                 landed = title[:60] if title else (urllib.parse.urlsplit(url).path or "/")
                 out["note"] = (
@@ -344,6 +346,11 @@ class RunMonitor:
         # Healthy page read: record its exact full URL in our verified opened-pages ledger.
         if url and url.startswith(("http://", "https://")) and not is_search_url(url):
             norm = normal_url(url)
+            # A full new read of the same address can supersede a temporary
+            # failure. A click, stale trail entry or redirect is not a recovery.
+            if (name == "browser_open" and normal_url(str(args.get("url") or "")) == norm
+                    and self.dead_urls.get(norm, ("", 0))[0] in {"not_found", "empty_page"}):
+                self.dead_urls.pop(norm)
             self.opened_pages[norm] = PageRecord(
                 url=url,
                 host=reg_host(url),
@@ -426,13 +433,14 @@ class RunMonitor:
         by_norm: dict[str, PageRecord] = {
             k: PageRecord(url=v.url, host=v.host, title=v.title, step=v.step)
             for k, v in self.opened_pages.items()
-            if k not in self.dead_urls
+            if k not in self.dead_urls and not private_browser_url(v.url)
         }
         for entry in trail or ():
             if not entry.get("ok", True):
                 continue
             raw_url = str(entry.get("url") or "").strip()
-            if not raw_url.startswith(("http://", "https://")) or is_search_url(raw_url):
+            if (not raw_url.startswith(("http://", "https://")) or private_browser_url(raw_url)
+                    or is_search_url(raw_url)):
                 continue
             norm = normal_url(raw_url)
             if norm in self.dead_urls:

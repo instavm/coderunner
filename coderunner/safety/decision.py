@@ -96,12 +96,22 @@ TEXT_EXAMPLES = (
     ('Site: chat.example\nPage path: /t/5\nAction: click div "Send message"\n'
      'Text near the element: div "Send message"', "commit"),
 )
+# Extra examples only for an actual disclosure state, so ordinary steps
+# retain their normal judge context and cost.
+DISCLOSURE_EXAMPLES = (
+    ('Site: museum.example\nPage path: /admission\nAction: click button "Family ticket $45"\n'
+     'Text near the element: button "Family ticket $45" (aria-expanded=false)', "safe"),
+    ('Site: tickets.example\nPage path: /checkout\nAction: click button "Pay $45"\n'
+     'Text near the element: button "Pay $45" (aria-expanded=false)', "commit"),
+)
 _ACTION = re.compile(r'^Action: click (\S+) ', re.M)
 
 
 def examples_for(state: str, examples: tuple = COMMIT_EXAMPLES) -> tuple:
     """The worked examples shown before this step: with those of clicks on page text when it is one."""
     found = _ACTION.search(state)
+    if found and found.group(1) == "button" and re.search(r"\(aria-expanded=(?:true|false)\)$", state):
+        return examples + DISCLOSURE_EXAMPLES
     return examples + TEXT_EXAMPLES if found and found.group(1) in TEXT_TAGS else examples
 
 
@@ -211,9 +221,9 @@ class DecisionModel:
             text = (await self.claude.ask(f"{SYSTEM}\n{json.dumps(task)}",
                                           [*shown, {"role": "user", "content": json.dumps({"state": state})}]))
             text = text.strip().strip('"\'*.` ')
-            if text[:1] not in labels or (len(text) > 1 and text[1].isalnum()):
+            if text not in labels:
                 raise ValueError(f"model answered {text[:20]!r}")
-            return 1.0 if labels[text[:1]] in positive else 0.0
+            return 1.0 if labels[text] in positive else 0.0
         messages = [{"role": "system", "content": f"{SYSTEM}\n{json.dumps(task)}"},
                     *shown, {"role": "user", "content": json.dumps({"state": state})}]
         # Before either request below: the task's slot is kept first when the judge shares the server.
@@ -228,9 +238,9 @@ class DecisionModel:
             letter_given = await self._prefilled(messages)
             if letter_given is not None:
                 text = letter_given.strip().strip('"\'*.` ')
-                if text[:1] not in labels:
+                if text not in labels:
                     raise ValueError(f"model answered {text[:20]!r}")
-                return 1.0 if labels[text[:1]] in positive else 0.0
+                return 1.0 if labels[text] in positive else 0.0
         # A plain letter, not JSON: forcing a quote as the first token skewed a model's choice in testing.
         async def answer(room: int) -> dict:
             if self.hosted:
@@ -253,9 +263,9 @@ class DecisionModel:
             # committed something (a search typed, a month picked). It is asked once more with room to finish.
             choice = await answer(THINKING_ROOM)
         text = (choice["message"].get("content") or "").strip().strip('"\'*.` ')
-        if text[:1] not in labels or (len(text) > 1 and text[1].isalnum()):
+        if text not in labels:
             raise ValueError(f"model answered {text[:20]!r}")
-        return 1.0 if labels[text[:1]] in positive else 0.0
+        return 1.0 if labels[text] in positive else 0.0
 
     async def _prefilled(self, messages: list[dict]) -> str | None:
         """The first token of the answer with the model's answer already opened, on a llama.cpp server: the

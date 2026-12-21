@@ -317,8 +317,15 @@ async def read_many(
     transport=None,
     pdf_pages=None,
 ) -> list[dict[str, Any]]:
-    """Fetch and extract up to MAX_URLS web pages in parallel."""
-    picked = [str(u).strip() for u in (urls or []) if str(u or "").strip()][:MAX_URLS]
+    """Fetch up to MAX_URLS distinct addresses once per parallel read."""
+    # Preserve order and exact queries. A later request is a fresh observation.
+    picked = []
+    for raw in urls or []:
+        url = str(raw or "").strip()
+        if url and url not in picked:
+            picked.append(url)
+            if len(picked) == MAX_URLS:
+                break
     if not picked:
         return []
     per_page = max(1800, min(max_chars_each, int(10_000 // max(1, len(picked)))))

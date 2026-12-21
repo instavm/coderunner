@@ -37,17 +37,38 @@ func emit(_ object: [String: Any]) {
 // `expectsText`: a scanned page, where finding nothing is more likely a failed run than a blank page (the accurate
 // model can come back empty while the Neural Engine is busy), so an empty result goes to the fast model as well.
 
+private func readText(_ image: CGImage, level: VNRequestTextRecognitionLevel) throws -> String {
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = level
+    request.usesLanguageCorrection = true
+    if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = true }
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+    return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+}
+
+// Vision can block all recognition in this process while compiling its
+// accurate model. Tell the parent to retry the read in a fresh fast helper.
+// No files are written by either the OCR or PDF text operation.
+private final class Recognition: @unchecked Sendable {
+    let done = DispatchSemaphore(value: 0)
+    // Written once by the worker. Only read after its own semaphore signals.
+    var text: String?
+}
+
 func recognize(_ image: CGImage, expectsText: Bool = false) -> String {
-    func read(_ level: VNRequestTextRecognitionLevel) throws -> String {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = level
-        request.usesLanguageCorrection = true
-        if #available(macOS 13.0, *) { request.automaticallyDetectsLanguage = true }
-        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    if !["ocr-fast", "pdf-fast"].contains(CommandLine.arguments[1]) {
+        let result = Recognition()
+        DispatchQueue.global(qos: .userInitiated).async {
+            result.text = try? readText(image, level: .accurate)
+            result.done.signal()
+        }
+        guard result.done.wait(timeout: .now() + 6) == .success else {
+            emit(["retry_fast": true])
+            exit(0)
+        }
+        if let text = result.text, !(expectsText && text.isEmpty) { return text }
     }
-    if let text = try? read(.accurate), !(expectsText && text.isEmpty) { return text }
-    return (try? read(.fast)) ?? ""
+    return (try? readText(image, level: .fast)) ?? ""
 }
 
 func image(at path: String) -> CGImage? {
@@ -77,7 +98,7 @@ func ocr() {
     }
 }
 
-// A page whose text layer holds fewer characters than this is a scan, read from its picture alone.
+// Short text may be a footer on a scan, or all the wording of a digital ticket.
 let scannedText = 20
 // A page whose pictures cover at least this share of it is read by OCR too, though its text layer is not empty: a
 // scan with a printed footer or a stamp holds only those lines in its layer, while a text page with a logo stays
@@ -85,25 +106,36 @@ let scannedText = 20
 let pictureCovered = 0.5
 
 /// A PDF page drawn at 2,048 pixels on its longer side, for reading its words.
-func render(_ page: PDFPage) -> CGImage? {
+func render(_ page: PDFPage, longest: CGFloat = 2048) -> CGImage? {
     let bounds = page.bounds(for: .mediaBox)
-    let scale = 2048 / max(bounds.width, bounds.height, 1)
+    guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else { return nil }
+    let scale = longest / max(bounds.width, bounds.height, 1)
     return page.thumbnail(of: CGSize(width: bounds.width * scale, height: bounds.height * scale), for: .mediaBox)
         .cgImage(forProposedRect: nil, context: nil, hints: nil)
 }
 
-/// Where pictureCover is in a page's drawing: the current placement, the saved ones, the area covered so far.
+/// Track drawing operations and the area covered by images on a PDF page.
 final class Drawing {
     var placement = CGAffineTransform.identity
     var saved: [CGAffineTransform] = []
     var area = 0.0
+    var artwork = false
 }
 
-/// The share of a page's area that its pictures cover, from the page's own drawing (each image as it is placed),
-/// so a scan reads as about 1 and a text page with a logo as about 0. Pictures inside forms are not counted.
-func pictureCover(_ page: CGPDFPage) -> Double {
+/// For longer text layers, use the share of the page covered by pictures.
+/// A scan covers nearly all the page while a logo usually covers very little.
+func needsRecognition(_ page: CGPDFPage, short: Bool) -> Bool {
     let box = page.getBoxRect(.mediaBox)
-    guard box.width > 0, box.height > 0, let table = CGPDFOperatorTableCreate() else { return 0 }
+    guard box.width > 0, box.height > 0, let table = CGPDFOperatorTableCreate() else { return short }
+    // Keep the original glyphs of short text-only pages. Forms, inline images
+    // and outlined lettering can carry more text than the PDF text layer.
+    if short {
+        for op in ["BI", "ID", "sh", "f", "F", "f*", "B", "B*", "b", "b*", "S", "s"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, info in
+                Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue().artwork = true
+            }
+        }
+    }
     CGPDFOperatorTableSetCallback(table, "q") { _, info in
         let drawing = Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue()
         drawing.saved.append(drawing.placement)
@@ -121,6 +153,7 @@ func pictureCover(_ page: CGPDFPage) -> Double {
     }
     CGPDFOperatorTableSetCallback(table, "Do") { scanner, info in
         let drawing = Unmanaged<Drawing>.fromOpaque(info!).takeUnretainedValue()
+        drawing.artwork = true
         var name: UnsafePointer<CChar>?
         guard CGPDFScannerPopName(scanner, &name), let name,
               let object = CGPDFContentStreamGetResource(CGPDFScannerGetContentStream(scanner), "XObject", name)
@@ -138,8 +171,8 @@ func pictureCover(_ page: CGPDFPage) -> Double {
     let drawing = Drawing()
     let content = CGPDFContentStreamCreateWithPage(page)
     let scanner = CGPDFScannerCreate(content, table, Unmanaged.passUnretained(drawing).toOpaque())
-    CGPDFScannerScan(scanner)
-    return min(drawing.area / Double(box.width * box.height), 1)
+    guard CGPDFScannerScan(scanner) else { return short }
+    return short ? drawing.artwork : drawing.area / Double(box.width * box.height) >= pictureCovered
 }
 
 /// The password the caller wrote on stdin, or "" (the indexer writes none: stdin is empty).
@@ -190,14 +223,12 @@ func pdf(_ path: String, maxPages: Int, readScans: Bool) {
         autoreleasepool {
             guard let page = document.page(at: index) else { pages.append(""); return }
             var text = page.string ?? ""
-            if readScans && text.trimmingCharacters(in: .whitespacesAndNewlines).count < scannedText {
-                if let scan = render(page) { text = recognize(scan, expectsText: true) }
-            } else if readScans, let drawn = page.pageRef, pictureCover(drawn) >= pictureCovered,
-                      let scan = render(page) {
-                // Mostly a picture with some text on top: the text layer may hold only those lines, so the picture
-                // is read too, and whichever holds more is kept.
+            let layer = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let short = layer.count < scannedText
+            if readScans, layer.isEmpty || (page.pageRef.map { needsRecognition($0, short: short) } ?? short),
+               let scan = render(page) {
                 let recognized = recognize(scan, expectsText: true)
-                if recognized.count > text.count { text = recognized }
+                if recognized.count > layer.count { text = recognized }
             }
             pages.append(text)
         }
@@ -294,9 +325,19 @@ func keychain(_ action: String, _ account: String?) {
 setvbuf(stdout, nil, _IOLBF, 0)
 let arguments = CommandLine.arguments
 switch arguments.count > 1 ? arguments[1] : "" {
-case "ocr":
+case "ocr", "ocr-fast":
     ocr()
-case "pdf" where arguments.count >= 3:
+case "preview", "thumbnail":
+    // Return pixels only. No PDF scripts, links or embedded files reach the web view.
+    guard arguments.count == 3, let index = Int(arguments[2]), index > 0,
+          let doc = PDFDocument(data: FileHandle.standardInput.readDataToEndOfFile()),
+          !doc.isLocked, index <= doc.pageCount, let page = doc.page(at: index - 1),
+          let image = render(page, longest: arguments[1] == "thumbnail" ? 160 : 2048),
+          let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    else { exit(1) }
+    FileHandle.standardOutput.write(Data("\(doc.pageCount)\n".utf8))
+    FileHandle.standardOutput.write(data)
+case "pdf" where arguments.count >= 3, "pdf-fast" where arguments.count >= 3:
     pdf(arguments[2], maxPages: Int(arguments.count > 3 ? arguments[3] : "500") ?? 500,
         readScans: arguments.count > 4 && arguments[4] == "1")
 case "unlock" where arguments.count >= 4:
@@ -306,7 +347,7 @@ case "watch" where arguments.count >= 3:
 case "keychain" where arguments.count >= 3:
     keychain(arguments[2], arguments.count > 3 ? arguments[3] : nil)
 default:
-    FileHandle.standardError.write(("usage: files-helper ocr | pdf <path> <max> <0|1> | unlock <path> <out> | "
+    FileHandle.standardError.write(("usage: files-helper ocr | preview <page> | pdf <path> <max> <0|1> | unlock <path> <out> | "
         + "watch <folder>... | keychain get|set|delete <account> | keychain list\n").data(using: .utf8)!)
     exit(2)
 }

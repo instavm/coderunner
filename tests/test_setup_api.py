@@ -711,6 +711,12 @@ class ComputerRouteTests(unittest.IsolatedAsyncioTestCase):
             got = (await client.post("/api/computer", json={}, headers=admin)).json()
             self.assertEqual((got["state"], got["password"], got["running"]), ("ready", "pw", True))
             svc.computer.saw_ready.assert_called()
+            svc.config.set("sandbox.driver", "none")
+            svc.computer.kick.reset_mock()
+            svc.sandbox.desktop.reset_mock()
+            self.assertEqual((await shown())[:2], (False, "disabled"))
+            svc.computer.kick.assert_not_called()
+            svc.sandbox.desktop.assert_not_awaited()
             # There is no setup to ask for any more.
             self.assertEqual((await client.post("/api/computer/setup", json={}, headers=admin)).status_code, 404)
             self.assertEqual((await client.post("/api/computer", json={})).status_code, 401)

@@ -7,6 +7,8 @@ import copy
 import json
 import re
 import unittest
+from functools import partial
+from unittest.mock import patch
 
 from coderunner.agent import Agent, RunContext, build_registry
 from coderunner.agent import compaction
@@ -90,6 +92,8 @@ class Model:
             text = self.summary(messages, number)
             if asyncio.iscoroutine(text):
                 text = await text
+            if isinstance(text, dict):
+                return text
             return {"content": text, "tool_calls": [], "finish_reason": "stop",
                     "usage": {"prompt_tokens": tokens, "completion_tokens": len(text) // 4}}
         item = self.script.pop(0) if self.script else {"content": "K0 is the cheapest.", "tool_calls": []}
@@ -139,6 +143,30 @@ class CutPointTests(unittest.TestCase):
                 messages.append({"role": "user", "content": loop_module.PLAN_REMINDER + "1. [doing] Prices"})
         return messages
 
+    def test_matching_record_survives_more_pages_than_fit_in_memory(self):
+        from coderunner.agent.digest import digest, request_words
+
+        words = request_words("Check the name and status for Juniper Hollow")
+        blocks = []
+        for page in range(25):
+            rows = [dict(asset_id=page * 10 + i, name="Juniper Hollow" if (page, i) == (4, 6) else "Oak Ridge",
+                         status="open", detail="x" * 400) for i in range(10)]
+            data = dict(result=rows, pagination=dict(first_unseen_offset=(page + 1) * 10))
+            raw = '<untrusted source="use_app">\n' + json.dumps(data) + '\n</untrusted>'
+            blocks.append(digest(raw, page, words, index_chars=750))
+        keys = compaction.key_lines_message(blocks, 16384, words)
+        kept = compaction.key_blocks(keys)
+        self.assertLess(len(kept), len(blocks))
+        self.assertIn("Juniper Hollow", keys["content"])
+        self.assertIn('"asset_id":46', keys["content"])
+        self.assertIn('"first_unseen_offset":10}', kept[0])
+        self.assertIn('"first_unseen_offset":250}', kept[-1])
+        self.assertLessEqual(len("\n\n".join(kept)), compaction.KEY_TOKENS * 16384 * compaction.CHARS_PER_TOKEN)
+        # A second summary must preserve original chronology and complete source boundaries.
+        self.assertEqual(compaction.key_blocks(compaction.key_lines_message(kept, 16384, words)), kept)
+        self.assertTrue(all(block.startswith('<untrusted source="use_app">') and block.endswith("</untrusted>")
+                            for block in kept))
+
     def test_the_tail_starts_at_a_message_the_model_or_owner_wrote_and_holds_about_keep_tokens(self):
         messages = self.conversation()
         for keep in range(100, 12000, 250):
@@ -172,6 +200,11 @@ class CutPointTests(unittest.TestCase):
                      "This model's maximum context length is 32768 tokens", "prompt is too long: 210000 tokens"):
             self.assertTrue(compaction.OVERFLOW.search(said), said)
         self.assertFalse(compaction.OVERFLOW.search("Model runtime returned 500: Compute error."))
+
+    def test_structured_summary_cut_before_the_last_constraint_is_unusable(self):
+        for reason in ("max_tokens", "length"):
+            reply = {"content": faithful([], 1) + "Do not ship until", "finish_reason": reason}
+            self.assertEqual(compaction.usable(reply), ("", "truncated"))
 
     def test_a_summary_must_have_its_sections_and_some_length(self):
         self.assertEqual(compaction.usable({"content": faithful([], 1)})[1], "")
@@ -250,6 +283,67 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"(summary {number})", earlier[0]["content"])
             self.assertIn("If an earlier summary is above, start from it", request["messages"][-1]["content"])
 
+    def test_repacking_skips_oversize_blocks_without_splitting_a_source(self):
+        fact = '<untrusted source="lookup">\nA\n\nB\n</untrusted>'
+        keys = compaction.key_lines_message([fact, "x" * 500, "last"], 400)
+        blocks = compaction.key_blocks(keys)
+        self.assertEqual(len(blocks), 2)
+        self.assertTrue(blocks[0].startswith('<untrusted source="lookup">'))
+        self.assertTrue(blocks[0].endswith("B\n</untrusted>"))
+        self.assertEqual(blocks[-1], "last")
+        again = compaction.key_lines_message(blocks + ["last"], 400)
+        self.assertEqual(compaction.key_blocks(again), blocks)
+
+    async def test_successive_summaries_keep_lookup_indexes_within_the_evidence_budget(self):
+        agent, _ = agent_for(Model(65536, []))
+        ctx = RunContext(conversation="lookup")
+        messages = [dict(role="system", content="Instructions"), dict(role="user", content="Compare assets")]
+        for batch in range(3):
+            for n in range(batch * 13, (batch + 1) * 13):
+                rows = [dict(asset_id=i, name=f"Asset {i}", detail="z" * 96, note="x" * 1400)
+                        for i in range(n * 10, (n + 1) * 10)]
+                data = dict(result=rows, pagination=dict(first_unseen_offset=(n + 1) * 10))
+                text = '<untrusted source="lookup">\n' + json.dumps(data) + '\n</untrusted>'
+                messages.extend([dict(role="assistant", **opened(n)), dict(role="tool", tool_call_id=f"c{n}", content=text)])
+            known = [len(messages), 59000]
+            await agent._shrink(ctx, messages, known, 65536, 65536, frozenset(), 2, (batch + 1) * 13)
+            keys, = [m for m in messages if compaction.is_key_lines(m)]
+            blocks = compaction.key_blocks(keys)
+            self.assertLessEqual(len("\n\n".join(blocks)), compaction.KEY_TOKENS * 65536 * compaction.CHARS_PER_TOKEN)
+            self.assertEqual(len(blocks), len(set(blocks)))
+            self.assertTrue(paired(messages))
+            lookups = {}
+            for block in blocks:
+                table = next(line[7:] for line in block.splitlines() if line.startswith("Index: "))
+                columns, *pairs = json.loads(table)
+                self.assertEqual(columns, ["asset_id", "name"])
+                self.assertEqual(len(pairs), 10)
+                lookups.update(pairs)
+            for m in messages:
+                if m.get("role") == "tool":
+                    rows = json.loads(m["content"].splitlines()[1])["result"]
+                    lookups.update((r["asset_id"], r["name"]) for r in rows)
+            self.assertEqual(lookups, {i: f"Asset {i}" for i in range(130 * (batch + 1))})
+
+    async def test_short_evidence_survives_an_automatic_compaction_without_duplicate_blocks(self):
+        model = Model(65536, [])
+        agent, svc = agent_for(model)
+        messages = [dict(role="system", content="Instructions"), dict(role="user", content="Compare")]
+        fact = '<untrusted source="file_read">\nTotal 187.42 EUR\n</untrusted>'
+        for n in range(45):
+            messages.append(dict(role="assistant", **opened(n)))
+            messages.append(dict(role="tool", tool_call_id=f"c{n}", content=fact if n < 2 else "x" * 5300))
+        known = [len(messages), 59_000]
+        ctx = RunContext(conversation="kept")
+        await agent._shrink(ctx, messages, known, 65536, 65536, frozenset(), 2, 45)
+        keys = [m["content"] for m in messages if compaction.is_key_lines(m)]
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0].count("Total 187.42 EUR"), 1)
+        self.assertTrue(paired(messages))
+        self.assertLess(known[1], 32768)
+        self.assertGreater(agent._size([dict(role="assistant", content="", tool_calls=[
+            dict(function=dict(name="run_python", arguments="x" * 7000))])], [0, 0]), 1900)
+
     async def test_the_summarized_pages_keep_their_key_lines_beside_a_summary_that_forgets(self):
         # On Bonsai the summaries gave two products the same link and a 90 g jar as 100 g; the pages' own key lines
         # are kept beside the summary, carried from one compaction to the next within their share of the room.
@@ -306,6 +400,117 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(loop_module.PLAN_REMINDER + loop_module.render_plan(ctx.plan), contents)
             summary = next(i for i, m in enumerate(messages) if compaction.is_summary(m))
             self.assertLess(contents.index(REQUEST), summary)
+
+    async def test_slow_direct_reasoning_uses_key_lines_only_when_they_free_enough_room(self):
+        for rate, budget, read_ms, trimmed in ((14, 250, 0, True), (37, 250, 0, False), (14, None, 0, False),
+                                               (0, 250, 0, True), (37, 250, 7500, True), (37, 250, 200, False)):
+            # Two calls can use the same generation budget and omit a reasoning
+            # field. Some compatible servers only report counts and durations.
+            script = [dict(opened(n), reasoning_budget=budget, reasoning_used=n < 2,
+                           timings=dict(predicted_n=67, predicted_per_second=rate, predicted_ms=3300,
+                                        prompt_n=1000, prompt_ms=read_ms))
+                      for n in range(30)]
+            model = Model(65536, script)
+            agent, svc = agent_for(model)
+            with patch(__name__ + ".page_text", partial(page_text, chars=8500)):
+                reply = await agent.run(RunContext(conversation="slow"), REQUEST)
+            self.assertEqual(reply, "K0 is the cheapest.")
+            events = compacted(svc)
+            self.assertTrue(events)
+            self.assertEqual(events[0].get("fallback"), "slow_decode" if trimmed else None)
+            self.assertEqual(bool(model.summaries()), not trimmed)
+            self.assertTrue(all(paired(step) for step in model.steps()))
+            if trimmed:
+                self.assertLessEqual(events[0]["after"], 0.6 * events[0]["room"])
+                final = model.steps()[-1]
+                for n in range(30):
+                    self.assertIn(price(n), str(final))
+                self.assertFalse(is_cut(final[-1]["content"]))
+
+    async def test_reasoning_despite_direct_mode_prefers_key_lines_for_long_reads(self):
+        # A fast decoder can still spend the whole summary allowance reasoning.
+        for budget, sustained in ((1536, True), (1536, False), (None, True)):
+            script = [dict(opened(n), reasoning_budget=budget, reasoning_used=sustained or n % 2 == 0,
+                           timings=dict(predicted_n=560, predicted_per_second=37, prompt_n=250, prompt_ms=100))
+                      for n in range(30)]
+            model = Model(65536, script)
+            agent, svc = agent_for(model)
+            with patch(__name__ + ".page_text", partial(page_text, chars=8500)):
+                reply = await agent.run(RunContext(conversation="long-reads"), REQUEST)
+            self.assertEqual(reply, "K0 is the cheapest.")
+            trimmed = budget is not None and sustained
+            self.assertEqual(bool(model.summaries()), not trimmed)
+            event = compacted(svc)[0]
+            self.assertEqual(event.get("fallback"), "direct_reasoning" if trimmed else None)
+            if trimmed:
+                self.assertLessEqual(event["after"], 0.6 * event["room"])
+                final = model.steps()[-1]
+                self.assertTrue(paired(final))
+                self.assertFalse(is_cut(final[-1]["content"]))
+                for n in range(30):
+                    self.assertIn(price(n), str(final))
+
+    def test_direct_reasoning_requires_consecutive_measured_turns(self):
+        for budget, rate, tokens in ((None, 37, 500), (1536, 0, 500), (1536, 37, 10)):
+            state = {}
+            compaction.record_direct_speed(state, 1536, {}, 37, 500, reasoning_used=True)
+            compaction.record_direct_speed(state, budget, {}, rate, tokens, reasoning_used=True)
+            compaction.record_direct_speed(state, 1536, {}, 37, 500, reasoning_used=True)
+            self.assertEqual(state.get("direct_reasoning"), 1)
+
+    def test_long_reply_estimate_uses_slower_rates_and_one_new_page(self):
+        state = {}
+        compaction.record_direct_speed(state, 512, {"prompt_n": 2000, "prompt_ms": 6000}, 40, 49)
+        self.assertIsNone(compaction.direct_estimate(state, 2000, 4000))
+        compaction.record_direct_speed(state, 512, {"prompt_n": 2000, "prompt_ms": 4000}, 32, 49)
+        self.assertEqual(compaction.direct_estimate(state, 2000, 4000), (4000, 131))
+        self.assertEqual(compaction.direct_estimate(state, -1, 4000), (4000, 125))
+        compaction.record_direct_speed(state, None, {}, 32, 49)
+        self.assertIsNone(compaction.direct_estimate(state, 2000, 4000))
+
+    def test_summary_cost_counts_only_new_input_at_two_observed_rates(self):
+        state = {}
+        for _ in range(2):
+            compaction.record_direct_speed(state, 256, {"prompt_n": 2400, "prompt_ms": 7200}, 35, 120)
+        self.assertTrue(compaction.costly_summary(state, 4000))
+        self.assertFalse(compaction.costly_summary(state, 500))
+        self.assertFalse(compaction.costly_summary(state, -10))
+        compaction.record_direct_speed(state, 256, {"prompt_n": 3, "prompt_ms": 3000}, 35, 120)
+        self.assertFalse(compaction.costly_summary(state, 4000))
+        compaction.record_direct_speed(state, None, {}, 10, 60)
+        compaction.record_direct_speed(state, 256, {}, 10, 60)
+        self.assertFalse(compaction.costly_summary(state, 4000))
+
+    async def test_insufficient_key_line_savings_do_not_change_the_summary_input(self):
+        model = Model(65536, [])
+        agent, _ = agent_for(model)
+        messages = CutPointTests().conversation()
+        original = copy.deepcopy(messages)
+        ctx = RunContext(conversation="preserve", compaction={"direct_costs": [(40, 0), (40, 0)]})
+        known = [len(messages), 54000]
+
+        def insufficient(trial, counts, *args):
+            trial[2] = {"role": "user", "content": "discarded edit"}
+            counts[1] = 45000
+            return {"after": counts[1], "results": 1}
+
+        with patch.object(agent, "_trim", side_effect=insufficient) as attempt:
+            await agent._shrink(ctx, messages, known, 65536, 65536, frozenset(), 2, 1)
+        attempt.assert_called_once()
+        self.assertEqual(model.summaries()[0]["messages"][:-1], original)
+
+    async def test_reasoning_that_consumes_the_summary_cap_is_not_retried_on_every_trim(self):
+        for used, count in ((compaction.SUMMARY_TOKENS, 1), (80, compaction.SUMMARY_FAILS)):
+            def cut(messages, number, used=used):
+                return dict(content="discarded summary", tool_calls=[], finish_reason="length",
+                            reasoning_used=True, usage={"completion_tokens": used})
+            model = Model(16384, [opened(n) for n in range(30)], summary=cut)
+            agent, svc = agent_for(model)
+            reply = await agent.run(RunContext(conversation="truncated-summary"), REQUEST)
+            self.assertEqual(reply, "K0 is the cheapest.")
+            self.assertEqual(len(model.summaries()), count)
+            self.assertEqual(compacted(svc)[0]["fallback"], "reasoning_limit" if count == 1 else "truncated")
+            self.assertNotIn("discarded summary", str(model.steps()))
 
     async def test_a_failed_summary_falls_back_to_the_trim_in_one_go_and_stops_asking_after_two(self):
         def broken(messages, number):

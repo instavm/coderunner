@@ -1247,6 +1247,68 @@ async def api_health(request: Request):
     return JSONResponse(body, status_code=200 if jupyter else 503)
 
 # Add custom REST API endpoints compatible with instavm SDK client
+def _capabilities(error=""):
+    """Report only known tools from inside the VM. Never import names from model code or errors."""
+    import importlib.metadata
+    import shutil
+
+    distributions = (
+        "pillow", "numpy", "scipy", "pypdf", "pikepdf", "pdfplumber", "pypdfium2",
+        "reportlab", "python-docx", "python-pptx", "openpyxl", "PyMuPDF", "soundfile",
+    )
+    commands = (
+        "ffmpeg", "ffprobe", "convert", "magick", "qpdf", "gs", "pdftotext", "pdfinfo",
+        "pdftoppm", "pdfimages", "tesseract", "qrencode", "libreoffice",
+    )
+    aliases = {"pillow": "PIL", "python-docx": "docx", "python-pptx": "pptx", "PyMuPDF": "pymupdf"}
+    packages, modules = [], set()
+    for name in distributions:
+        try:
+            version = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        if len(version) < 30 and all(c.isalnum() or c in ".+-_" for c in version):
+            modules.add(aliases.get(name, name))
+            packages.append(f"{name} {version}" + (f" (import {aliases[name]})" if name in aliases else ""))
+    binaries = [name for name in commands if shutil.which(name)]
+    report = ("Available in this workspace (partial list). Python distributions: "
+              + ", ".join(packages) + ". Commands: " + ", ".join(binaries) + ".")
+    # Only read a literal export list from a known installed package. Importing
+    # a guessed module here would execute it outside the script's sandbox.
+    failure = re.search(r"(?:ImportError: cannot import name '[^'\n]+' from |AttributeError: module )"
+                        r"'([A-Za-z][A-Za-z0-9_]*)'", error[-1800:])
+    if failure and failure[1] in modules:
+        import ast
+        import sysconfig
+        from pathlib import Path
+        with contextlib.suppress(OSError, ValueError, SyntaxError, RecursionError):
+            root = Path(sysconfig.get_path("purelib")).resolve()
+            source = root / failure[1] / "__init__.py"
+            if source.resolve() != source or source.stat().st_size > 128_000:
+                return report
+            for stmt in ast.parse(source.read_bytes()).body:
+                if not (isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__"
+                                                            for t in stmt.targets)
+                        and isinstance(stmt.value, (ast.Tuple, ast.List))):
+                    continue
+                names = [item.value for item in stmt.value.elts if isinstance(item, ast.Constant)
+                         and isinstance(item.value, str) and re.fullmatch(r"[A-Za-z]\w{0,39}", item.value)]
+                if names:
+                    report += f"\nDeclared exports of {failure[1]} (partial): " + ", ".join(names[:20])
+                break
+    return report
+
+
+def execution_diagnostics(result: str) -> str:
+    """Only enrich likely dependency failures, keeping the original exception and avoiding retries."""
+    if result.startswith("Error:") and re.search(
+        r"\b(?:ModuleNotFoundError|ImportError|FileNotFoundError|AttributeError|TypeError):", result[-1800:]
+    ):
+        with contextlib.suppress(Exception):
+            return result + "\n" + _capabilities(result)
+    return result
+
+
 async def api_execute(request: Request):
     """
     REST API endpoint for executing Python code (compatible with InstaVM SDK).
@@ -1290,6 +1352,14 @@ async def api_execute(request: Request):
 
         # Execute the code
         result = await execute_python_code(command, ctx, session_id=body.get("session_id"))
+        extra = {}
+        if result.startswith("Error:"):
+            result = await asyncio.to_thread(execution_diagnostics, result)
+        elif body.get("inventory") is True:
+            # Answer with the script result so discovery needs no second execution.
+            # Keep it separate from program stdout for existing clients.
+            with contextlib.suppress(Exception):
+                extra["inventory"] = await asyncio.to_thread(_capabilities)
 
         # Calculate execution time
         execution_time = time.time() - start_time
@@ -1306,6 +1376,7 @@ async def api_execute(request: Request):
         # For compatibility with api.instavm.io, return stdout/stderr format
         # Since execute_python_code returns combined output, we put it all in stdout
         return JSONResponse({
+            **extra,
             "stdout": result,
             "stderr": "",
             "execution_time": execution_time,

@@ -61,6 +61,8 @@ DEFAULTS: dict[str, Any] = {
                                      # private (models/remote.py); empty: the model on this computer
     },
     "files": {
+        "ocr": True,                 # local text recognition for pictures and scanned PDFs
+        "search_only": [],           # explicit permission to index Mac apps without connector tools
         "roots": [],                 # folders the owner shares with the assistant (coderunner files add)
         "embedding": "",             # multimodal embedding model; empty: models.embedding
         "media": True,               # also index images, audio and video when the model supports them
@@ -138,6 +140,9 @@ class Config:
             if isinstance(data.get(section), dict) and data[section].get(key) == old:
                 del data[section][key]
         self.data = _merge(DEFAULTS, data)
+        # Preserve an explicitly chosen window, including older configurations
+        # which predate automatic sizing. Fresh installs follow their Mac.
+        self.data["models"].setdefault("auto_context", "context" not in (data.get("models") or {}))
         # Values for this run only, by dotted key: get reads them first, save never writes them, and a set of the
         # same key replaces them. A 16 GB Mac short of memory at a start runs a smaller model than the one set up.
         self.run: dict[str, Any] = {}
@@ -175,6 +180,8 @@ class Config:
 
     def set(self, dotted: str, value: Any) -> None:
         self.run.pop(dotted, None)
+        if dotted == "models.context":
+            self.data["models"]["auto_context"] = False
         parts = dotted.split(".")
         node = self.data
         for part in parts[:-1]:

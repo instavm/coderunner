@@ -215,6 +215,18 @@ class SplitTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
 
 
 class FileCheckTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
+    async def test_byte_count_alone_is_not_a_successful_format_check(self):
+        (self.folder / "drawing.bin").write_bytes(b"data")
+        svc = Svc()
+        svc.sandbox = mock.Mock()
+        svc.sandbox.start_session = mock.AsyncMock()
+        svc.sandbox.execute = mock.AsyncMock(return_value={"stdout": json.dumps({
+            "pages": 0, "images": [], "chars": 0, "problems": [], "details": {"bytes": 4}})})
+        said = await tools_by_name(svc)["check_file"].handler({"name": "drawing.bin"}, RunContext("app:x"))
+        self.assertNotIn("Basic checks passed", said)
+        self.assertIn("Only the file size", said)
+        self.assertNotIn("0 characters", said)
+
     async def test_a_finished_file_is_rendered_and_its_problems_said(self):
         (self.folder / "report.pdf").write_bytes(b"%PDF")
         svc = Svc()
@@ -226,6 +238,8 @@ class FileCheckTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
             "problems": ["placeholder or test data: lorem ipsum", "2 em dash(es)", "blank page(s): 3"]})})
         ctx = RunContext(conversation="app:x")
         said = await tools_by_name(svc)["check_file"].handler({"name": "report.pdf"}, ctx)
+        self.assertTrue(said.startswith("File needs review."))
+        self.assertNotIn("Basic checks passed", said)
         self.assertIn("3 page(s)", said)
         self.assertIn("lorem ipsum", said)
         self.assertIn("blank page(s): 3", said)

@@ -151,4 +151,12 @@ assert.deepEqual([onMac(), thisMachine(), thisMachine(true), yourMachine(), host
                  [true, "this Mac", "This Mac", "your Mac", "Mac browser", "Mac browser"]);
 setHost("");                                                              // nothing said: the last word stands
 assert.equal(thisMachine(), "this Mac");
+const {cookingTime} = await import(new URL("./rich.js", new URL("file://" + process.argv[2])));
+assert.equal(cookingTime("Soak rice in water. (20 minutes)"), 1200);
+assert.equal(cookingTime("Bake for 1 hour."), 3600);
+assert.equal(cookingTime("Whisk for 30 seconds."), 30);
+for (const text of ["Cook 3–4 minutes.", "Cook 3 to 4 minutes", "Rest 1.5 hours.", "Bake for 1 hour 30 minutes.",
+                    "Cool in about 10 minutes", "Simmer for 5 minutes or until tender", "Total cook time 25 minutes",
+                    "Cook for 0 minutes", "Bake for 36 hours", "Train delay of 20 minutes"])
+  assert.equal(cookingTime(text), 0, text);
 console.log("ok");

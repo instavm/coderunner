@@ -20,22 +20,19 @@
     </div>
 
     <div class="side-nav" aria-label="Navigation">
-      <button id="newTask" class="nav-item" type="button" title="New task (⌘N)"><span class="nav-ico" data-ico="plus"></span><span class="nav-label">New</span><kbd class="nav-kbd">⌘N</kbd></button>
+      <button id="newTask" class="nav-item" type="button" title="New task (⌘N)"><span class="nav-ico" data-ico="plus"></span><span class="nav-label">New task</span><kbd class="nav-kbd">⌘N</kbd></button>
       <button id="navSearch" class="nav-item" type="button" title="Search tasks and files (⌘K)"><span class="nav-ico" data-ico="search"></span><span class="nav-label">Search</span><kbd class="nav-kbd">⌘K</kbd></button>
       <button id="navFiles" class="nav-item" type="button"><span class="nav-ico" data-ico="files"></span><span class="nav-label">Files</span></button>
+      <button id="navOutputs" class="nav-item" type="button"><span class="nav-ico" data-ico="outputs"></span><span class="nav-label">Outputs</span></button>
       <button id="navRoutines" class="nav-item" type="button"><span class="nav-ico" data-ico="routines"></span><span class="nav-label">Routines</span></button>
-      <button id="navCustomize" class="nav-item" type="button" title="Settings (⌘,)"><span class="nav-ico" data-ico="customize"></span><span class="nav-label">Customize</span><kbd class="nav-kbd">⌘,</kbd></button>
-    </div>
-
-    <div id="sideSearchWrap" class="side-search" hidden>
-      <input id="convSearch" type="search" placeholder="Search tasks and files…" aria-label="Search tasks and files" autocomplete="off">
+      <button id="navCustomize" class="nav-item" type="button" title="Settings (⌘,)"><span class="nav-ico" data-ico="customize"></span><span class="nav-label">Settings</span><kbd class="nav-kbd">⌘,</kbd></button>
     </div>
 
     <div class="side-divider"></div>
     <nav id="conversations" aria-label="Tasks"></nav>
 
     <div class="side-foot">
-      <button id="modelsLine" class="side-models" type="button" title="Models and settings (⌘,)"></button>
+      <button id="modelsLine" class="side-models" type="button" title="Assistant settings (⌘,)"></button>
     </div>
   </aside>
 
@@ -54,23 +51,19 @@
           <p>This file has what the assistant saw and did in this thread, with keys and contact details removed. Check it before sending.</p>
           <div class="trace-ask-row"><button id="traceCancel" class="btn" type="button">Cancel</button><button id="traceSave" class="btn primary" type="button">Save</button></div>
         </div>
-        <button id="toggleComputer" class="icon-btn" title="Show or hide workspace" aria-label="Show or hide the assistant's computer"></button>
       </div>
     </header>
     <div id="offline" class="offline" role="status" hidden><span class="offline-dot"></span><span id="offlineText">Reconnecting…</span></div>
     <div id="approvalBar" class="approval-bar" role="status" hidden></div>
+    <div id="timerBar" role="region" aria-label="Recipe timers" hidden></div>
     <section id="thread" aria-live="polite">
       <div id="empty" class="empty">
-        <div class="empty-mark" aria-hidden="true"><span data-ico="term"></span></div>
-        <h1>What should I get done?</h1>
-        <p class="muted">Runs locally on your Mac with shared folders and a private browser you can watch or take over.</p>
-        <div id="starterList" class="examples"></div>
-        <div id="starterHint" class="empty-hint muted small"></div>
+        <h1><span class="logo" aria-hidden="true"></span>What can I help with?</h1>
+        <p class="muted">Checking your connection…</p>
       </div>
     </section>
     <div id="notice" class="notice" role="alert" hidden></div>
     <div class="composer-shell">
-      <div id="quickModelPop" class="quick-pop" role="menu" hidden></div>
       <div id="modelState" class="model-state muted small" role="status" hidden></div>
       <form id="composer" autocomplete="off">
         <div id="talkStrip" class="talk-strip" data-state="ready" role="group" aria-label="Talk" hidden>
@@ -83,26 +76,32 @@
           </button>
           <button id="talkEnd" class="talk-end" type="button">End</button>
         </div>
+        <div id="fileModeNote" class="file-mode-note" role="status" hidden>Only shared files on this computer will be searched and read. No web browsing or changes.</div>
         <div id="attachments" class="attachments" hidden></div>
-        <textarea id="input" rows="1" placeholder="Describe a task…" aria-label="Task"></textarea>
+        <textarea id="input" rows="1" placeholder="Ask a question or describe a task…" aria-label="Question or task"></textarea>
         <div class="composer-bar">
           <div class="composer-tools">
             <button id="attach" class="attach" type="button" title="Attach files" aria-label="Attach files"></button>
             <button id="mic" class="attach mic" type="button" hidden title="Dictate. macOS dictation also works here: Edit, Start Dictation."
                     aria-label="Dictate"></button>
+            <button id="filesOnly" class="meta-btn" type="button" aria-pressed="false" hidden
+                    title="Search and read shared files on this computer without browsing the web">Files only</button>
             <button id="talkBtn" class="attach talk" type="button" hidden title="Talk" aria-label="Talk"></button>
             <span id="micState" class="mic-state" role="status" hidden><span class="mic-level"><i id="micLevel"></i></span><span id="micTime">0:00</span></span>
           </div>
           <div class="composer-right">
             <button id="speakToggle" class="meta-btn speak-toggle" type="button" hidden aria-pressed="false"
                     aria-label="Spoken replies"></button>
-            <button id="quickModelBtn" class="meta-btn" type="button" title="Switch model">Local</button>
-            <button id="quickThinkBtn" class="meta-btn" type="button" title="Thinking mode">Auto</button>
+            <button id="dataDestination" class="meta-btn data-destination" type="button" hidden></button>
             <button id="send" class="send" type="submit" aria-label="Start task"></button>
           </div>
         </div>
         <input id="filePick" type="file" multiple hidden>
       </form>
+    </div>
+    <div id="starterActions">
+      <div id="starterList" class="examples"></div>
+      <div id="starterHint" class="empty-hint muted small"></div>
     </div>
   </main>
 
@@ -110,7 +109,7 @@
     <div class="panel-head">
       <div id="views" class="composed-tabs" role="tablist" aria-label="Workspace">
         <button id="viewScreen" class="ctab on" type="button" role="tab" aria-selected="true" title="Sandbox screen">
-          <span class="ctab-ico" data-ico="monitor"></span><span id="viewScreenLabel" class="ctab-label">Screen</span>
+          <span class="ctab-ico" data-ico="monitor"></span><span id="viewScreenLabel" class="ctab-label">Sandbox</span>
         </button>
         <button id="viewTerminal" class="ctab" type="button" role="tab" aria-selected="false" title="Sandbox terminal">
           <span class="ctab-ico" data-ico="term"></span><span class="ctab-label">Terminal</span>
@@ -122,10 +121,7 @@
         <span id="viewsGap" class="views-gap" aria-hidden="true" hidden></span>
         <button id="viewBrowser" class="ctab" type="button" role="tab" aria-selected="false" hidden
                 title="Browser on this Mac — its own profile, apart from your browser">
-          <span class="ctab-ico" data-ico="globe"></span><span id="viewBrowserLabel" class="ctab-label">Mac browser</span>
-        </button>
-        <button id="viewMac" class="ctab ctab-icon" type="button" role="tab" aria-selected="false" title="System and models" aria-label="System and models">
-          <span class="ctab-ico" data-ico="chip"></span>
+          <span class="ctab-ico" data-ico="globe"></span><span id="viewBrowserLabel" class="ctab-label">Browser</span>
         </button>
       </div>
       <div id="turn" class="turn" hidden>
@@ -134,7 +130,6 @@
       </div>
       <div class="panel-actions">
         <button id="expand" class="icon-btn" title="Expand" aria-label="Expand the screen"></button>
-        <button id="closeComputer" class="icon-btn" title="Hide" aria-label="Hide the assistant's computer"></button>
       </div>
     </div>
 
@@ -180,6 +175,11 @@
         <div id="codePath" class="code-path"></div>
         <div id="codeView" class="code-view"></div>
       </div>
+      <div id="termSwitch" hidden>
+        <button id="termOutput" type="button" aria-pressed="true">Assistant output</button>
+        <button id="termShell" type="button" aria-pressed="false" title="Watch live output or type in your own shell">Live terminal</button>
+      </div>
+      <div id="commandLog" aria-label="Recent commands" hidden></div>
       <div id="term" hidden><div id="termNote" class="term-note">Connecting…</div></div>
       <div id="browser" class="single-tab" hidden>
         <div id="bTabs" class="b-tabs" role="tablist" aria-label="Pages"></div>
@@ -194,28 +194,56 @@
         <div id="bView" class="b-view"><div id="bNote" class="term-note">Pages open here on your Mac</div></div>
         <div id="bMenu" class="b-menu" role="menu" hidden></div>
       </div>
-      <div id="macPane" class="mac-pane" hidden>
-        <div id="macSummary" class="mac-summary"></div>
-        <div class="mac-section">
-          <div class="mac-section-label">Active stack</div>
-          <div class="mac-pane-card">
-            <dl id="models" class="models"></dl>
-            <div id="remoteBox" class="remote-box"></div>
-            <div id="macBox" class="mac-box"></div>
-          </div>
-        </div>
-        <button id="panelModelsBtn" class="mac-action-row" type="button">
-          <span>Models, servers &amp; benchmarks</span>
-          <span class="mac-action-chev" data-ico="chevRight"></span>
-        </button>
-      </div>
     </div>
 
     <div class="panel-foot now-section">
+      <button type="button" class="linkish small" id="followTask" hidden title="Switch views as this task works">Follow task</button>
       <div id="nowLine" class="muted small" hidden>Idle</div>
     </div>
   </aside>
 </div>
+<dialog id="switchReview" class="edit-task" aria-labelledby="switchHeading" aria-describedby="switchWarning">
+  <form method="dialog">
+    <h2 id="switchHeading"></h2>
+    <p id="switchWarning"></p>
+    <footer>
+      <button type="submit" class="btn" value="cancel" autofocus>Cancel</button>
+      <button type="submit" class="btn primary" value="switch">Switch model</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="remoteReview" class="edit-task" aria-labelledby="retryHeading" aria-describedby="retryWarning">
+  <form>
+    <h2 id="retryHeading">Review remote retry</h2>
+    <p>One task in a new conversation. Your default model stays local. Previous messages and attachments won’t be included automatically.</p>
+    <select id="retryModel" aria-label="Remote model"></select>
+    <p class="retry-warning" id="retryWarning"></p>
+    <label for="retryMessage">Remove any private details before sending.</label>
+    <textarea id="retryMessage" rows="5" required></textarea>
+    <p id="retryError" role="alert"></p>
+    <footer><button class="btn" type="button" id="retryCancel">Cancel</button>
+      <button class="btn primary" id="retrySend" type="submit">Send once</button></footer>
+  </form>
+</dialog>
+<dialog id="editConversation" class="edit-task" aria-labelledby="editHeading" aria-describedby="editDescription">
+  <form>
+    <h2 id="editHeading"></h2>
+    <p id="editDescription" class="muted"></p>
+    <input id="editTitle" aria-label="Task name" maxlength="120" autocomplete="off">
+    <p id="editError" class="setup-error" role="alert"></p>
+    <footer><button type="button" class="btn" id="editCancel">Cancel</button><button type="submit" id="editConfirm"></button></footer>
+  </form>
+</dialog>
+<dialog id="library" class="library" aria-labelledby="libraryTitle">
+  <header><h2 id="libraryTitle">Search</h2><button type="button" id="closeLibrary" class="icon-btn" aria-label="Close">×</button></header>
+  <div class="library-tools">
+    <input id="convSearch" type="search" placeholder="Search tasks and files…" aria-label="Search tasks and files" autocomplete="off" autofocus>
+    <select id="libraryKind" aria-label="Filter results"></select>
+  </div>
+  <div id="libraryBody"></div>
+  <footer><span id="libraryCount" role="status"></span><button id="useSelection" class="btn primary" type="button" hidden>Ask about selected</button></footer>
+</dialog>
 <script type="module" src="app.js"></script>
 </body>
 </html>

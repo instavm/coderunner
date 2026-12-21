@@ -296,7 +296,7 @@ chrome.debugger.onDetach.addListener((source) => {
 // ---- commands -----------------------------------------------------------------------
 
 async function tabCommand(sessionId, method, params) {
-  if (!DOMAINS.has(method.split(".")[0]) || BLOCKED.has(method)) {
+  if ((!DOMAINS.has(method.split(".")[0]) && method !== "Network.setCacheDisabled") || BLOCKED.has(method)) {
     throw new Error(`${method} is not available to the assistant`);
   }
   if (method === "Page.navigate" && !/^(https?:|about:blank$)/i.test(String(params.url || ""))) {

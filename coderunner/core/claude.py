@@ -128,7 +128,8 @@ class Claude:
                       "cache_creation_input_tokens": 0, "output_tokens": 0}
         self.last: dict = {}                # the model and request id of the latest answer, as the API gave them
         self._seconds: list[float] = []     # how long the latest steps took
-        self._client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout, max_retries=2,
+        self._client = anthropic.AsyncAnthropic(api_key=api_key, base_url=self.base_url,
+                                                timeout=timeout, max_retries=2,
                                                 **({"http_client": http_client} if http_client else {}))
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None,

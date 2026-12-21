@@ -249,7 +249,8 @@ def server_client(chosen: dict):
     Its context per task is read from llama.cpp's /props where it has one, else 32K."""
     import httpx
     from ..core.llm import LLM
-    llm = LLM(chosen["base_url"], chosen["model"], server_key())
+    key = server_key()
+    llm = LLM(chosen["base_url"], chosen["model"], key)
     llm.remote, llm.provider = True, SERVER
     root = chosen["base_url"][:-3] if chosen["base_url"].endswith("/v1") else chosen["base_url"]
 
@@ -258,7 +259,7 @@ def server_client(chosen: dict):
         tried once more when the server says it is healthy, within a minute. A task 75 steps in ended on one
         dropped request."""
         import asyncio
-        headers = {"Authorization": f"Bearer {server_key()}"} if server_key() else {}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             for _ in range(12):
                 try:
@@ -283,7 +284,7 @@ def server_client(chosen: dict):
         return llm
     context = 32768
     try:
-        headers = {"Authorization": f"Bearer {server_key()}"} if server_key() else {}
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         props = httpx.get(f"{root}/props", headers=headers, timeout=5, trust_env=False).json()
         n_ctx = int((props.get("default_generation_settings") or {}).get("n_ctx") or 0)
         slots = max(1, int(props.get("total_slots") or 1))

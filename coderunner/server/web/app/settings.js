@@ -1,5 +1,6 @@
 // macOS-style Settings sheet (Cmd+, or sidebar footer): seven quiet sections using CodeRunner's warm paper /
 // charcoal palette, hairline inset lists, and plain English. Every control talks directly to the owner API.
+import {destination} from "./destination.js";
 import {el, onMac, thisMachine, yourMachine, hostBrowser} from "./render.js";
 
 const ICONS = {
@@ -13,7 +14,7 @@ const ICONS = {
 };
 
 const SECTIONS = [
-  {id: "models", get label() { return `Models & ${onMac() ? "Mac" : "Computer"}`; }},
+  {id: "models", get label() { return "Assistant"; }},
   {id: "files", label: "Files & Search"},
   {id: "apps", label: "Apps & Access"},
   {id: "browser", label: "Browser"},
@@ -70,6 +71,12 @@ function group(title, rows, noteText) {
   return sec;
 }
 
+function diskLine(sandbox) {
+  const used = sandbox?.disk_gb, budget = sandbox?.disk_budget_gb;
+  if (!Number.isFinite(used) || used < 0) return "";
+  return Number.isFinite(budget) && budget > 0 ? `${used} GB of ${budget} GB` : `${used} GB used`;
+}
+
 function row(label, desc, control) {
   const r = el("div", "set-row");
   const left = el("div", "set-row-text");
@@ -86,7 +93,7 @@ function row(label, desc, control) {
   return r;
 }
 
-export function createSettings({api, modelName, notice, onRestart, onRunCheck, onReloadModels, onOpenMacBrowser}) {
+export function createSettings({api, modelName, notice, renderChoices, onAutomatic, onDraft, onOpen, onClose, onRestart, onRunCheck, onReloadModels, onOpenMacBrowser}) {
   let backdrop = null;
   let active = "models";
   let restartNeeded = false;
@@ -100,9 +107,17 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     if (restartBar) restartBar.hidden = false;
   }
 
+  let focusBeforeSettings;
   function close() {
     clearTimeout(benchPoll);
-    if (backdrop) { backdrop.remove(); backdrop = null; }
+    if (backdrop) {
+      backdrop.remove();
+      backdrop = null;
+      document.getElementById("shell").inert = false;
+      focusBeforeSettings?.focus();
+      focusBeforeSettings = null;
+      onClose?.();
+    }
   }
 
   async function saveSetting(patch) {
@@ -114,7 +129,10 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
   function buildShell() {
     backdrop = el("div", "set-backdrop");
     const sheet = el("div", "set-sheet");
+    focusBeforeSettings = document.activeElement;
+    document.getElementById("shell").inert = true;
     sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
     sheet.setAttribute("aria-label", "Settings");
 
     const rail = el("nav", "set-rail");
@@ -167,6 +185,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     backdrop.appendChild(sheet);
     backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
     document.body.appendChild(backdrop);
+    closeBtn.focus();
     return {title};
   }
 
@@ -174,6 +193,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
   async function select(sectionId) {
     clearTimeout(benchPoll);
     const scrollToBench = sectionId === "bench";
+    const setupClaude = sectionId === "claude";
     if (scrollToBench) sectionId = "models";
     active = SECTIONS.some((s) => s.id === sectionId) ? sectionId : "models";
     for (const [id, btn] of railButtons) btn.classList.toggle("on", id === active);
@@ -182,8 +202,11 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     paneBody.replaceChildren(el("p", "muted small", "Loading…"));
     try {
       if (active === "models") {
-        await renderModels(paneBody);
-        if (scrollToBench) paneBody.querySelector("#benchLabSection")?.scrollIntoView({block: "start"});
+        await renderModels(paneBody, setupClaude ? "claude" : null);
+        if (scrollToBench) {
+          const lab = paneBody.querySelector("#benchLabSection");
+          if (lab) { lab.open = true; lab.scrollIntoView({block: "start"}); }
+        }
       }
       else if (active === "files") await renderFiles(paneBody);
       else if (active === "apps") await renderApps(paneBody);
@@ -197,7 +220,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
   }
 
   // ---- 1. Models, Hardware, Hugging Face & Benchmark Lab --------------------------------------------
-  async function renderModels(body) {
+  async function renderModels(body, initialView = null) {
     const [data, remote, benchData, cfgData] = await Promise.all([
       api("/api/models"), api("/api/remote"), api("/api/bench"), api("/api/settings"),
     ]);
@@ -205,6 +228,38 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     body.replaceChildren();
     const hw = data.hardware || {}, mem = data.live_memory || {}, probe = data.probe || benchData.probe;
     const plan = data.plan || {}, tier = hw.tier || plan.tier;
+
+    const advanced = el("details", "set-advanced");
+    advanced.appendChild(el("summary", "", "Advanced model settings"));
+    advanced.open = Boolean(initialView);
+    const local = (data.choices || []).find(choice => choice.recommended);
+    const activeHere = !remote.on && local?.active;
+    const localActions = [];
+    if (local && !activeHere) {
+      const useLocal = el("button", "btn", local.installed ? "Use recommended setup" : "Set up on this device");
+      useLocal.type = "button";
+      useLocal.onclick = () => {
+        if (!local.installed && !confirm("Download the recommended model for " + thisMachine() + " and use it for future tasks?")) return;
+        close();
+        onAutomatic();
+      };
+      localActions.push(useLocal);
+    }
+    const where = destination({remote: remote.on ? remote : null, os: onMac() ? "mac" : "linux"});
+    const readyHere = (data.choices || []).some(choice => choice.active) || data.active_stack?.planner;
+    const status = remote.on ? "Using " + (where.target || where.label) : readyHere ? "On " + thisMachine() : "Local setup needed";
+    const privacy = remote.on ? remote.warning || "Requests and relevant files go to this provider." :
+      readyHere ? "Replies are generated here. Web searches still contact websites." :
+      local ? "CodeRunner can choose a setup for this device." : "No compatible setup was found. Check advanced settings.";
+    body.append(group("Where tasks run", [row(status, privacy, localActions)]), advanced);
+    const choices = el("div", "set-list model-options");
+    advanced.appendChild(choices);
+    let loaded = false;
+    const reveal = () => {
+      if (!loaded && advanced.open) { loaded = true; renderChoices(choices, data); }
+    };
+    advanced.addEventListener("toggle", reveal);
+    reveal();
 
     // Hardware & ANE strip (4 calm tiles, tabular numbers)
     const tiles = el("div", "tiles set-tiles");
@@ -215,7 +270,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       tiles.appendChild(box);
     };
     tile(hw.chip || "This computer", tier ? `${tier.label} unified RAM` : "Chip");
-    const freeTxt = mem.free_gb != null ? `${fmtGb(mem.free_gb)} free now` : `${fmtGb(hw.budget_gb)} for models`;
+    const freeTxt = mem.free_gb == null && !hw.budget_gb ? "Unknown" : mem.free_gb != null ? `${fmtGb(mem.free_gb)} free now` : `${fmtGb(hw.budget_gb)} for models`;
     const swapNote = mem.swap_used_gb >= 1.0 ? ` · ${fmtGb(mem.swap_used_gb)} swap` : "";
     const discrete = ["nvidia", "amd"].includes(hw.gpu) && !hw.unified;      // the budget is the card's memory
     tile(freeTxt, `Memory (${mem.pressure || "ok"}${swapNote})`,
@@ -231,22 +286,23 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
              : "Neural Engine",
            probe.ane_plan_cost_pct != null ? `MLComputePlan: ${probe.ane_plan_cost_pct}% on Neural Engine` : "");
     } else {
-      tile(`${Math.round(hw.bandwidth_gbs || 0)} GB/s`, "Memory speed (est.)", `Run ${onMac() ? "Mac " : ""}hardware bench to measure directly`);
-      tile(hw.gpu === "apple" ? "Apple Silicon" : hw.gpu || "CPU", "Neural Engine", `Run ${onMac() ? "Mac " : ""}hardware bench to test ANE`);
+      tile(hw.bandwidth_gbs ? Math.round(hw.bandwidth_gbs) + " GB/s" : "Unmeasured", "Memory speed (est.)", `Run ${onMac() ? "Mac " : ""}hardware bench to measure directly`);
+      tile(hw.gpu === "apple" ? "Apple Silicon" : hw.gpu || "CPU", "Processor", `Run ${onMac() ? "Mac " : ""}hardware bench to test ANE`);
     }
-    body.appendChild(tiles);
+    if (hw.chip || hw.ram_gb || mem.free_gb != null) advanced.appendChild(tiles);
 
     // Where tasks run: Local / Your server / Claude
     const modeRow = el("div", "set-seg");
     const curMode = remote.on ? (remote.provider === "openai" ? "server" : "claude") : "local";
-    let modeView = curMode;
+    let modeView = initialView || curMode;
     const modeBox = el("div", "set-mode-box");
 
     const drawMode = () => {
       modeRow.replaceChildren();
-      for (const [key, label] of [["local", `On ${thisMachine()}`], ["server", "Your server"], ["claude", "Claude"]]) {
+      for (const [key, label] of [["local", `On ${thisMachine()}`], ["server", "Server / OpenAI"], ["claude", "Claude"]]) {
         const b = el("button", "set-seg-btn" + (modeView === key ? " on" : ""), label);
         b.type = "button";
+        b.setAttribute("aria-pressed", String(modeView === key));
         b.onclick = () => { modeView = key; drawMode(); };
         modeRow.appendChild(b);
       }
@@ -262,40 +318,6 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
           };
           modeBox.appendChild(group("Currently using a remote model", [row(modelName(remote.model), remote.warning || "", back)]));
         }
-        // Tier-aware Fast / Balanced / Smartest presets
-        const presets = plan.presets || [];
-        if (presets.length) {
-          const pGrid = el("div", "preset-grid");
-          const curId = (data.active_stack || {}).planner || "";
-          let activeMarked = false;
-          for (const p of presets) {
-            const isOn = !activeMarked && p.model === curId;
-            if (isOn) activeMarked = true;
-            const card = el("button", "preset-card" + (isOn ? " on" : ""));
-            card.type = "button";
-            card.append(
-              el("div", "preset-head", p.label),
-              el("div", "preset-model", modelName(p.model)),
-              el("div", "preset-meta muted small",
-                 `${p.step_s ? `~${Math.round(p.step_s)} s/step · ` : ""}${fmtGb(p.need_gb)} · ${p.vision ? "Vision" : "Text only"}`),
-            );
-            card.onclick = async () => {
-              if (p.model === curId) return;
-              card.disabled = true;
-              try {
-                await api("/api/models", {method: "POST", body: JSON.stringify({action: "switch", model: p.model})});
-                notice(`Switching to ${modelName(p.model)}…`);
-                close();
-                onReloadModels?.();
-              } catch (err) { card.disabled = false; notice(err.message); }
-            };
-            pGrid.appendChild(card);
-          }
-          const wrap = el("div", "set-group");
-          wrap.append(el("div", "set-group-title", tier ? `Recommended for this ${tier.label} Mac` : `Recommended for ${thisMachine()}`), pGrid);
-          modeBox.appendChild(wrap);
-        }
-
         // Wired memory limit hint on 48-512 GB Macs (quiet disclosure, never dumped raw)
         if (plan.wired_limit_hint) {
           const h = plan.wired_limit_hint;
@@ -377,8 +399,8 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
             close(); onRestart?.();
           } catch (err) { save.disabled = false; save.textContent = "Connect server"; notice(err.message); }
         };
-        modeBox.appendChild(group("Your own OpenAI-compatible server", [
-          row("Server URL", "llama-server, vLLM, or LM Studio on another machine or your tailnet.", urlIn),
+        modeBox.appendChild(group("OpenAI-compatible endpoint", [
+          row("Server URL", "Requests and context go to this address. api.openai.com uses the OpenAI cloud.", urlIn),
           row("Model ID", "The exact model name the server answers to.", modIn),
           row("Access key", "Stored locally with 0600 permissions; leave blank if none.", keyIn),
           row("Apply", `File search and voice stay on ${thisMachine()}.`, save),
@@ -408,13 +430,14 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         ], remote.warning || "Requests sent to Anthropic are not private."));
       }
     };
-    body.append(modeRow, modeBox);
+    advanced.append(modeRow, modeBox);
     drawMode();
 
     // Benchmarks: Hardware + ANE probe, Tier 1 gate, Single vs Multi-Model Comparison
-    const lab = el("div", "set-group");
+    const lab = el("details", "set-advanced");
     lab.id = "benchLabSection";
-    lab.appendChild(el("div", "set-group-title", "Benchmarks"));
+    lab.appendChild(el("summary", "", "Model benchmarks"));
+    lab.open = benchData.state === "running";
     const labCard = el("div", "set-list");
     const statusLine = el("div", "set-bench-status muted small");
     const probeBtn = el("button", "btn", "Measure hardware");
@@ -611,8 +634,13 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     const totalFiles = files.files != null
       ? Number(files.files)
       : Object.values(files.by_kind || {}).reduce((acc, k) => acc + Number((k && k.files) || 0), 0);
-    const idxText = totalFiles > 0 ? `${totalFiles.toLocaleString()} files indexed` : "Background index ready";
-    folderRows.push(row("Shared folders", idxText, addBtn));
+    const idxText = files.paused ? `Indexing paused · ${files.paused}. You can still ask for a shared file by name.` :
+      files.queued ? `${files.queued.toLocaleString()} queued · ${totalFiles.toLocaleString()} indexed` :
+      totalFiles ? `${totalFiles.toLocaleString()} files indexed` : files.roots?.length ? "Waiting for first results" : "No folders shared";
+    const refresh = el("button", "btn", "Refresh status");
+    refresh.type = "button";
+    refresh.onclick = () => select("files");
+    folderRows.push(row("Shared folders", idxText, [refresh, addBtn]));
     const fg = group(`Folders on ${thisMachine()}`, folderRows, "Only shared folders are indexed. Keys, .env files, and ~/Library are always skipped.");
     if (chips.childNodes.length) fg.insertBefore(chips, fg.lastChild);
     body.appendChild(fg);
@@ -632,12 +660,27 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       ["calendar", "Calendar", "Index upcoming and recent events."],
     ]) {
       const n = Number(sourceCounts[id] || 0);
-      const fullDesc = n > 0 ? `${desc} (${n.toLocaleString()} indexed)` : desc;
+      const error = rawSources?.errors?.[id];
+      const blocked = sources.has(id) && Array.isArray(rawSources?.enabled) && !rawSources.enabled.includes(id);
+      const status = error || (blocked ? "Needs permission" : rawSources?.indexing?.includes(id) ? "Indexing…" : "Ready");
+      const fullDesc = sources.has(id) ? `${desc} ${status} · ${n.toLocaleString()} indexed` : desc;
       const ctrls = [toggleSwitch(sources.has(id), async (on) => {
-        await api("/api/files", {method: "POST", body: JSON.stringify(on ? {source_add: id} : {source_remove: id})})
+        await api("/api/files", {method: "POST", body: JSON.stringify(on ? {source_add: id, search_only: true} : {source_remove: id})})
           .catch((e) => notice(e.message));
         select("files");
       }, label)];
+      if (blocked || error) {
+        const retry = el("button", "btn", blocked ? "Allow search" : "Retry");
+        retry.type = "button";
+        retry.onclick = async () => {
+          retry.disabled = true;
+          try {
+            await api("/api/files", {method: "POST", body: JSON.stringify({source_add: id, search_only: true})});
+            select("files");
+          } catch (err) { retry.disabled = false; notice(err.message); }
+        };
+        ctrls.unshift(retry);
+      }
       if (id === "messages" && window.coderunnerShell?.openSystemSettings) {
         const fda = el("button", "linkish small", "Full Disk Access");
         fda.type = "button";
@@ -646,7 +689,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       }
       srcRows.push(row(label, fullDesc, ctrls));
     }
-    if (onMac()) body.appendChild(group("Apps in search", srcRows));     // Mail, Messages, Notes, Calendar: the Mac's
+    if (onMac()) body.appendChild(group("Apps in search", srcRows, "Indexing grants read access only. Manage separate action permissions in Apps & Access."));     // Mail, Messages, Notes, Calendar: the Mac's
 
     body.appendChild(group("Indexing preferences", [
       row("Index photos, audio and video", "Uses Core ML on the Neural Engine to search pictures and recordings.",
@@ -702,7 +745,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     }
     const autoBtn = window.coderunnerShell?.openSystemSettings ? el("button", "linkish small", "Open Automation Settings") : null;
     if (autoBtn) { autoBtn.type = "button"; autoBtn.onclick = () => window.coderunnerShell.openSystemSettings("Privacy_Automation"); }
-    body.appendChild(group("Mac apps", rows, "Off until you turn each one on. Writes after reading web pages or email always ask first."));
+    body.appendChild(group("Mac apps", rows, "These tools are separate from search. Turning one off here leaves any search access in Files & Search unchanged unless it depends on this connector."));
     if (autoBtn) body.appendChild(autoBtn);
   }
 
@@ -828,7 +871,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
 
     const formRows = [];
     const nameIn = el("input", "set-input"); nameIn.placeholder = "Morning brief";
-    const promptIn = el("input", "set-input"); promptIn.placeholder = "Summarise my calendar and reminders for today";
+    const promptIn = el("textarea", "set-input routine-prompt"); promptIn.rows = 3; promptIn.placeholder = "Summarise my calendar and reminders for today";
     const freqSel = el("select", "set-select");
     for (const [v, l] of [["weekdays", "Weekdays"], ["daily", "Every day"], ["every 1h", "Every hour"], ["weekly mon", "Mondays"]]) {
       const o = el("option", "", l); o.value = v; freqSel.appendChild(o);
@@ -840,6 +883,12 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     add.type = "button";
     add.onclick = async () => {
       if (!nameIn.value.trim() || !promptIn.value.trim()) { notice("Give the routine a name and a task."); return; }
+      if (/\[(product URL|target price|page URL)\]/.test(promptIn.value)) {
+        promptIn.setCustomValidity("Replace the bracketed fields first.");
+        promptIn.reportValidity();
+        promptIn.oninput = () => promptIn.setCustomValidity("");
+        return;
+      }
       const spec = freqSel.value.startsWith("every") ? freqSel.value : `${freqSel.value} ${timeIn.value || "08:00"}`;
       add.disabled = true;
       try {
@@ -849,9 +898,39 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         select("routines");
       } catch (err) { add.disabled = false; notice(err.message); }
     };
+    const tryIt = el("button", "btn", "Try once…");
+    tryIt.type = "button";
+    tryIt.onclick = () => {
+      if (!promptIn.value.trim()) { promptIn.focus(); return; }
+      close();
+      onDraft(promptIn.value.trim());
+    };
+    const starters = el("div", "set-chips");
+    for (const [name, frequency, time, prompt, changes] of [
+      ["Morning brief", "weekdays", "08:00", "Summarize today's calendar events and reminders. Flag any conflicts.", false],
+      ["Price watch", "daily", "09:00", "Check the price at [product URL] and tell me when it falls below [target price].", true],
+      ["Weekly review", "weekly mon", "09:00", "List my upcoming meetings and deadlines for the week.", false],
+      ["Renewals", "weekly mon", "08:00", "Search my shared agreements for renewals due within 30 days. Include file names and notice dates.", true],
+      ["Page changes", "daily", "09:00", "Check [page URL] for changes to dates or availability and include the link.", true],
+    ]) {
+      const b = el("button", "set-chip", name);
+      b.type = "button";
+      b.onclick = () => {
+        nameIn.value = name; promptIn.value = prompt; freqSel.value = frequency; timeIn.value = time;
+        onlyOnChange = changes;
+        changeSw.querySelector("input").checked = changes;
+        promptIn.focus();
+        const slot = prompt.match(/\[[^\]]+\]/);
+        if (slot) promptIn.setSelectionRange(slot.index, slot.index + slot[0].length);
+      };
+      starters.appendChild(b);
+    }
+    const templateGroup = el("div", "set-group");
+    templateGroup.append(el("div", "set-group-title", "Start from a template"), starters);
+    body.appendChild(templateGroup);
     formRows.push(
       row("Name", "", nameIn),
-      row("Task", "", promptIn),
+      row("Task", "Try once opens a draft for review.", [promptIn, tryIt]),
       row("Only notify when changed", "Great for price drops, fee watches, or availability checks.", changeSw),
       row("When", "", [freqSel, timeIn, add]),
     );
@@ -861,8 +940,12 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       const runBtn = el("button", "btn", "Run now");
       runBtn.type = "button";
       runBtn.onclick = async () => {
-        await api(`/api/schedules/${it.id}/run`, {method: "POST", body: "{}"}).catch((e) => notice(e.message));
-        notice(`Started “${it.name}”.`);
+        runBtn.disabled = true;
+        try {
+          await api(`/api/schedules/${it.id}/run`, {method: "POST", body: "{}"});
+          runBtn.textContent = "Started";
+        } catch (err) { runBtn.textContent = err.message || "Try again"; }
+        finally { runBtn.disabled = false; }
       };
       const delBtn = el("button", "btn danger", "Delete");
       delBtn.type = "button";
@@ -870,32 +953,46 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
         await api(`/api/schedules/${it.id}`, {method: "DELETE"}).catch((e) => notice(e.message));
         select("routines");
       };
-      const sw = toggleSwitch(it.enabled !== 0 && it.enabled !== false, (on) =>
-        api(`/api/schedules/${it.id}`, {method: "PATCH", body: JSON.stringify({enabled: on})}), it.name);
-      const tag = it.on_change ? " · On change only" : "";
-      const st = it.last_status ? ` · Last: ${it.last_status}` : "";
-      return row(it.name, `${it.spec}${tag}${st} · ${it.prompt}`, [runBtn, sw, delBtn]);
-    });
-    if (existingRows.length) {
-      body.appendChild(group("Your routines", existingRows));
-    } else {
-      const starters = el("div", "set-chips");
-      for (const [n, sp, pr] of [
-        ["Morning brief", "weekdays 08:00", "Summarise my calendar and reminders for today."],
-        ["Weekly review", "weekly mon 09:00", "List my upcoming meetings and deadlines for the week."],
-      ]) {
-        const b = el("button", "set-chip", `+ ${n} (${sp})`);
-        b.type = "button";
-        b.onclick = async () => {
-          await api("/api/schedules", {method: "POST", body: JSON.stringify({name: n, spec: sp, prompt: pr})});
-          select("routines");
-        };
-        starters.appendChild(b);
+      const when = (ts) => new Date(ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+      const info = el("div", "routine-info");
+      info.append(el("div", "", it.prompt));
+      const status = it.last_status || "";
+      const failed = status.startsWith("error") || status === "no_result";
+      if (it.last_run) {
+        const result = status.startsWith("error: delivery failed") ? "Couldn’t deliver the result"
+          : failed ? "Couldn’t complete the check"
+          : status === "unchanged" ? "No change" : status === "changed" ? "Update sent" : "Last run";
+        info.append(el("div", failed ? "routine-warning" : "", result + " · " + when(it.last_run)));
+        if (failed && it.on_change) {
+          info.append(el("div", "", it.last_success ? "Last successful check · " + when(it.last_success)
+            : it.last_digest ? "Previous result kept" : "Waiting for the first result"));
+        }
       }
-      const empty = el("div", "set-group");
-      empty.append(el("div", "set-group-title", "Quick starters"), starters);
-      body.appendChild(empty);
-    }
+      const timing = el("div");
+      const showTiming = (enabled, next) => {
+        const state = enabled ? (next ? "Next " + when(next) : "Active") : "Paused";
+        timing.textContent = [it.spec, it.on_change && "Changes only", state].filter(Boolean).join(" · ");
+      };
+      showTiming(it.enabled, it.next_run);
+      info.append(timing);
+      const sw = toggleSwitch(it.enabled, async (on, input) => {
+        input.disabled = true;
+        try {
+          const change = await api(`/api/schedules/${it.id}`, {method: "PATCH", body: JSON.stringify({enabled: on})});
+          if (!change.ok) throw new Error("This routine is no longer available.");
+          showTiming(on);
+          if (on) {
+            const latest = await api("/api/schedules").catch(() => []);
+            showTiming(on, latest.find(item => item.id === it.id)?.next_run);
+          }
+        } catch (err) {
+          input.checked = !on;
+          notice(err.message);
+        } finally { input.disabled = false; }
+      }, it.name);
+      return row(it.name, info, [runBtn, sw, delBtn]);
+    });
+    if (existingRows.length) body.appendChild(group("Your routines", existingRows));
   }
 
   // ---- 6. Privacy & Safety -------------------------------------------------------------------------
@@ -909,20 +1006,39 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     body.replaceChildren();
     const s = cfgData.settings || {};
 
+    const [status, index] = await Promise.all([api("/api/status").catch(() => null), api("/api/files").catch(() => null)]);
+    if (active !== "privacy") return;
+    const manage = (text, section) => {
+      const button = el("button", "btn", text);
+      button.type = "button";
+      button.onclick = () => select(section);
+      return button;
+    };
+    const dest = status && destination(status);
+    const folderCount = index?.roots?.length || 0;
+    const folders = folderCount === 1 ? "1 folder" : `${folderCount} folders`;
+    body.appendChild(group("Where your data goes", [
+      row("Replies", dest ? (dest.target ? `Messages, file excerpts and tool results may be sent to ${dest.target}.` :
+        `Generated on ${thisMachine()}.`) : "Status unavailable", manage("Models", "models")),
+      row("Search", index ? `${folders} · ${index.sources?.enabled?.join(", ") || "No apps included"}` : "Search unavailable", manage("Files", "files")),
+      row("Connected apps", status ? status.connectors?.join(", ") || "None connected" : "Status unavailable", manage("Access", "apps")),
+      row("Messaging", status ? status.channels?.join(", ") || "None enabled" : "Status unavailable", manage("Channels", "voice")),
+    ], "Even when replies are generated on this computer, search engines and websites receive web requests. Open Task details below a reply to see what CodeRunner did."));
     // Editable About You profile (persistent personal context)
     const prof = (profData && profData.profile) || {};
     const profInputs = {};
     const profFields = [
-      ["city", "Home city", "Bengaluru, San Francisco…"],
-      ["home_airport", "Home airport", "BLR, SFO, LHR…"],
-      ["currency", "Preferred currency", "INR, USD, EUR…"],
-      ["dietary", "Dietary preferences", "Vegetarian, vegan, allergies…"],
-      ["travel_prefs", "Travel & booking", "Non-stop preferred, economy…"],
-      ["notes", "Other lasting notes", "Preferred shops, languages, etc."],
+      ["city", "Home city", "Bengaluru"],
+      ["home_airport", "Home airport", "BLR"],
+      ["currency", "Preferred currency", "INR"],
+      ["dietary", "Dietary preferences", "Vegetarian"],
+      ["travel_prefs", "Travel & booking", "Direct flights"],
+      ["notes", "Other preferences", "Shops or languages"],
     ];
     const profRows = profFields.map(([k, lbl, ph]) => {
       const inp = el("input", "set-input");
       inp.placeholder = ph;
+      inp.setAttribute("aria-label", lbl);
       inp.value = prof[k] || "";
       profInputs[k] = inp;
       return row(lbl, "", inp);
@@ -939,7 +1055,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
       } catch (err) { notice(err.message); }
       finally { saveProf.disabled = false; }
     };
-    profRows.push(row("Personal context", "Stored only in your local database so you don't repeat defaults.", saveProf));
+    profRows.push(row("Personal context", "Saved locally. Your model may receive these preferences when answering.", saveProf));
     body.appendChild(group("About you", profRows));
 
     // App & Mac behavior
@@ -981,6 +1097,8 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     }
     vmSel.onchange = () => saveSetting({"sandbox.on_demand": vmSel.value});
     appRows.push(row("Sandbox VM startup", "On-demand startup saves ~2 GB RAM on 8-18 GB Macs.", vmSel));
+    const disk = diskLine(status?.sandbox);
+    if (disk) appRows.push(row("Sandbox storage", disk));
     body.appendChild(group(`${thisMachine(true)} & sandbox`, appRows));
 
     // Standing grants
@@ -1181,6 +1299,7 @@ export function createSettings({api, modelName, notice, onRestart, onRunCheck, o
     if (!backdrop) {
       const built = buildShell();
       titleNode = built.title;
+      onOpen?.();
     }
     select(section || "models");
   }

@@ -37,10 +37,11 @@ def _run(argv: list[str], stdin, say: Callable[[str], None]) -> int:
     except OSError as exc:
         say(str(exc))
         return 127
-    for line in process.stdout:
-        if line.strip():
-            say(line.rstrip())
-    return process.wait()
+    with process:
+        for line in process.stdout:
+            if line.strip():
+                say(line.rstrip())
+    return process.returncode
 
 
 def install(driver, say: Callable[[str], None] = print, folder: pathlib.Path | None = None) -> bool:
