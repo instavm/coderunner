@@ -46,6 +46,7 @@ class FindingTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         record = tools_by_name(Svc())["record_finding"].handler
         ctx = RunContext(conversation="app:x", events=mock.Mock(task="t1"))
         ctx.trail = [{"action": "open", "url": "https://www.rbi.org.in/rates", "ok": True}]
+        research.observe(ctx, "https://www.rbi.org.in/rates", "The repo rate is 5.5%.")
         said = await record({"claim": "repo rate", "value": "5.5%", "url": "https://www.rbi.org.in/rates",
                              "status": "verified"}, ctx)
         self.assertIn("1 verified", said)
@@ -59,6 +60,8 @@ class FindingTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         with open(self.folder / "sources-t1.csv", newline="") as kept:
             rows = list(csv.DictReader(kept))
         self.assertEqual([row["status"] for row in rows], ["verified", "reported", "not_found"])
+        self.assertIn("5.5%", rows[0]["excerpt"])
+        self.assertEqual(rows[0]["observation_id"], next(iter(ctx.observations)))
         self.assertEqual(rows[2]["looked"], "imdb.com; the studio's site")
 
     async def test_a_link_the_sandbox_put_at_the_sources_name_is_replaced_not_written_through(self):

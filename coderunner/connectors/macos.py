@@ -813,7 +813,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
         tool("settings_set", "settings",
              "Change one setting of this Mac, with the owner's approval each time: appearance (dark or light), "
              "volume (0 to 100) or muted (true or false). Nothing else can be changed.",
-             _params({"setting": {"type": "string", "enum": list(SETTINGS)}, "value": STR}, ["setting", "value"]),
+             _params({"setting": {"type": "string", "enum": list(SETTINGS)},
+                      "value": {"type": ["string", "integer", "boolean"]}}, ["setting", "value"]),
              SETTINGS_SET, _setting, write=True, summary=_describe_setting, action="system.setting",
              target=lambda a: _setting(a)[0]),
         tool("phone_call", "phone",

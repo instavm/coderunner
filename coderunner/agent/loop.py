@@ -703,6 +703,9 @@ class RunContext:
     # The run's compactions (agent.compaction): how many summaries failed, so a model that cannot write one is not
     # asked again and again.
     compaction: dict = field(default_factory=dict)
+    loaded_tools: set[str] = field(default_factory=set)
+    # Recent sources for this run only. Keep raw page text out of the restart journal.
+    observations: dict[str, tuple[str, str]] = field(default_factory=dict)
     wrap_now: bool = False          # owner asked to answer immediately with what has been found so far
     # Set by the tool adapter from executed reads, never parsed from external text.
     unchanged_reads: int = 0
@@ -778,6 +781,7 @@ class Agent:
         self.focused_web = focused_web
         self.skill = ""
         self._pending_input = ""
+        self._expanded = False
         self._full_registry = registry
         # The restricted registry also handles replay and tool execution. A model that guesses a
         # hidden tool's name still cannot invoke it. Never mutate the shared assistant's registry.
@@ -903,6 +907,7 @@ class Agent:
             self.skill = ""
             self._pending_input = ""
             self.registry = self._full_registry
+            self._expanded = True
             messages[0] = {"role": "system", "content": self._system() + (suffix if suffix.startswith("\nFinal answer format ") else "")}
 
     def _system(self) -> str:
@@ -1487,6 +1492,7 @@ class Agent:
                 self._remember_turn(ctx, self._asked(ctx, ctx.request or text), stopped_reply(ctx))
             raise
         finally:
+            ctx.observations.clear()
             current_run.reset(token)
 
     @staticmethod
@@ -1629,7 +1635,7 @@ class Agent:
         for pos, call in enumerate(last["tool_calls"]):
             function = call.get("function", {})
             name, arguments = function.get("name", ""), function.get("arguments", "{}")
-            row, tool = rows.get(pos), self.registry.tools.get(name)
+            row, tool = rows.get(pos), self.registry.lookup(name)
             asked = (row or {}).get("approval")
             if row is not None and row.get("result") is not None:
                 result = row["result"]
@@ -1682,11 +1688,14 @@ class Agent:
         requested_docs.discard("")
         return {document_ref(ref) for ref in requested_docs}
 
-    def _schemas(self) -> list[dict]:
+    def _schemas(self, ctx: RunContext | None = None) -> list[dict]:
         if self.focused_web:
             return [tool.schema() for tool in self.registry.tools.values()]
         if self._pending_input:
             return [s for s in self.registry.schemas() if s["function"]["name"] not in {"run_python", "check_file"}]
+        model = str(getattr(self.llm, "model", "")).lower()
+        if not self.skill and not self._expanded and re.search(r"qwen|lfm|inkling[-_ ]?2[-_ ]?mini", model):
+            return self.registry.schemas(compact=True, loaded=ctx.loaded_tools if ctx else set())
         return self.registry.schemas()
 
     async def _turn(self, ctx: RunContext, messages: list[dict], think: bool | None, capped: dict,
@@ -1711,12 +1720,12 @@ class Agent:
             # The owner's own server serves its slots at once: no turns, but each task keeps to its slot, so what
             # it has read stays read (the judge has the last one). Unpinned, a judge call or the other task could
             # take a slot holding 20,000 tokens of conversation, read again at ~500 a second: 40 s a step.
-            return await timed(self.llm.chat(messages, tools=self._schemas(), think=think, id_slot=slot,
+            return await timed(self.llm.chat(messages, tools=self._schemas(ctx), think=think, id_slot=slot,
                                              **capped, **extra))
         if turns is None or getattr(self.llm, "remote", False):
-            return await timed(self.llm.chat(messages, tools=self._schemas(), think=think, **capped, **extra))
+            return await timed(self.llm.chat(messages, tools=self._schemas(ctx), think=think, **capped, **extra))
         async with turns.turn(ctx.conversation):
-            return await timed(self.llm.chat(messages, tools=self._schemas(), think=think, **capped, **extra,
+            return await timed(self.llm.chat(messages, tools=self._schemas(ctx), think=think, **capped, **extra,
                                              **({"id_slot": slot} if slot is not None else {})))
 
     def _answer_text(self, ctx: RunContext, reply: dict, phase: str) -> str:
@@ -1843,6 +1852,7 @@ class Agent:
         failed = False
         reminded: list[dict] = []
         since = 0
+        invalid_turns = 0                           # argument corrections do not count as execution retries
         just_failed: dict[tuple[str, str], int] = {}        # calls that failed since the last step that worked
         scrolls = 0
         reasoning_headroom = None
@@ -2658,6 +2668,19 @@ class Agent:
                         fn["arguments"] = json.dumps({**args, "url": url})
             messages.append({"role": "assistant", "content": reply["content"], "tool_calls": reply["tool_calls"]})
             acts += 1
+            corrections = self.registry.corrections(reply["tool_calls"])
+            if corrections:
+                messages.extend(corrections)
+                singles = scrolls = 0
+                invalid_turns += 1
+                failed = True
+                commit(step)
+                if invalid_turns >= 3:
+                    final = "I stopped after three attempts to correct invalid tool arguments."
+                    closing = "These calls could not run. Answer from what you have and say what is missing."
+                    break
+                continue
+            invalid_turns = 0
             ctx.batch_superseded = False
             ctx.batch_reads = {} if len(reply["tool_calls"]) > 1 else None
             commit(step)                    # the reply is kept before any of its calls runs
