@@ -582,6 +582,13 @@ class Daemon:
         if not local_judge and (not settings.get("model") or served and (served["provider"] != remote.SERVER
                                                                           or not settings.get("with_server"))):
             return None
+        if settings.get("format") == "lfm-vl":
+            if local_judge:
+                return None
+            from ..agent.lfm import LFMDriver
+            url = settings.get("base_url") or "http://127.0.0.1:18976/v1"
+            return LFMDriver(svc, LLM(url, settings["model"], timeout=75), steps=int(settings.get("steps") or 30),
+                             format="lfm-vl")
         from ..agent.driver import Driver, Swap
         from ..models.runtimes import DriverRuntime, choose_runtime
         runtime = DriverRuntime(self.config)
@@ -686,9 +693,16 @@ class Daemon:
             await asyncio.to_thread(remote.install_sdk, lambda line: None)
             from ..core.claude import Claude
             from ..agent.loop import Agent
-            from ..agent.tools import ToolRegistry
-            tools = [tool for name, tool in self.svc.registry.tools.items() if name != "browser_task"]
-            self._claude = kept = Agent(self.svc, Claude(remote.key(), chosen), ToolRegistry(self.svc, tools))
+            from ..agent.tools import ToolRegistry, browser_tools
+            tools = {name: tool for name, tool in self.svc.registry.tools.items() if name != "browser_task"}
+            if getattr(self.svc, "browser", None) is not None and getattr(self.svc, "driver", None) is not None:
+                # Its browser tools are those of a planner without a driver: numbered elements and browser_batch,
+                # never a local driver's own versions (a visual operator's screenshot clicks).
+                for name in [name for name in tools if name.startswith("browser_")]:
+                    del tools[name]
+                tools.update({tool.name: tool for tool in browser_tools(self.svc, driver=None)})
+            self._claude = kept = Agent(self.svc, Claude(remote.key(), chosen),
+                                        ToolRegistry(self.svc, list(tools.values())))
         return kept
 
     async def _on_channel_message(self, message) -> str | None:
@@ -970,6 +984,8 @@ class Daemon:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         await svc.sandbox.aclose()
+        if getattr(svc.driver, "format", None) == "lfm-vl":
+            await svc.driver.llm.aclose()
         await svc.llm.aclose()
 
 

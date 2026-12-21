@@ -44,9 +44,10 @@ HANDOFF = "{site} is checking for a person. Clear the check, then click I'm done
 # Steps that can land on a new page, and so on a wall.
 MOVING = frozenset({"navigate", "open", "click", "press", "type", "back", "select", "type_focused", "click_at",
                     "press_keys"})
-# Steps that work on the page the task is on: they go to the browser of its lane.
+# Steps that work on the page the task is on: they go to the browser of its lane. A screenshot point is looked up
+# (ref_at) in the browser that took the screenshot, which checks its tab and address are still the screenshot's.
 ON_PAGE = frozenset({"snapshot", "close_tab", "items", "find", "wheel", "hover", "scroll", "screenshot", "picture",
-                     "handoff", "tabs", "_label", "fixed_viewport", "screens_only"})
+                     "handoff", "tabs", "_label", "fixed_viewport", "screens_only", "ref_at"})
 
 
 class BrowserSwitch:

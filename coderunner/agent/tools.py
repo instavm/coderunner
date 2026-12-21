@@ -448,8 +448,15 @@ def slug_query(url: str) -> str:
     return f"site:{reg_host(url)} {best}" if best else ""
 
 
-def browser_tools(svc) -> list[Tool]:
+ACTIVE = object()
+
+
+def browser_tools(svc, driver: Any = ACTIVE) -> list[Tool]:
+    """The browser tools for a planner working with `driver` (svc.driver unless given; None for one that works
+    every page itself)."""
     b = svc.browser
+    active = driver is ACTIVE
+    driver = getattr(svc, "driver", None) if active else driver
 
     def _result(value: Any) -> Any:
         if isinstance(value, dict) and value.get("ok") is False:
@@ -883,9 +890,9 @@ def browser_tools(svc) -> list[Tool]:
         web_read,
         True,
     ))
-    if getattr(svc, "driver", None) is not None:
+    if driver is not None:
         async def browser_task(args, ctx):
-            return await svc.driver.run(str(args["goal"]), ctx)
+            return await (svc.driver if active else driver).run(str(args["goal"]), ctx)
 
         tools.append(Tool(
             "browser_task", "Hand a browser task to the browser driver, a model that uses web pages from screenshots, "
@@ -897,6 +904,8 @@ def browser_tools(svc) -> list[Tool]:
     if svc.vision:
         tools.append(Tool("browser_screenshot", "Take a screenshot of the current page to look at it.",
                           _params({}), screenshot, True))
+    if getattr(driver, "format", None) == "lfm-vl":
+        return driver.browser_tools(tools)
     return tools
 
 

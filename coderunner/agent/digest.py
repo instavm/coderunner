@@ -350,6 +350,13 @@ class Readings:
         self.texts.pop(url, None)
         self.given.pop(url, None)
 
+    def failed(self, name: str) -> None:
+        """After a browser call that failed: an action may have changed the page before its error (a click, then a
+        missed field; a driver's steps), so what was read there is let go, and a retry reads the page afresh. Where
+        the browser is now is not taken from a failed result."""
+        if name in ELSEWHERE or name in ACTIONS:
+            self.record(name, {}, "", 0)
+
     def record(self, name: str, args: dict, result: str, step: int) -> None:
         """After a browser call that worked: where the browser is now, and what it read there."""
         if name in ELSEWHERE:

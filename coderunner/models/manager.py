@@ -1441,6 +1441,10 @@ def setup_driver(config, model_id: str | None = None, progress: Callable[[str], 
         runtime.pull(entry, progress)
     alias = runtime.prepare(entry, DRIVER_CTX)
     settings = dict(config.get("models.driver") or {})       # keeps a hand-set binary
+    # A catalog driver runs on its own server in its catalog format: a separately served model's format and
+    # address (a visual operator's "lfm-vl" and base_url) would keep the old one in use.
+    settings.pop("format", None)
+    settings.pop("base_url", None)
     settings.update(model=entry["id"], exclusive=pick["exclusive"], steps=int(settings.get("steps") or 30))
     config.set("models.driver", settings)
     config.save()
