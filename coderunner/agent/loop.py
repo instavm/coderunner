@@ -496,6 +496,9 @@ class RunContext:
     # The run's compactions (agent.compaction): how many summaries failed, so a model that cannot write one is not
     # asked again and again.
     compaction: dict = field(default_factory=dict)
+    loaded_tools: set[str] = field(default_factory=set)
+    # Recent sources for this run only. Keep raw page text out of the restart journal.
+    observations: dict[str, tuple[str, str]] = field(default_factory=dict)
     wrap_now: bool = False          # owner asked to answer immediately with what has been found so far
     steps: int = 0                  # completed model steps (acts), exposed in provenance metadata
     slowed: bool = False            # true when local generation speed collapsed under memory/swap pressure
@@ -661,6 +664,12 @@ class Agent:
         if saved:
             self.svc.audit.write("agent.recipe_saved", hosts=saved)
 
+    def _schemas(self, ctx: RunContext | None = None) -> list[dict]:
+        model = str(getattr(self.llm, "model", "")).lower()
+        if re.search(r"qwen|lfm|inkling[-_ ]?2[-_ ]?mini", model):
+            return self.registry.schemas(compact=True, loaded=ctx.loaded_tools if ctx else set())
+        return self.registry.schemas()
+
     async def warm(self) -> None:
         """Have the runtime read the instructions and tool list once, so the first task does not wait for it.
         Where tasks take turns on llama.cpp, each has its own slot (_turn); the first slot's reading is then copied
@@ -669,7 +678,7 @@ class Agent:
         slots = getattr(self.svc, "turns", None) is not None and not getattr(self.llm, "remote", False)
         reply = await self.llm.chat([{"role": "system", "content": self._system()},
                                      {"role": "user", "content": "Ready?"}],
-                                    tools=self.registry.schemas(), think=False, max_tokens=1,
+                                    tools=self._schemas(), think=False, max_tokens=1,
                                     **({"id_slot": 0} if slots else {}))
         self.warm_tokens = int((reply.get("usage") or {}).get("prompt_tokens") or 0)
         if slots:
@@ -1040,6 +1049,7 @@ class Agent:
                 self._remember(ctx.conversation, "assistant", stopped_reply(ctx))
             raise
         finally:
+            ctx.observations.clear()
             current_run.reset(token)
 
     def _steer(self, ctx: RunContext, messages: list[dict]) -> bool:
@@ -1153,12 +1163,12 @@ class Agent:
             # The owner's own server serves its slots at once: no turns, but each task keeps to its slot, so what
             # it has read stays read (the judge has the last one). Unpinned, a judge call or the other task could
             # take a slot holding 20,000 tokens of conversation, read again at ~500 a second: 40 s a step.
-            return await timed(self.llm.chat(messages, tools=self.registry.schemas(), think=think, id_slot=slot,
+            return await timed(self.llm.chat(messages, tools=self._schemas(ctx), think=think, id_slot=slot,
                                              **capped, **extra))
         if turns is None or getattr(self.llm, "remote", False):
-            return await timed(self.llm.chat(messages, tools=self.registry.schemas(), think=think, **capped, **extra))
+            return await timed(self.llm.chat(messages, tools=self._schemas(ctx), think=think, **capped, **extra))
         async with turns.turn(ctx.conversation):
-            return await timed(self.llm.chat(messages, tools=self.registry.schemas(), think=think, **capped, **extra,
+            return await timed(self.llm.chat(messages, tools=self._schemas(ctx), think=think, **capped, **extra,
                                              **({"id_slot": slot} if slot is not None else {})))
 
     async def _interim(self, ctx: RunContext, messages: list[dict], prompt: str, limit: int) -> str:
@@ -1234,6 +1244,7 @@ class Agent:
         failed = False
         reminded: list[dict] = []
         since = 0
+        invalid_turns = 0                           # argument corrections do not count as execution retries
         just_failed: dict[tuple[str, str], int] = {}        # calls that failed since the last step that worked
         scrolls = 0
         cuts = 0                                    # replies cut off for length
@@ -1540,6 +1551,19 @@ class Agent:
             # Skyscanner for the 12th"). A line about the machinery stays out ("The browser didn't respond").
             messages.append({"role": "assistant", "content": reply["content"], "tool_calls": reply["tool_calls"]})
             acts += 1
+            corrections = self.registry.corrections(reply["tool_calls"])
+            if corrections:
+                messages.extend(corrections)
+                singles = scrolls = single_reads = 0
+                invalid_turns += 1
+                failed = True
+                commit(step)
+                if invalid_turns >= 3:
+                    final = "I stopped after three attempts to correct invalid tool arguments."
+                    closing = "These calls could not run. Answer from what you have and say what is missing."
+                    break
+                continue
+            invalid_turns = 0
             commit(step)                    # the reply is kept before any of its calls runs
             line = progress_line(reply["content"], ctx.said)
             if line:
@@ -1739,8 +1763,9 @@ class Agent:
                     use_think = None if thinking != "off" and (repair_think or steady) else False
                     cap = {"max_tokens": limit * (1 if use_think is False else 2)} if limit else {}
                     reply = await self._turn(ctx, messages, use_think, cap, tool_choice="none")
+                    # A provider may ignore tool_choice. Never act on or publish an action as a repair.
                     fixed = (reply.get("content") or "").strip()
-                    if fixed:
+                    if fixed and not reply.get("tool_calls") and reply.get("finish_reason") != "length":
                         if needs_links and HAS_LINK.search(fixed):
                             final = fixed
                             self.svc.audit.write("agent.links_added", conversation=ctx.conversation)

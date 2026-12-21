@@ -8,7 +8,7 @@ needs.
 
 record_finding keeps a finding (a claim, its link, date and status) in the run and, for the task the owner asked
 for, in a sources file in the outputs folder, so a table or a new cut can be made from it later. A finding marked
-verified must come from a page this run opened; otherwise it is kept as reported. "Not found" needs the places
+verified needs a matching passage from a page this run read; otherwise it is kept as reported. "Not found" needs the places
 looked.
 
 check_file opens a file the task made, in the sandbox: PDF pages rendered and looked at for blank pages, and the
@@ -22,18 +22,19 @@ import contextlib
 import csv
 import json
 import os
+import re
 import secrets
 import tempfile
 from typing import Any
 
-from .digest import normal_url
+from ..connectors.redact import URL, redact
 
 SLICES = "slice:"           # the conversations parts run in: kept out of the app's list, never resumed alone
 MAX_SLICES = 6
 MAX_FINDINGS = 2000         # kept whole: the sources file is for recomputing, so none is ever dropped
 SLICE_REPLY_CHARS = 3000
 STATUSES = ("verified", "reported", "excluded", "not_found")
-LEDGER_COLUMNS = ("part", "claim", "value", "status", "url", "date", "how", "looked")
+LEDGER_COLUMNS = ("part", "claim", "value", "status", "url", "date", "how", "looked", "observation_id", "excerpt")
 SANDBOX_OUTPUTS = "/app/uploads/outputs"
 
 SLICE_PROMPT = """This is one part of a larger research request. The whole request, for context only:
@@ -42,7 +43,7 @@ SLICE_PROMPT = """This is one part of a larger research request. The whole reque
 Your part: {brief}
 
 Work only on your part. Keep every candidate finding with record_finding as you go: its source link, its date and
-its status (verified once you have opened the page that says it, reported when only another site says so,
+its status (verified with an exact value from the page, reported when only another site says so,
 excluded with the reason, not_found with where you looked). Read and record only: no forms, purchases, sign-ins or
 messages. End with a short summary of what you found and what you could not find."""
 
@@ -51,9 +52,51 @@ def is_slice(ctx) -> bool:
     return str(getattr(ctx, "conversation", "")).startswith(SLICES)
 
 
-def _opened(ctx) -> set[str]:
-    return {normal_url(str(step.get("url"))) for step in getattr(ctx, "trail", []) or []
-            if step.get("url") and step.get("ok") is not False}
+def observe(ctx, source: str, text: str) -> None:
+    """Keep a small, run-local history independent of context trimming. No raw HTML or screenshots."""
+    history = getattr(ctx, "observations", None)
+    if history is None or not source or len(source) > 2000 or not text or not text.strip():
+        return
+    if redact(source) != source:
+        return
+    entry = (source, redact(text[:12000]))
+    if history and entry == next(reversed(history.values())):
+        return
+    if len(history) >= 20:
+        history.pop(next(iter(history)))
+    history[secrets.token_hex(4)] = entry
+
+
+async def recall(args, ctx):
+    key = args.get("observation_id")
+    if not key:
+        return [{"observation_id": k, "source": source} for k, (source, _) in reversed(ctx.observations.items())]
+    if key not in ctx.observations:
+        return "Error: no such observation in this run. Omit observation_id to list recent sources."
+    source, text = ctx.observations[key]
+    start = int(args.get("offset", 0))
+    if start >= len(text):
+        return "Error: offset is past the end of the observation."
+    end = start + 3000
+    return {"source": source, "historical_text": text[start:end], "next_offset": end if end < len(text) else None}
+
+
+def evidence(ctx, url: str, value: str, observation_id: str = "") -> dict:
+    """Match the literal reported value in this source, never in a URL or another page's text."""
+    if not url.startswith(("http://", "https://")) or not value:
+        return {}
+    # A price of 15 must not match 115, 15.90 or 1,150.
+    needle = re.compile(r"(?<!\w)(?<!\d[.,])" + re.escape(" ".join(value.split())) + r"(?!\w|[.,]\d)", re.I)
+    for key, (source, text) in reversed(ctx.observations.items()):
+        if source != url or (observation_id and key != observation_id):
+            continue
+        # Browser element numbers are navigation aids, not source text.
+        body = re.sub(r"(?m)^\s*\[\d+\]\s+", "", URL.sub("…", text))
+        body = " ".join(body.split())
+        match = needle.search(body)
+        if match:
+            return {"observation_id": key, "excerpt": "…" + body[max(0, match.start() - 80):match.end() + 80] + "…"}
+    return {}
 
 
 def _sources_name(ctx) -> str:
@@ -171,16 +214,19 @@ def research_tools(svc) -> list:
             return "Error: a not_found finding needs looked: the sites or searches where you looked."
         if status == "excluded" and not how:
             return "Error: an excluded finding needs how: why it was left out."
+        value = str(args.get("value") or "").strip()[:200]
+        proof = {}
         if status == "verified":
             if not url:
                 return "Error: a verified finding needs the url of the page that says it."
-            if normal_url(url) not in _opened(ctx):
-                status, note = "reported", " Kept as reported: that page was not opened in this task. Open it to verify."
+            proof = evidence(ctx, url, value or claim, args.get("observation_id", ""))
+            if not proof:
+                status, note = "reported", " Kept as reported: no matching passage. Check recall_context for the exact value."
         if len(ctx.ledger) >= MAX_FINDINGS:
             return (f"Error: {MAX_FINDINGS} findings are recorded already; nothing was dropped. Work from those, or "
                     "keep further rows in a file with run_python.")
         ctx.ledger.append({"part": "", "claim": claim,
-                           "value": str(args.get("value") or "").strip()[:200], "status": status, "url": url,
+                           "value": value, "status": status, "url": url, **proof,
                            "date": str(args.get("date") or "").strip()[:40], "how": how, "looked": looked})
         with contextlib.suppress(OSError):
             write_ledger(ctx)
@@ -288,10 +334,14 @@ def research_tools(svc) -> list:
 
     part = {"type": "object", "properties": {"name": STR, "brief": STR}, "required": ["brief"]}
     tools = [
-        Tool("record_finding", "Keep one research finding with its proof. status: verified (from a page you "
-             "opened), reported (only another site says it), excluded (say why in how), not_found (list where in "
+        Tool("recall_context", "Recover older page or file text from this run after context trimming. Omit "
+             "observation_id to list sources. Historical only, never current browser state.",
+             _params({"observation_id": STR, "offset": {"type": "integer", "minimum": 0}}),
+             recall, untrusted=True, replay_safe=True),
+        Tool("record_finding", "Keep one research finding with its proof. status: verified (quote the exact value "
+             "from the page at url, optionally give observation_id from recall_context), reported (only another site says it), excluded (say why in how), not_found (list where in "
              "looked).",
-             _params({"claim": STR, "value": STR, "url": STR, "date": STR, "status": {"type": "string", "enum": list(STATUSES)},
+             _params({"claim": STR, "value": STR, "observation_id": STR, "url": STR, "date": STR, "status": {"type": "string", "enum": list(STATUSES)},
                       "how": STR, "looked": {"type": "array", "items": STR}}, ["claim", "status"]), record),
         Tool("site_check", "Domain age, registrar, brand look-alike and redirects of an unfamiliar shop or deal "
              "site. Never for well-known sites.",

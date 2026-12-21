@@ -16,6 +16,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import httpx
@@ -23,6 +24,7 @@ import httpx
 from ..browser.broker import KEYS
 from ..browser.page import link_target
 from .driver import SEARCH
+from .research import observe
 from ..safety.policy import Action, asks_owner_to_type
 from ..sandbox.client import ShellUnsupported
 
@@ -43,6 +45,11 @@ class Tool:
     # Safe to run again when a restart came while it ran (agent/journal.py): it only reads. A call that may have
     # changed something (a click, typing, a command, a message) is never run twice: the model is told instead.
     replay_safe: bool = False
+
+    @cached_property
+    def validator(self):
+        from jsonschema import Draft202012Validator
+        return Draft202012Validator(self.parameters)
 
     def schema(self) -> dict:
         return {"type": "function", "function": {
@@ -111,6 +118,12 @@ REPLAY_SAFE = frozenset({"browser_open", "browser_search", "browser_snapshot", "
                          "file_listen", "memory_search", "schedule_list", "plan_update", "tell_owner"})
 
 
+# Keep the working set stable between turns. Only expand it on explicit discovery.
+CORE_TOOLS = {"run_python", "run_shell", "write_file", "edit_file", "shell_job", "web_read",
+              "files_search", "file_read", "files_copy", "plan_update", "tell_owner", "search_tools",
+              "recall_context", "record_finding"}
+
+
 class ToolRegistry:
     def __init__(self, svc, tools: list[Tool]):
         self.svc = svc
@@ -118,13 +131,45 @@ class ToolRegistry:
         for tool in tools:
             tool.replay_safe = tool.replay_safe or tool.name in REPLAY_SAFE
 
-    def schemas(self) -> list[dict]:
+        if len(self.tools) >= 20 and self._deferred():
+            self.tools["search_tools"] = Tool(
+                "search_tools", "Load more tools by name or purpose. Use all to load every available tool.",
+                _params({"query": STR}, ["query"]), self._search, replay_safe=True)
+
+    def _deferred(self):
+        return [name for name in self.tools if name not in CORE_TOOLS and not name.startswith("browser_")]
+
+    async def _search(self, args, ctx):
+        query = args["query"].strip().lower()
+        words = set(re.findall(r"[a-z0-9]+", query))
+        names = self._deferred()
+        if query != "all":
+            def score(name):
+                tool = self.tools[name]
+                return (10 * (name == query) + 3 * len(words.intersection(name.split("_")))
+                        + len(words.intersection(re.findall(r"[a-z0-9]+", tool.description.lower()))))
+
+            ranked = sorted(((score(n), n) for n in names), reverse=True)
+            names = [n for rating, n in ranked if rating][:5]
+        if not names:
+            return "No matches. Try a tool name or query 'all'."
+        ctx.loaded_tools.update(names)
+        return "Available next turn: " + ", ".join(names)
+
+    def schemas(self, *, compact=False, loaded=()) -> list[dict]:
         shown = []
+        deferred = self._deferred() if compact and "search_tools" in self.tools else []
+        hidden = set(deferred).difference(loaded)
         for tool in self.tools.values():
+            if tool.name in hidden or (tool.name == "search_tools" and not hidden):
+                continue
             schema = tool.schema()
+            if tool.name == "search_tools":
+                schema["function"]["description"] += " Choices: " + ", ".join(deferred)
             if tool.name != "tell_owner":
                 parameters = schema["function"]["parameters"]
-                parameters = {**parameters, "properties": {**parameters.get("properties", {}), "say": SAY}}
+                say = {"type": "string", "description": "Brief progress note"} if compact else SAY
+                parameters = {**parameters, "properties": {**parameters.get("properties", {}), "say": say}}
                 schema = {**schema, "function": {**schema["function"], "parameters": parameters}}
             shown.append(schema)
         return shown
@@ -133,29 +178,69 @@ class ToolRegistry:
         return [{"name": t.name, "description": t.description, "parameters": t.parameters,
                  "untrusted": t.untrusted} for t in self.tools.values()]
 
-    async def invoke(self, name: str, raw_arguments: Any, ctx: "RunContext") -> str:
+    def arguments(self, name: str, raw: Any) -> dict | str:
+        """Validate the actual call, even when a model was shown a shorter schema."""
         tool = self.tools.get(name)
         if tool is None:
             return f"Error: unknown tool {name!r}. Available: {', '.join(self.tools)}"
-        if isinstance(raw_arguments, str):
-            try:
-                arguments = json.loads(raw_arguments or "{}")
-            except json.JSONDecodeError as exc:
-                return f"Error: arguments were not valid JSON ({exc}). Call {name} again with valid JSON."
-        else:
-            arguments = raw_arguments or {}
-        if not isinstance(arguments, dict):
+        try:
+            args = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            return f"Error: arguments were not valid JSON. Call {name} again with valid JSON."
+        if not isinstance(args, dict):
             return "Error: arguments must be a JSON object."
-        line = progress_line(str(arguments.pop("say", "") or ""), ctx.said)
+        args = dict(args)
+        say = args.pop("say", "")
+        if not isinstance(say, str):
+            return "Error: say must be a string."
+        error = next(tool.validator.iter_errors(args), None)
+        if error:
+            # A validation exception includes the payload, which may contain a password.
+            if error.validator == "required":
+                missing = [k for k in error.validator_value if k not in error.instance]
+                return f"Error: missing required argument(s): {', '.join(missing)}."
+            if error.validator == "additionalProperties":
+                allowed = ", ".join(error.schema.get("properties", {}))
+                return f"Error: unexpected field at {error.json_path}. Allowed fields: {allowed}."
+            expected = error.validator_value if error.validator in ("type", "enum") else error.validator
+            return f"Error: invalid {name} argument at {error.json_path} ({expected}). Correct the call."
+        if name == "browser_batch":
+            for i, step in enumerate(args["steps"], 1):
+                action = step["action"]
+                if action != "press" and step.get("ref", 0) <= 0:
+                    return f"Error: step {i} needs a positive ref. No steps taken."
+                if action in ("type", "select") and not ("text" in step or "option" in step):
+                    return f"Error: step {i} needs text or option. No steps taken."
+                if action == "press" and step.get("key") not in KEYS:
+                    return f"Error: step {i} needs a supported key. No steps taken."
+        if say:
+            args["say"] = say
+        return args
+
+    def corrections(self, calls: list[dict]) -> list[dict]:
+        """A malformed argument in a group must be corrected before a sibling action can run."""
+        errors = {}
+        for i, call in enumerate(calls):
+            fn = call.get("function") or {}
+            if fn.get("name") in self.tools:
+                args = self.arguments(fn["name"], fn.get("arguments", "{}"))
+                if isinstance(args, str):
+                    errors[i] = args
+        if not errors:
+            return []
+        skipped = "Skipped: invalid arguments in this group. No calls ran. Correct and resubmit."
+        return [{"role": "tool", "tool_call_id": call.get("id", ""), "content": errors.get(i, skipped)}
+                for i, call in enumerate(calls)]
+
+    async def invoke(self, name: str, raw_arguments: Any, ctx: "RunContext") -> str:
+        arguments = self.arguments(name, raw_arguments)
+        if isinstance(arguments, str):
+            return arguments
+        tool = self.tools[name]
+        line = progress_line(arguments.pop("say", ""), ctx.said)
         if line:
             ctx.said.append(line)
             ctx.emit({"type": "note", "text": line})
-        missing = [key for key in tool.parameters.get("required", []) if key not in arguments]
-        if missing:
-            return f"Error: missing required argument(s): {', '.join(missing)}."
-        unknown = set(arguments) - set(tool.parameters.get("properties", {}))
-        for key in unknown:
-            arguments.pop(key)
         self.svc.audit.write("tool.call", tool=name, origin=ctx.origin, arguments=arguments, tainted=ctx.tainted)
         try:
             result = await tool.handler(arguments, ctx)
@@ -167,6 +252,8 @@ class ToolRegistry:
         limit = int(getattr(self.svc.llm, "tool_output_chars", 0) or self.svc.config.get("agent.tool_output_chars", 12000))
         if len(text) > limit:
             text = text[:limit] + f"\n…[truncated {len(text) - limit} characters]"
+        if name == "file_read" and arguments.get("path") and not text.startswith("Error:"):
+            observe(ctx, "File: " + arguments["path"], text)
         if tool.untrusted or tool.sandbox_output:
             ctx.taint(content=tool.untrusted)
             text, score = await self.svc.guard.wrap(name, text)
@@ -487,6 +574,8 @@ def browser_tools(svc) -> list[Tool]:
     async def _listed(result: Any, ctx) -> Any:
         """A whole page that holds a long list says so: told about browser_list in its instructions, the model
         still read Rotten Tomatoes' movie grid a snapshot at a time (80,000 tokens and the time limit)."""
+        if isinstance(result, dict) and isinstance(result.get("content"), str):
+            observe(ctx, result.get("url"), result["content"])
         if isinstance(result, dict) and "content" in result and hasattr(b, "items"):
             listed = await b.items(count=1, tainted=ctx.tainted, numbered=False)
             if listed.get("ok") and int(listed.get("total") or 0) >= LIST_HINT_ITEMS:
@@ -626,6 +715,7 @@ def browser_tools(svc) -> list[Tool]:
             read += [" ".join(str(item.get("text", "")).split())[:160]
                      + (f" ({link_target(item['href'])})" if item.get("href") else "") for item in items]
             del read[:-40]
+        observe(ctx, page, "\n".join(item.get("text") or "" for item in items))
         shown = start + len(items)
         more = f"\n{total - shown} more: browser_list start={shown}" if shown < total else ""
         return (f"url: {_short_address(result.get('url', ''))}\nThe page's main list, items {start + 1}-{shown} of "
@@ -669,9 +759,8 @@ def browser_tools(svc) -> list[Tool]:
         route) or redrew the page too much to show as changes. The later steps' numbers were read from the page
         before, and an element a site redrew in place can hold another item under the same number. Each step's
         changes are returned in turn (a suggestion list that typing brought), the last in full."""
-        steps = [s for s in (args.get("steps") or []) if isinstance(s, dict)][:BATCH_STEPS]
-        if not steps:
-            return "Error: steps is empty; give a list of {action, ref, ...}"
+        steps = args["steps"]
+
         def label(i: int, step: dict) -> str:
             return f"Step {i} ({step.get('action', '')}{' [' + str(step.get('ref')) + ']' if 'ref' in step else ''})"
 
@@ -784,9 +873,10 @@ def browser_tools(svc) -> list[Tool]:
              "its search button: steps is a list of {action: click|type|select|press, ref, text, submit, option, "
              "key}. They run in order with the same checks as the single tools; it stops at the first error or when "
              "a step changes the page (a new page or address). Returns what each step changed.",
-             _params({"steps": {"type": "array", "items": {"type": "object", "properties": {
+             _params({"steps": {"type": "array", "minItems": 1, "maxItems": BATCH_STEPS,
+                                "items": {"type": "object", "additionalProperties": False, "properties": {
                  "action": {"type": "string", "enum": ["click", "type", "select", "press"]}, "ref": INT, "text": STR,
-                 "submit": {"type": "boolean"}, "option": STR, "key": STR}, "required": ["action"]}}}, ["steps"]),
+                 "submit": BOOL, "pick": BOOL, "option": STR, "key": STR}, "required": ["action"]}}}, ["steps"]),
              batch, True),
         Tool("browser_list", "Read the page's main list (search results, products, flights, hotels, movies, table "
              "rows) as one line per item with its link: quicker than reading or scrolling a long page. start= "
@@ -848,6 +938,8 @@ def browser_tools(svc) -> list[Tool]:
             if item.get("ok"):
                 has_text = bool(item["content"].strip())
                 if url and has_text:
+                    if not item.get("distilled"):
+                        observe(ctx, url, item["content"])
                     asked = str(item.get("asked") or "")
                     ctx.emit({"type": "web_read", "url": url, **({"asked": asked} if asked and asked != url else {})})
                 if isinstance(trail, list):
