@@ -200,9 +200,16 @@ class ToolRegistry:
 
     async def _search(self, args, ctx):
         query = args["query"].strip().lower()
-        words = set(re.findall(r"[a-z0-9]+", query))
         names = self._deferred()
-        if query != "all":
+        # Exact requests should neither bring in related tools nor lose
+        # requested schemas to the limit on broad keyword searches.
+        by_name = {name.lower(): name for name in names}
+        requested = dict.fromkeys(part for part in re.split(r"[,\s&]+|\band\b", query) if part)
+        if query != "all" and requested and requested.keys() <= by_name.keys():
+            names = [by_name[part] for part in requested]
+        elif query != "all":
+            words = set(re.findall(r"[a-z0-9]+", query))
+
             def score(name):
                 tool = self.tools[name]
                 return (10 * (name == query) + 3 * len(words.intersection(name.split("_")))

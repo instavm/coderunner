@@ -166,6 +166,29 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("search_tools", names)
         self.assertNotIn("schedule_create", {s["function"]["name"] for s in agent._schemas(ctx)})
 
+    async def test_exact_tool_names_only_load_the_requested_schemas(self):
+        for query, expected in [
+            ("schedule_create", ["schedule_create"]),
+            (" SCHEDULE_LIST, schedule_update and schedule_list ", ["schedule_list", "schedule_update"]),
+            ("site_check, check_file, schedule_update, schedule_delete, schedule_list, schedule_create",
+             ["site_check", "check_file", "schedule_update", "schedule_delete", "schedule_list", "schedule_create"]),
+        ]:
+            with self.subTest(query=query):
+                ctx = RunContext("exact")
+                result = await self.registry.invoke("search_tools", {"query": query}, ctx)
+                self.assertEqual(result, "Available next turn: " + ", ".join(expected))
+                self.assertEqual(ctx.loaded_tools, set(expected))
+                visible = {s["function"]["name"] for s in self.registry.schemas(compact=True, loaded=ctx.loaded_tools)}
+                self.assertEqual(visible.intersection(self.registry._deferred()), set(expected))
+        self.assertFalse(self.ctx.loaded_tools)
+
+    async def test_discovery_still_accepts_a_purpose_or_all(self):
+        await self.registry.invoke("search_tools", {"query": "create a schedule"}, self.ctx)
+        self.assertIn("schedule_create", self.ctx.loaded_tools)
+        self.assertLessEqual(len(self.ctx.loaded_tools), 5)
+        await self.registry.invoke("search_tools", {"query": "all"}, self.ctx)
+        self.assertEqual(self.ctx.loaded_tools, set(self.registry._deferred()))
+
     async def test_search_expands_only_this_task_and_survives_restart(self):
         agent = Agent(self.svc, Mock(model="inkling2-mini"), self.registry)
         def names(ctx):
