@@ -67,8 +67,7 @@ const shell = require(path.join(ROOT, "app", "main.js"));
 const {app, nativeTheme} = require("electron");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const step = (text) => process.stderr.write(`step: ${text}\n`);
-setTimeout(() => { step("gave up"); process.kill(process.pid, "SIGKILL"); }, 120000);
-process.on("unhandledRejection", (error) => { step(`failed: ${error?.message || error}`); process.kill(process.pid, "SIGKILL"); });
+const finish = require("./ui_lifecycle")({home: HOME, shell, server, timeout: 120000});
 
 server.listen(port, "127.0.0.1", () => {
   async function shot(contents) {
@@ -102,7 +101,7 @@ server.listen(port, "127.0.0.1", () => {
     const press = (pattern) => js(`(() => { const b = [...document.querySelectorAll("button, a, [role=button]")].find((b) => ${pattern}.test(b.textContent) && b.offsetParent); b?.click(); return b ? b.textContent : null; })()`);
     // Misaligned or overflowing pieces of the card, measured: anything wider than the card, or text cut off.
     const audit = () => js(`(() => {
-      const card = document.querySelector(".setup"); if (!card) return [];
+      const card = document.querySelector(".setup"); if (!card) return ["missing setup screen"];
       const box = card.getBoundingClientRect(), out = [];
       for (const n of card.querySelectorAll("*")) {
         const r = n.getBoundingClientRect(); if (!r.width) continue;
@@ -112,17 +111,35 @@ server.listen(port, "127.0.0.1", () => {
       return [...new Set(out)].slice(0, 12);
     })()`);
 
+    const showConnections = () => js(`(() => {
+      const advanced = document.querySelector(".setup-options");
+      if (advanced && advanced.querySelector(".setup-connections")) advanced.open = true;
+      return true;
+    })()`);
+    if (PLAN.model && !await js('document.querySelector(".setup-options")?.open === false && !document.querySelector(".setup-options .tile")?.checkVisibility()'))
+      throw new Error("Model choices should be hidden on first launch. Visible screen: " + (await text()).slice(0, 320));
     said.plan = await text(); said.planAudit = await audit();
     await picture("1-plan");
     await picture("1-plan-full", true);
-    said.server = await press(/own model server/i); await wait(800);
+    if (PLAN.model && PLAN.download_gb > PLAN.room_gb) {
+      if (!await press(/^Recheck space$/)) throw new Error("No way to refresh a blocked download");
+      await wait(700);
+      if (!await js('!!document.querySelector(".recheck-space:enabled")'))
+        throw new Error("Rechecking disk space did not restore a usable setup screen");
+    }
+    await showConnections();
+    said.server = await press(/own (?:model )?server/i); await wait(800);
     said.serverText = await text(); said.serverAudit = await audit();
     await picture("2-server");
     await js(`location.reload(); true`); await wait(2500);
-    said.claude = await press(/anthropic key/i); await wait(800);
+    await showConnections();
+    said.claude = await press(/anthropic key|claude with your key/i); await wait(800);
     said.claudeText = await text(); said.claudeAudit = await audit();
     await picture("3-claude");
     setup = SETUP.running; await js(`location.reload(); true`); await wait(2500);
+    // Measure the demo after its slide-in transition, when the panel should fit the card.
+    await js(`Promise.all([...document.querySelectorAll(".demo-panel")].flatMap(p =>
+      p.getAnimations().map(a => a.finished.catch(() => {})))).then(() => true)`);
     said.progress = await text(); said.progressAudit = await audit();
     await picture("4-progress");
     setup = SETUP.license; await js(`location.reload(); true`); await wait(2500);
@@ -133,9 +150,11 @@ server.listen(port, "127.0.0.1", () => {
     await wait(6000);
     said.reach = await text(); said.reachAudit = await audit();
     await picture("6-reach", true);
+    for (const key of ["plan", "server", "claude", "progress", "license", "reach"]) {
+      if (!said[key] || said[key + "Audit"].length)
+        throw new Error("Missing or clipped setup controls at " + key);
+    }
     console.log(JSON.stringify(said, null, 1));
-    server.close();
-    fs.rmSync(HOME, {recursive: true, force: true});
-    process.stdout.write("", () => process.kill(process.pid, "SIGKILL"));
+    finish();
   });
 });

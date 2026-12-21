@@ -226,6 +226,7 @@ class StandInMedia:
     def __init__(self, unlock_works=True):
         self.unlock_works = unlock_works
         self.passwords = []
+        self.scan_requests = []
 
     def _open(self, path, password):
         self.passwords.append(password)
@@ -237,7 +238,8 @@ class StandInMedia:
         if password != wanted:
             raise Locked("the password given does not open the PDF", wrong=True)
 
-    async def text(self, path, password=""):
+    async def text(self, path, password="", *, read_scans=True):
+        self.scan_requests.append(read_scans)
         self._open(path, password)
         return f"--- page 1 ---\ntext of {path.name}"
 
@@ -277,6 +279,29 @@ class FileToolTests(Mixin, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.startswith(f'<untrusted source="{name}">\n'), result)
         return result.split("\n", 1)[1].rsplit("\n</untrusted>", 1)[0]
 
+    async def test_unavailable_media_is_not_a_successful_read(self):
+        from coderunner.agent.loop import _call_failed
+
+        self.svc.config.set("files.ocr", False)
+        self.svc.vision = True
+        self.registry = build_registry(self.svc)
+        # The active model can change after the registry was built.
+        self.svc.vision = False
+        self.svc.voice = None
+        for tool, name, message in (("file_read", "label.jpg", "disabled"),
+                                    ("file_view", "label.jpg", "cannot see"),
+                                    ("file_listen", "memo.wav", "not set up"),
+                                    ("file_read", "memo.wav", "file_listen")):
+            path = self.folder / name
+            path.write_bytes(b"sample")
+            result = await self.registry.invoke(tool, {"path": str(path)}, self.ctx)
+            self.assertIn(message, result)
+            self.assertTrue(_call_failed(tool, result), result)
+        self.assertFalse(self.ctx.documents_read)
+        for tool, header in (("file_read", "log.txt (lines 1-2 of 2):"), ("file_listen", "Transcript of memo.wav:")):
+            result = f'<untrusted source="{tool}">\n{header}\nError: reported by customer\n</untrusted>'
+            self.assertFalse(_call_failed(tool, result))
+
     async def test_file_read_takes_the_password_and_says_which_way_a_file_stayed_locked(self):
         path = str(self.folder / STATEMENT.name)
         missing = await self.call("file_read", {"path": path})
@@ -302,6 +327,78 @@ class FileToolTests(Mixin, unittest.IsolatedAsyncioTestCase):
         self.assertIn("files_copy", second)
         self.assertNotIn("files_copy", third)
 
+    async def test_inventory_rides_the_last_chunk_of_the_first_approved_copy(self):
+        from coderunner.sandbox.client import SandboxClient
+
+        calls = []
+        local = self.svc.sandbox
+
+        async def execute(code, session_id=None, inventory=False):
+            calls.append(inventory)
+            reply = await local.execute(code, session_id)
+            if inventory:
+                reply["inventory"] = "Available in this workspace: library 1.2"
+            return reply
+
+        self.svc.sandbox = mock.create_autospec(SandboxClient, instance=True)
+        self.svc.sandbox.execute.side_effect = execute
+        self.ctx.request_inventory = True
+        paths = [self.folder / "swatches.txt", self.folder / "index.txt"]
+        for path in paths:
+            path.write_text("0123456789")
+        with mock.patch.object(sandbox_files, "PUT_CHUNK", 6):
+            result = await self.call("files_copy", {"paths": list(map(str, paths))})
+        self.assertEqual(calls, [False, True, False, False])
+        self.assertEqual(result.count("library 1.2"), 1)
+        self.assertFalse(self.ctx.request_inventory)
+        self.assertEqual(self.ctx.staged_inputs, {str(path.resolve()) for path in paths})
+
+    async def test_failed_transfer_never_marks_an_input_ready(self):
+        path = self.folder / "samples.csv"
+        path.write_text("value\n5\n")
+        with mock.patch.object(sandbox_files, "put", side_effect=OSError("offline")):
+            await self.call("files_copy", {"paths": [str(path)]})
+        self.assertFalse(self.ctx.staged_inputs)
+        await self.call("files_copy", {"paths": [str(path)]})
+        self.assertEqual(self.ctx.staged_inputs, {str(path.resolve())})
+
+    async def test_copy_only_local_text_never_transfers_originals(self):
+        paths = [str(self.folder / STATEMENT.name), str(self.folder / INVOICE.name)]
+        image = self.folder / "photo.png"
+        image.write_bytes(b"source image")
+        self.media.read_text_in = mock.AsyncMock(return_value="recognized words")
+        result = await self.call("files_copy", {"paths": paths + [str(image)], "text_only": True,
+                                                "password": data.PASSWORD})
+        where = pathlib.Path(sandbox_files.copies_dir("app:cards"))
+        self.assertIn("local text only", result)
+        self.assertNotIn("recognized words", result)
+        self.assertEqual({p.name for p in where.iterdir()},
+                         {STATEMENT.name+".txt", INVOICE.name+".txt", "photo.png.txt"})
+        self.assertEqual((where / "photo.png.txt").read_text(), "recognized words")
+        self.assertIn("text of " + STATEMENT.name, (where / (STATEMENT.name+".txt")).read_text())
+        self.assertFalse(self.ctx.staged_inputs)
+        self.assertTrue(self.ctx._copied)
+
+    async def test_text_only_no_fallback_for_blank_changed_disabled_or_unshared(self):
+        image = self.folder / "photo.png"
+        image.write_bytes(b"original")
+        self.media.read_text_in = mock.AsyncMock(return_value="")
+        args = {"paths": [str(image)], "text_only": True}
+        self.assertIn("no readable text", await self.call("files_copy", args))
+        async def stale(path):
+            path.write_bytes(b"changed bytes")
+            return "old words"
+        self.media.read_text_in = stale
+        self.assertIn("changed during", await self.call("files_copy", args))
+        self.assertIn("individual images", await self.call("files_copy", dict(args, paths=[str(self.folder)])))
+        other = self.tmp / "outside.png"
+        other.write_bytes(b"private")
+        await self.call("files_copy", dict(args, paths=[str(other)]))
+        self.assertEqual(other.read_bytes(), b"private")
+        self.svc.config.set("files.ocr", False)
+        self.assertIn("disabled", await self.call("files_copy", args))
+        self.assertFalse(pathlib.Path(sandbox_files.copies_dir("app:cards")).exists())
+
     async def test_files_copy_puts_unlocked_copies_in_the_conversations_folder(self):
         paths = [str(self.folder / name) for name in (STATEMENT.name, INVOICE.name, OTHER.name)]
         result = await self.call("files_copy", {"paths": paths + [str(self.docs / "nowhere.pdf")],
@@ -314,6 +411,7 @@ class FileToolTests(Mixin, unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"- {where}/{INVOICE.name}", result)
         self.assertIn(f"The password given does not open {OTHER.name}", result)
         self.assertIn("nowhere.pdf", result)
+        self.assertEqual(self.ctx.staged_inputs, {str(pathlib.Path(p).resolve()) for p in paths[:2]})
         self.assertEqual((where / STATEMENT.name).read_bytes(), b"%PDF-1.7 unlocked " + STATEMENT.name.encode())
         self.assertEqual((where / INVOICE.name).read_bytes(), INVOICE.read_bytes())
         self.assertNotIn(data.PASSWORD, json.dumps(self.events) + self.svc.audit.path.read_text())
@@ -326,6 +424,7 @@ class FileToolTests(Mixin, unittest.IsolatedAsyncioTestCase):
         (self.folder / ".env").write_text("API_KEY=sk-secret")
         denied = await self.call("files_copy", {"paths": [str(outside), str(self.folder / ".env")]})
         self.assertTrue(denied.startswith("Error: nothing was copied."), denied)
+        self.assertFalse(self.ctx.staged_inputs)
         self.assertIn("not in a folder the owner shared", denied)
         self.assertIn("never read", denied)
         self.assertFalse(pathlib.Path(sandbox_files.copies_dir("app:cards")).exists())
@@ -349,6 +448,22 @@ class FileToolTests(Mixin, unittest.IsolatedAsyncioTestCase):
         where = pathlib.Path(sandbox_files.copies_dir("app:cards"))
         self.assertIn(f"{where}/{STATEMENT.name}.txt (its text", result)
         self.assertIn(f"text of {STATEMENT.name}", (where / f"{STATEMENT.name}.txt").read_text())
+
+    async def test_locked_read_and_copy_fallback_share_the_scan_preference(self):
+        self.media.unlock_works = False
+        path = str(self.folder / STATEMENT.name)
+        self.svc.config.set("files.ocr", False)
+        self.assertIn("text of", await self.call("file_read", {"path": path, "password": data.PASSWORD}))
+        self.assertIn(".txt", await self.call("files_copy", {"paths": [path], "password": data.PASSWORD}))
+        self.assertEqual(self.media.scan_requests, [False, False])
+
+    async def test_page_labels_alone_cannot_be_copied_as_a_document(self):
+        self.media.unlock_works = False
+        path = str(self.folder / STATEMENT.name)
+        with mock.patch.object(self.media, "text", return_value="--- page 1 ---\n\n--- page 2 ---\n"):
+            reply = await self.call("files_copy", {"paths": [path], "password": data.PASSWORD})
+        self.assertIn("Error: nothing was copied", reply)
+        self.assertIn("no readable text", reply)
 
     async def test_limits_on_count_and_size(self):
         for n in range(25):

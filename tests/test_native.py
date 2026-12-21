@@ -8,7 +8,6 @@ import unittest
 from coderunner.agent import RunContext, build_registry
 from coderunner.agent.tools import handle, handles
 from coderunner.connectors import load_connectors
-from coderunner.files.discover import FileAccessError
 from fakes import Svc
 from test_connectors import FakeRunner
 
@@ -30,6 +29,17 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         ctx = RunContext(conversation="app:one", origin="owner")
         ctx.known |= handles(said)
         return ctx
+
+    async def test_unsupported_mail_constraint_stops_before_approval_or_delivery(self):
+        args = {"to": "asha@example.com", "subject": "Review", "body": "Please review.",
+                "send_after": "tomorrow", "say": "Preparing the message"}
+        reply = await self.registry.invoke("mail_send", args, self.ctx("email asha@example.com tomorrow"))
+        self.assertIn("unexpected argument", reply)
+        self.assertIn("Available parameters", reply)
+        self.assertNotIn("tomorrow", reply)
+        self.assertIn("say", args)
+        self.assertFalse(self.asked)
+        self.assertFalse(self.runner.calls)
 
     async def test_mail_goes_only_after_the_owner_saw_it_and_said_yes(self):
         args = {"to": "asha@example.com", "subject": "The flat", "body": "It is free from 1 March."}
@@ -85,6 +95,21 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         await self.registry.invoke("settings_get", {}, self.ctx())
         self.assertEqual(len(self.asked), asks)                         # reading them needs no approval
 
+    async def test_setting_success_requires_matching_typed_readback(self):
+        for name, value, reported in [("volume", "1%", 1), ("muted", "true", True), ("appearance", "dark", "dark")]:
+            self.runner.stdout = {"changed": name, "now": {name: reported}}
+            result = await self.registry.invoke("settings_set", {"setting": name, "value": value}, self.ctx())
+            self.assertFalse(result.startswith("Error:"), result)
+        for name, value, actual in [("volume", 1, True), ("muted", True, 1),
+                                    ("appearance", "light", "dark"), ("volume", 32, 19)]:
+            args = {"setting": name, "value": value}
+            for response in [{"changed": name, "now": {name: actual}}, {}, {"now": {name: value}}, {"now": []}]:
+                self.runner.stdout = response
+                before = len(self.runner.calls)
+                result = await self.registry.invoke("settings_set", args, self.ctx())
+                self.assertIn("did not confirm", result)
+                self.assertEqual(len(self.runner.calls), before + 1)
+
     def test_addresses_and_numbers_are_compared_in_one_form(self):
         self.assertEqual(handles("Mail Asha <Asha@Example.com>, or call +1 415-555-0142 / (212) 555 0187 before 5."),
                          {"asha@example.com", "4155550142", "2125550187"})
@@ -106,7 +131,7 @@ class PathTests(unittest.IsolatedAsyncioTestCase):
             def resolve(self, path):
                 found = pathlib.Path(path)
                 if not found.is_file():
-                    raise FileAccessError(f"{path} is not a file")
+                    raise FileNotFoundError(f"{path} is not a file")
                 return found
 
             async def search(self, query, kind, limit):

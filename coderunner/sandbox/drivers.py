@@ -10,9 +10,13 @@ import pathlib
 import platform
 import shutil
 import subprocess
+import time
 from typing import Any
 
 from ..core.config import Config
+
+# The daemon checks the browser mode synchronously before serving the app.
+STATUS_TIMEOUT = 3
 
 
 def _run(args: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
@@ -123,8 +127,8 @@ class AppleDriver(Driver):
     def available(self) -> bool:
         return platform.system() == "Darwin" and shutil.which("container") is not None
 
-    def _inspect(self) -> dict | None:
-        result = _run(["container", "inspect", self.container])
+    def _inspect(self, *, timeout: float = 60) -> dict | None:
+        result = _run(["container", "inspect", self.container], timeout=timeout)
         if result.returncode != 0:
             return None
         try:
@@ -134,17 +138,24 @@ class AppleDriver(Driver):
         return data[0] if isinstance(data, list) and data else None
 
     def status(self) -> str:
-        info = self._inspect()
-        if info is None:
-            # With Apple's container service stopped (as after the Mac restarts) nothing can be inspected:
-            # the sandbox then looked missing, and `coderunner up` told the owner to run the installer.
-            return "missing" if self._service_running() else "service-stopped"
+        deadline = time.monotonic() + STATUS_TIMEOUT
+        try:
+            info = self._inspect(timeout=STATUS_TIMEOUT)
+            if info is None:
+                # A stopped service also makes inspect fail. Share the startup deadline
+                # across both probes so a slow service never looks like a missing VM.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "unknown"
+                return "missing" if self._service_running(timeout=remaining) else "service-stopped"
+        except subprocess.TimeoutExpired:
+            return "unknown"
         status = info.get("status", "unknown")
         # container 1.5 reports {"state": "running", "networks": [...]}, earlier versions a plain string.
         return str(status.get("state", "unknown") if isinstance(status, dict) else status)
 
-    def _service_running(self) -> bool:
-        return _run(["container", "system", "status"], timeout=20).returncode == 0
+    def _service_running(self, *, timeout: float = 20) -> bool:
+        return _run(["container", "system", "status"], timeout=timeout).returncode == 0
 
     def _ensure_service(self) -> bool:
         return self._service_running() or _run(
@@ -270,7 +281,12 @@ class DockerDriver(Driver):
         return shutil.which("docker") is not None and _run(["docker", "info"], timeout=20).returncode == 0
 
     def status(self) -> str:
-        result = _run(["docker", "inspect", "-f", "{{.State.Status}}", self.container])
+        # This runs synchronously during app startup. A stopped or wedged Docker
+        # service must not consume the full command timeout or look like a missing VM.
+        try:
+            result = _run(["docker", "inspect", "-f", "{{.State.Status}}", self.container], timeout=STATUS_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return "unknown"
         return result.stdout.strip() if result.returncode == 0 else "missing"
 
     def start(self) -> bool:

@@ -34,6 +34,7 @@ const ANSWERS = {
   "/api/voice/settings": {stt: "auto", language: "en-IN", speak_tasks: false, voice: "female",
                           status: {ready: true, engines: ["parakeet-coreml"]}, omni: OMNI},
   "/api/voice/speak": {id: "s1", text: "Your electricity bill for October is ₹2,140.", rate: 24000, kind: "listen"},
+  "/api/voice/turn": {task: {id: "t2", conversation: "c1"}, heard: "Check trains from Delhi to Mumbai tomorrow morning on IRCTC"},
   "/api/voice": {text: "Check trains from Delhi to Mumbai tomorrow morning on IRCTC"},
   "/api/tasks": {id: "t2", conversation: "c1", status: "running"},
   "/api/voice/talk": {ok: true},
@@ -79,8 +80,7 @@ const {app, BrowserWindow, nativeTheme} = require("electron");
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const step = (text) => process.stderr.write(`step: ${text}\n`);
-setTimeout(() => { step("gave up"); process.kill(process.pid, "SIGKILL"); }, 90000);
-process.on("unhandledRejection", (error) => { step(`failed: ${error?.message || error}`); process.kill(process.pid, "SIGKILL"); });
+const finish = require("./ui_lifecycle")({home: HOME, shell, server, streams, timeout: 90000});
 
 // A microphone made in the page: the real one is never asked for (macOS would show its own prompt even for a
 // hidden window).
@@ -147,7 +147,11 @@ server.listen(port, "127.0.0.1", () => {
     await js(`document.getElementById("talkHold").dispatchEvent(new PointerEvent("pointerup", {bubbles: true, pointerId: 1})); true`);
     await wait(1200);
     said.sent = await js(`document.getElementById("talkStrip").innerText`);
-    push({type: "started", task: "t2", conversation: "c1", prompt: "Check trains from Delhi to Mumbai tomorrow morning on IRCTC"});
+    const turn = ANSWERS["/api/voice/turn"];
+    if (!said.sent.includes(turn.heard) || !said.sent.startsWith("Working") ||
+        posted.filter(p => p.path === "/api/voice/turn" && p.body.length).length !== 1)
+      throw new Error("Spoken request did not reach the task before activity began");
+    push({type: "started", task: turn.task.id, conversation: turn.task.conversation, prompt: turn.heard});
     push({type: "note", task: "t2", conversation: "c1", text: "Opening IRCTC to look for trains. Then the fares."});
     await wait(500);
     said.working = await js(`document.getElementById("talkStrip").innerText`);
@@ -167,6 +171,51 @@ server.listen(port, "127.0.0.1", () => {
     push({type: "done", task: "t2", conversation: "c1", reply: "Three trains leave before 9."});
     await wait(500);
     said.after = await js(`document.getElementById("talkStrip").innerText`);
+    // Even if a delayed response beats cancellation in the transport, it must
+    // never create a task, overwrite a new draft, or trigger remote review.
+    await js(`(() => {
+      const original = window.fetch;
+      window.lateRequests = [];
+      window.fetch = (path, options) => {
+        if (String(path).startsWith("/api/voice/turn")) {
+          return new Promise(resolve => window.lateRequests.push({
+            signal: options.signal, reply: () => resolve(Response.json({
+              heard: "Stale recording", conversation: "c1", review_task: true
+            }))
+          }));
+        }
+        return original(path, options);
+      };
+      return true;
+    })()`);
+    const hold = type => js(`document.getElementById("talkHold").dispatchEvent(
+      new PointerEvent("pointer" + "${type}", {bubbles: true, pointerId: 1})); true`);
+    const record = async type => {
+      await hold("down");
+      await wait(1000);
+      if (!await js('document.querySelector("#talkState").innerText === "Listening"'))
+        throw new Error("Talk did not start recording");
+      await hold(type);
+    };
+    await record("cancel");
+    await wait(250);
+    if (await js("window.lateRequests.length")) throw new Error("Cancelled pointer sent audio");
+    for (const [i, action] of ["end", "switch"].entries()) {
+      await record("up");
+      for (let tries = 0; tries < 25 && !await js(`window.lateRequests[${i}] != null`); tries++) await wait(80);
+      if (action === "end")
+        await js('document.getElementById("talkEnd").click(); document.getElementById("talkBtn").click(); true');
+      else await js('document.getElementById("newTask").click(); true');
+      await wait(250);
+      if (!await js(`window.lateRequests[${i}]?.signal?.aborted === true`))
+        throw new Error("Delayed voice turn survived " + action);
+      await js(`window.lateRequests[${i}].reply(); true`);
+      await wait(250);
+      if (posted.some(p => p.path === "/api/tasks") ||
+          !await js('!document.getElementById("talkHold").disabled && document.getElementById("offline").hidden && !document.body.innerText.includes("Stale recording")'))
+        throw new Error("Late voice response affected the next turn");
+    }
+    step("cancelled voice and switched chats without dispatch");
     await js(`document.getElementById("talkEnd").click(); true`);
     await wait(300);
 
@@ -186,10 +235,11 @@ server.listen(port, "127.0.0.1", () => {
     await wait(1000);
     said.notInstalled = await js(`[...document.querySelectorAll(".set-group")].find((g) => g.innerText.startsWith("TALK") || g.innerText.startsWith("Talk"))?.innerText`);
     await picture("9-settings-not-installed");
-    said.posted = posted.map((p) => `${p.path} ${p.body.slice(0, 140)}`).filter((line) => /^\/api\/(voice|tasks)/.test(line));
+    if (!said.held.startsWith("Listening") || !said.needsYou.startsWith("Needs you") ||
+        !said.speaking.startsWith("Speaking") || !said.after.startsWith("Ready") || !said.removeArmed)
+      throw new Error("Missing voice state or confirmation");
+    said.posted = posted.map(p => p.path).filter(path => /^\/api\/(voice|tasks)/.test(path));
     console.log(JSON.stringify(said, null, 1));
-    server.close();
-    fs.rmSync(HOME, {recursive: true, force: true});
-    process.stdout.write("", () => process.kill(process.pid, "SIGKILL"));
+    finish();
   });
 });

@@ -4,12 +4,21 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import shell_session  # noqa: E402
 
 
 class ShellTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reset_leaves_the_shell_exit_status_to_asyncio(self):
+        with mock.patch.object(shell_session.os, "kill"), mock.patch.object(shell_session.os, "waitpid") as wait:
+            shell_session._stop([11], grace=0, managed=11)
+            wait.assert_not_called()
+        await self.shells.run("reset", "export OLD=1")
+        self.assertTrue(await asyncio.wait_for(self.shells.reset("reset"), 5))
+        self.assertEqual((await self.shells.run("reset", "echo ${OLD:-fresh}")).output, "fresh")
+
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
         self.shells = shell_session.Shells(home=self.tmp, jobs=str(pathlib.Path(self.tmp) / "jobs"))

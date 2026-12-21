@@ -142,6 +142,12 @@ class ModelTests(Home):
         self.assertEqual((images, media.asked), ([], []))
         self.assertTrue(note.endswith("goa.png. This model cannot see pictures."))
         self.assertNotIn("sandbox", note)
+        media.read_text_in = mock.AsyncMock()
+        for enabled in (True, False):
+            note, images, _ = await attached.for_the_model([kept["id"]], media, False, False, ocr=enabled)
+            self.assertEqual("file_read" in note, enabled)
+            self.assertEqual(images, [])
+        media.read_text_in.assert_not_awaited()
         self.assertEqual(await attached.for_the_model(["0123456789ab"], media, True, True), ("", [], []))
 
 
@@ -202,6 +208,10 @@ class ProducedTests(Home):
         admin = {"Authorization": "Bearer " + ADMIN}
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=admin_app(svc, daemon)),
                                      base_url="http://127.0.0.1:8224") as client:
+            self.assertEqual((await client.get("/api/outputs")).status_code, 401)
+            listed = (await client.get("/api/outputs", headers=admin)).json()
+            self.assertEqual({f["name"] for f in listed}, {"old.csv", "report.html", "sales.png"})
+            self.assertEqual(listed, sorted(listed, key=lambda f: -f["modified"]))
             self.assertEqual((await client.get("/api/outputs/sales.png")).status_code, 401)
             shown = await client.get("/api/outputs/sales.png", headers=admin)
             self.assertEqual((shown.status_code, shown.content, shown.headers["content-type"]), (200, PNG, "image/png"))
@@ -358,6 +368,31 @@ class SandboxPathTests(Home):
 
 
 class RouteTests(Home):
+    async def test_pdf_pages_are_authenticated_raster_previews_for_uploads_and_outputs(self):
+        saved = await attached.save(chunks(b"pdf contents"), "notes.pdf", 1024)
+        path = attached.outputs_dir() / "result.pdf"
+        path.write_bytes(b"output")
+        link = attached.outputs_dir() / "link.pdf"
+        link.symlink_to(path)
+        with self.assertRaises(ValueError):
+            attached.preview_bytes(link)
+        with self.assertRaises(ValueError):
+            attached.preview_bytes(path, limit=2)
+        async with self.client() as client:
+            with mock.patch("coderunner.files.extract.Media.preview_page", return_value=(PNG, 2)) as render:
+                for url, data in [(saved["url"], b"pdf contents"), ("/api/outputs/result.pdf", b"output")]:
+                    self.assertEqual((await client.get(url + "?page=1")).status_code, 401)
+                    self.assertEqual((await client.get(url + "?page=0", headers=self.admin)).status_code, 400)
+                    shown = await client.get(url + "?page=2", headers=self.admin)
+                    render.assert_awaited_with(data, 2, thumbnail=False)
+                    self.assertEqual((shown.content, shown.headers["content-type"], shown.headers["x-page-count"]),
+                                     (PNG, "image/png", "2"))
+                    await client.get(url + "?page=1&thumbnail=1", headers=self.admin)
+                    render.assert_awaited_with(data, 1, thumbnail=True)
+                render.side_effect = RuntimeError("locked")
+                self.assertEqual((await client.get(saved["url"] + "?page=1", headers=self.admin)).status_code, 422)
+                self.assertEqual((await client.get(saved["url"], headers=self.admin)).content, b"pdf contents")
+
     def setUp(self):
         super().setUp()
         self.svc = Svc({"models": {"chat": "coderunner-test"}})
@@ -370,6 +405,47 @@ class RouteTests(Home):
     def client(self):
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=admin_app(self.svc, self.daemon)),
                                  base_url="http://127.0.0.1:8224")
+
+    async def test_remote_review_is_bound_to_request_and_server_but_local_sends_are_direct(self):
+        self.daemon.tasks._steerable.return_value = None
+        self.svc.llm = mock.Mock(remote=False, base_url="http://127.0.0.1:8080/v1")
+        body = {"message": "What does the label say?", "conversation": "app:examples"}
+        async with self.client() as client:
+            async def post(data):
+                return await client.post("/api/tasks", json=data, headers=self.admin)
+            self.assertEqual((await post(body)).status_code, 200)
+            self.daemon.tasks.start.reset_mock()
+            self.svc.remote = {"provider": "openai", "base_url": "https://model.example/v1", "model": "small"}
+            review = await post(body)
+            self.assertEqual((review.status_code, review.json()["destination"]), (409, "model.example"))
+            approved = dict(body, remote_review=review.json()["remote_review"], confirm_remote=True)
+            for change in ({"conversation": "app:elsewhere"}, {"confirm_remote": "true"}, {"message": "Other"}):
+                self.assertEqual((await post({**approved, **change})).status_code, 409)
+            self.svc.remote["base_url"] = "https://other.example/v1"
+            self.assertEqual((await post(approved)).status_code, 409)
+            self.daemon.tasks.start.assert_not_called()
+            self.svc.remote["base_url"] = "https://model.example/v1"
+            self.assertEqual((await post(approved)).status_code, 200)
+            self.daemon.tasks.start.assert_called_once()
+
+    async def test_files_only_rejects_remote_and_unrestricted_steering(self):
+        self.svc.files = mock.Mock()
+        self.svc.llm = mock.Mock(remote=False)
+        self.daemon.tasks.model_destination.return_value = {}
+        self.daemon.tasks._steerable.return_value = None
+        async with self.client() as client:
+            async def send(flag=True):
+                return (await client.post("/api/tasks", json={"message": "Rent?", "files_only": flag},
+                                          headers=self.admin)).status_code
+            self.assertEqual(await send("true"), 400)
+            self.assertEqual(await send(), 200)
+            self.assertTrue(self.daemon.tasks.start.call_args.kwargs["files_only"])
+            self.daemon.tasks._steerable.return_value = mock.Mock(files_only=False)
+            self.assertEqual(await send(), 409)
+            self.daemon.tasks._steerable.return_value = None
+            self.daemon.tasks.model_destination.return_value = {"host": "remote.example"}
+            self.assertEqual(await send(), 409)
+            self.assertEqual(self.daemon.tasks.start.call_count, 1)
 
     async def test_the_owner_attaches_a_file_and_the_app_shows_it(self):
         async with self.client() as client:
@@ -400,6 +476,19 @@ class RouteTests(Home):
                 self.assertEqual(got.headers["x-content-type-options"], "nosniff")
                 self.assertIn("sandbox", got.headers["content-security-policy"])
 
+    async def test_required_attachments_cannot_silently_disappear_during_retry(self):
+        async with self.client() as client:
+            saved = (await client.post("/api/uploads", content=PNG, headers={**self.admin, "X-File-Name": "saved.png"})).json()
+            body = {"message": "Compare the totals", "attachments": [saved["id"], "0123456789ab"],
+                    "require_attachments": True}
+            rejected = await client.post("/api/tasks", json=body, headers=self.admin)
+            self.assertEqual(rejected.status_code, 409)
+            self.assertEqual(rejected.json()["missing_attachments"], [2])
+            self.daemon.tasks.start.assert_not_called()
+            body["attachments"].pop()
+            self.assertEqual((await client.post("/api/tasks", json=body, headers=self.admin)).status_code, 200)
+            self.assertEqual(self.daemon.tasks.start.call_args.kwargs["attachments"], [saved["id"]])
+
     async def test_a_file_too_large_is_refused_and_a_task_names_its_files(self):
         self.svc.config.set("files.max_file_mb", 0.001)
         async with self.client() as client:
@@ -410,6 +499,11 @@ class RouteTests(Home):
             body = {"message": "", "conversation": "app:one", "attachments": [kept["id"], "nope", "0123456789ab"]}
             self.assertEqual((await client.post("/api/tasks", json=body, headers=self.admin)).status_code, 200)
             self.daemon.tasks.start.assert_called_once_with("app:one", "", "admin-token", attachments=[kept["id"]])
+            bad = await client.post("/api/tasks", json={**body, "depth": "unknown"}, headers=self.admin)
+            self.assertEqual(bad.status_code, 400)
+            quick = await client.post("/api/tasks", json={**body, "depth": "quick"}, headers=self.admin)
+            self.assertEqual(quick.status_code, 200)
+            self.assertEqual(self.daemon.tasks.start.call_args.kwargs["depth"], "quick")
             # Words or a file: a message with neither is not a task.
             empty = await client.post("/api/tasks", json={"message": " ", "attachments": ["0123456789ab"]}, headers=self.admin)
             self.assertEqual(empty.status_code, 400)

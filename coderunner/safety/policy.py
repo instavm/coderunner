@@ -56,6 +56,7 @@ ANYWHERE = "*"                          # in a run's `shared`: the owner allowed
 DEFAULTS: dict[str, Decision] = {
     "sandbox.exec": Decision.ALLOW,
     "llm.chat": Decision.ALLOW,
+    "model.share": Decision.ASK,         # a background job or channel would send context to a remote model
     "memory.read": Decision.ALLOW,
     "memory.write": Decision.ALLOW,       # after untrusted content, saved as unverified instead of asking
     "memory.forget": Decision.ALLOW,

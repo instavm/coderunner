@@ -15,6 +15,7 @@ import httpx
 import shell_session
 
 from coderunner.agent import RunContext, build_registry
+from coderunner.agent.loop import _call_failed, _tool_preview
 from coderunner.agent.tools import file_tools, sandbox_tools
 from coderunner.browser.broker import BrowserBroker
 from coderunner.browser.errors import BrowserError
@@ -57,8 +58,24 @@ def context():
 
 
 class EditToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shell_outcomes_use_the_real_status_and_keep_the_end_of_long_runs(self):
+        registry = build_registry(self.svc)
+        for code, timed_out, failed in [(0, False, False), (7, False, True), (0, True, True)]:
+            self.svc.sandbox.shell = mock.AsyncMock(return_value={
+                "output": "Error: printed example\n" + "x" * 800 + "\nFinal assertion", "exit_code": code,
+                "cwd": "/tmp", "timed_out": timed_out})
+            result = await registry.invoke("run_shell", {"command": "make test"}, context())
+            self.assertEqual(_call_failed("run_shell", result), failed, result)
+            preview = _tool_preview("run_shell", result)
+            self.assertLessEqual(len(preview), 300)
+            self.assertIn("Final assertion", preview)
+            self.assertIn(f"exit code {code}", preview)
+        self.assertTrue(_call_failed("shell_job", 'Job j1 (finished, exit code 7): build'))
+        self.assertFalse(_call_failed("shell_job", 'Job j1 (running): build'))
+
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.dir)
         self.svc = Svc()
         self.svc.sandbox = Kernel()
         self.svc.policy.check = mock.AsyncMock(return_value=True)
@@ -545,6 +562,7 @@ class OwnPictureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from PIL import Image
         self.dir = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.dir)
         Image.new("RGB", (3200, 1600), (200, 30, 30)).save(self.dir / "shot.png")
         self.svc = Svc()
         self.svc.vision = True
@@ -612,6 +630,7 @@ class OwnServerTests(unittest.IsolatedAsyncioTestCase):
 class SandboxFileRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_code_tab_reads_a_file_from_the_sandbox_as_text(self):
         folder = pathlib.Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, folder)
         (folder / "main.py").write_text("print('hi')\n")
         (folder / "blob.bin").write_bytes(b"\x00\x01")
         svc = Svc()

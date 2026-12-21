@@ -10,11 +10,14 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import posixpath
 import re
 import shlex
+
+from .describe import describe
 
 SESSION = "files"               # one kernel for file work, apart from the tasks' own (their variables stay theirs)
 WORKSPACE = "/workspace"        # where a new shell starts (shell_session.WORKSPACE), so a relative path means one place
@@ -149,7 +152,13 @@ def _coderunner_file(a):
             p.parent.mkdir(parents=True, exist_ok=True)
             with open(p, "ab" if a.get("append") else "wb") as f:
                 f.write(base64.b64decode(a["data"]))
-            return {"size": p.stat().st_size}
+            result = {"size": p.stat().st_size}
+            if a.get("describe"):
+                try:
+                    result["details"] = describe(p)
+                except Exception:
+                    pass  # Optional metadata must never break a copy.
+            return result
         elif a["op"] == "forget":
             import shutil
             shutil.rmtree(p, ignore_errors=True)
@@ -359,19 +368,30 @@ def written_paths(command: str, cwd: str | None = None) -> list[str] | None:
     return found
 
 
-async def run(sandbox, op: str, **args) -> dict:
+async def run(sandbox, op: str, *, inventory: bool = False, **args) -> dict:
     """One file operation in the sandbox's kernel. Raises what the sandbox client raises when it is down."""
     aliases = [[WORKSPACE, real] for real in WORKSPACE_REAL]
     payload = json.dumps({"op": op, "shown": SHOWN, "aliases": aliases, **args})
-    code = f"import json\nARGS = {json.dumps(payload)}\n" + SCRIPT + "del ARGS\n"
+    prelude = ""
+    if args.get("describe"):
+        with contextlib.suppress(OSError, TypeError):
+            prelude = inspect.getsource(describe) + "\n"
+    code = prelude + f"import json\nARGS = {json.dumps(payload)}\n" + SCRIPT + "del ARGS\n"
+    if prelude:
+        code += "del describe\n"
     await sandbox.start_session(SESSION)
-    result = await sandbox.execute(code, session_id=SESSION)
+    from .client import SandboxClient
+    options = {"inventory": True} if inventory and isinstance(sandbox, SandboxClient) else {}
+    result = await sandbox.execute(code, session_id=SESSION, **options)
     stdout = str(result.get("stdout") or "")
     if MARK not in stdout:
         detail = (str(result.get("stderr") or "") or stdout).strip()[-300:]
         return {"error": "other", "detail": detail or "the sandbox gave no answer"}
     try:
-        return json.loads(stdout.rsplit(MARK, 1)[1].strip().splitlines()[0])
+        found = json.loads(stdout.rsplit(MARK, 1)[1].strip().splitlines()[0])
+        if options and isinstance(found, dict) and isinstance(result.get("inventory"), str):
+            found["inventory"] = result["inventory"][:800]
+        return found
     except (ValueError, IndexError):
         return {"error": "other", "detail": "the sandbox's answer could not be read"}
 
@@ -381,12 +401,13 @@ def copies_dir(conversation: str) -> str:
     return f"{COPIES}/{hashlib.sha256(str(conversation).encode()).hexdigest()[:12]}"
 
 
-async def put(sandbox, path: str, data: bytes) -> dict:
+async def put(sandbox, path: str, data: bytes, *, inventory: bool = False) -> dict:
     """Write bytes to a file in the sandbox, in pieces of PUT_CHUNK. Raises what the sandbox client raises."""
     found: dict = {}
     for start in range(0, max(len(data), 1), PUT_CHUNK):
+        last = start + PUT_CHUNK >= len(data)
         found = await run(sandbox, "put", path=path, data=base64.b64encode(data[start:start + PUT_CHUNK]).decode(),
-                          append=start > 0)
+                          append=start > 0, describe=last, inventory=last and inventory)
         if found.get("error"):
             break
     return found

@@ -23,6 +23,18 @@ DESCRIBE_JS = r"""function(closest) {
   // Where a link goes (a page of a website, not a script): what a vague "Click Here" does is said by it.
   const link = el.closest('a[href]');
   const opens = link && /^https?:/.test(link.href) ? clean(link.href).slice(0, 300) : '';
+  // Local equality check only. Neither form inputs nor page contents go into the approval or audit.
+  // Bind the actual button's overrides, not just the first button in its form.
+  let binding = link ? [link.href, link.target] : [];
+  if (form) {
+    const control = field ? submit : el;
+    const action = control?.hasAttribute('formaction') ? control.formAction : form.action;
+    const method = control?.hasAttribute('formmethod') ? control.formMethod : form.method;
+    const target = control?.hasAttribute('formtarget') ? control.formTarget : form.target;
+    const region = form.closest('[role=dialog],section,article,main') || form.parentElement || form;
+    const amounts = (region.innerText || '').match(/(?:(?:[A-Z]{3}|[$€£¥₹])\s*\d[\d.,]*|\d[\d.,]*\s*(?:[A-Z]{3}\b|[$€£¥₹]))/g);
+    binding.push(action, method, target, amounts);
+  }
   // An element without words of its own (an icon, a box a screenshot driver clicked by point) is told by its
   // icon's label, else by the words around it: "div \"\"" told the judge and the owner nothing.
   let own = field ? clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name) : text(el);
@@ -39,8 +51,87 @@ DESCRIBE_JS = r"""function(closest) {
       around = words.slice(0, 160);
     }
   }
-  return {tag: el.tagName.toLowerCase(), type, autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
-          text: own, icon, around, submit: submit ? text(submit) : '', opens, truncated};
+  // Sample only explicit control state, never a field value. This is checked again after hover.
+  const toggles = {};
+  for (const key of ['checked', 'expanded', 'selected', 'pressed']) {
+    const value = el.getAttribute('aria-' + key);
+    if (value === 'true' || value === 'false') toggles[key] = value === 'true';
+  }
+  if (el.tagName === 'INPUT' && (type === 'checkbox' || type === 'radio'))
+    toggles.checked = el.checked;
+  // A popup choice disappears instead of toggling. Bind it to its own
+  // opener and field in this isolated world. Never return hidden values.
+  let picker = null;
+  const choice = el.matches('button[type=button]') && (el.dataset.value || el.dataset.date);
+  const dialog = choice && choice.length <= 100 && el.closest('[role=dialog],dialog');
+  if (dialog && form && dialog.parentElement && el.isConnected) {
+    const group = dialog.parentElement;
+    const openers = group.querySelectorAll(':scope > button[aria-haspopup=dialog]');
+    const fields = group.querySelectorAll(':scope > input[type=hidden][name]');
+    if (openers.length === 1 && fields.length === 1 && fields[0].form === form &&
+        openers[0].form === form && openers[0].getClientRects().length) {
+      const opener = openers[0], field = fields[0], label = clean(opener.innerText);
+      const saved = globalThis.__crPickerState ??= new WeakMap();
+      if (dialog.getClientRects().length && el.getClientRects().length && field.value !== choice) {
+        // The pre-click fingerprint must change if the option is rebound
+        // under the pointer while its visible label stays the same.
+        binding.push(choice, label, field.name);
+        saved.set(el, {dialog, field, opener, choice, label, form});
+        picker = 'open';
+      } else if (!dialog.getClientRects().length && field.value === choice) {
+        const prior = saved.get(el);
+        if (prior && prior.dialog === dialog && prior.field === field && prior.opener === opener &&
+            prior.form === form && prior.choice === choice && label && prior.label !== label)
+          picker = 'selected';
+      }
+    }
+  }
+  // A highlighted listbox option can already be aria-selected before
+  // the click. Verify the value committed to its own visible text input.
+  const list = el.matches('[role=option]') && el.parentElement;
+  if (list && list.matches('[role=listbox][id]') && list.parentElement && list.isConnected &&
+      list.id && list.id.length <= 128 && !/\s/.test(list.id) && list.children.length <= 100 &&
+      !list.hasAttribute('aria-multiselectable') && !el.hasAttribute('aria-labelledby') &&
+      list.getRootNode().querySelectorAll('#' + CSS.escape(list.id)).length === 1) {
+    const group = list.parentElement;
+    const inputs = group.querySelectorAll(':scope > input[role=combobox][aria-controls]');
+    const box = inputs.length === 1 && inputs[0];
+    if (box && box.getAttribute('aria-controls') === list.id && box.getClientRects().length &&
+        !box.disabled && !box.readOnly && /^(text|search)$/.test(box.type) && box.form === form) {
+      const state = globalThis.__crComboState ??= {items: new WeakMap(), serial: 0};
+      const prior = state.items.get(list);
+      const expanded = box.getAttribute('aria-expanded');
+      const options = [...list.children];
+      const labels = options.map(node => clean(node.textContent));
+      const index = options.indexOf(el);
+      if (expanded === 'true' && list.getClientRects().length && el.getClientRects().length &&
+          !truncated && labels[index] && labels[index] === clean(el.innerText) &&
+          (!el.hasAttribute('aria-label') || clean(el.getAttribute('aria-label')) === labels[index]) &&
+          options.every((node, i) => node.matches('[role=option]') && labels[i].length <= 512) &&
+          box.value.length <= 512) {
+        // Bind both pointer checks without sending the input's value to the agent.
+        if (!prior || prior.box !== box || prior.el !== el || prior.form !== form ||
+            prior.value !== box.value || prior.index !== index || prior.labels.length !== labels.length ||
+            labels.some((s, i) => s !== prior.labels[i])) {
+          state.items.set(list, {box, el, form, value: box.value, index, labels, serial: ++state.serial});
+        }
+        binding.push(list.id, state.items.get(list).serial);
+        picker = 'open';
+      } else if (expanded === 'false' && !list.getClientRects().length && prior &&
+                 prior.box === box && prior.el === el && prior.form === form && prior.index === index &&
+                 !truncated && prior.labels[index] === labels[index] && box.value.length <= 512) {
+        const value = clean(box.value);
+        const matches = s => s === value || (s.startsWith(value) && /^ [·—–] /.test(s.slice(value.length)));
+        if (value && value !== clean(prior.value) && matches(labels[index]) && prior.labels.filter(matches).length === 1)
+          picker = 'selected';
+      }
+    }
+  }
+  const textFocus = (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(|text|search|email|tel|url)$/.test(type)))
+    && !el.readOnly && !el.disabled ? el.matches(':focus') : null;
+  return {tag: el.tagName.toLowerCase(), type, toggles, picker, textFocus, autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase(),
+          suggests: el.matches('[list],[aria-autocomplete],[aria-controls],[aria-haspopup],[role="combobox"],[type="search"],[oninput],[onkeyup]'),
+          text: own, icon, around, submit: submit ? text(submit) : '', opens, binding, truncated};
 }""".replace("LIMIT", str(TEXT_LIMIT))
 FOCUSED_JS = r"""(() => {
   let el = document.activeElement;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import pathlib
 import socket
@@ -113,8 +114,10 @@ class FakeOpenAI:
                     yield f"data: {json.dumps(chunk)}\n\n"
                     yield "data: [DONE]\n\n"
                 return StreamingResponse(events(), media_type="text/event-stream")
+            usage = message.pop("_usage", {"completion_tokens": 3})
+            timings = message.pop("_timings", {})
             return JSONResponse({"choices": [{"message": message, "finish_reason": message.pop("finish_reason", "stop")}],
-                                 "usage": {"completion_tokens": 3}})
+                                 "usage": usage, "timings": timings})
 
         async def embeddings(request: Request):
             body = await request.json()
@@ -174,11 +177,18 @@ def tool_call(name: str, arguments: dict, call_id: str = "call_1") -> dict:
         {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}]}
 
 
+def fixture_directory() -> pathlib.Path:
+    """Keep standalone fixture components usable after their Svc goes out of scope."""
+    folder = tempfile.TemporaryDirectory(prefix="cr-fixture-")
+    atexit.register(folder.cleanup)
+    return pathlib.Path(folder.name)
+
+
 class Svc:
     """The attributes the gateway, tools and agent read."""
 
     def __init__(self, data: dict | None = None):
-        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.tmp = fixture_directory()
         self.config = Config(data or {}, path=self.tmp / "config.json")
         self.store = Store(":memory:")
         self.audit = AuditLog(self.tmp / "audit.jsonl")

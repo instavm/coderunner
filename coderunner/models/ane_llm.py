@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import pathlib
@@ -17,6 +18,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -77,43 +79,76 @@ def foundation_supported() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _compatible_sdk() -> str:
+    # FoundationModels can change Swift symbols across major OS releases.
+    # A helper built against an older framework may abort before main().
+    try:
+        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-version"],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+        return sdk if int(sdk.split(".")[0]) >= int(platform.mac_ver()[0].split(".")[0]) else ""
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return ""
+
+
 def _helper_binary() -> pathlib.Path | None:
     if not foundation_supported() or not HELPER_SRC.is_file() or not shutil.which("swiftc"):
         return None
-    digest = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()[:12]
+    sdk = _compatible_sdk()
+    if not sdk:
+        return None
+    target = f"arm64-apple-macosx{platform.mac_ver()[0]}"
+    digest = hashlib.sha256(HELPER_SRC.read_bytes() + f"{sdk}:{target}".encode()).hexdigest()[:12]
     out = paths.assistant_dir() / "bin" / f"foundation-helper-{digest}"
     if out.is_file():
         return out
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp")
-    done = subprocess.run(["swiftc", "-O", str(HELPER_SRC), "-o", str(tmp)],
-                          capture_output=True, text=True, timeout=60)
-    if done.returncode != 0:
-        tmp.unlink(missing_ok=True)
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out.parent) as work:
+            tmp = pathlib.Path(work) / "helper"
+            subprocess.run(["swiftc", "-target", target, "-O", str(HELPER_SRC), "-o", str(tmp)],
+                           capture_output=True, check=True, timeout=60)
+            tmp.chmod(0o755)
+            tmp.replace(out)
+        return out
+    except (OSError, subprocess.SubprocessError):
         return None
-    tmp.replace(out)
-    out.chmod(0o755)
-    return out
 
 
 def probe_foundation() -> dict[str, Any]:
     """Check whether macOS 26+ Apple Intelligence FoundationModels is ready on this Mac."""
     if not foundation_supported():
         return {"supported": False, "available": False, "reason": "requires Apple Silicon macOS 26+"}
-    binary = _helper_binary()
+    try:
+        binary = _helper_binary()
+    except OSError:
+        binary = None
     if binary is None:
-        return {"supported": False, "available": False, "reason": "Swift toolchain unavailable"}
+        return {"supported": False, "available": False, "reason": "Compatible Mac developer tools unavailable"}
     try:
         done = subprocess.run([str(binary), "--probe"], capture_output=True, text=True, timeout=15)
-        data = json.loads(done.stdout.strip().splitlines()[-1]) if done.stdout.strip() else {}
-        return data if isinstance(data, dict) else {"supported": True, "available": False}
-    except Exception as exc:
-        return {"supported": True, "available": False, "reason": str(exc)[:160]}
+        if done.returncode == 0 and done.stdout.strip():
+            data = json.loads(done.stdout.strip().splitlines()[-1])
+            if isinstance(data, dict) and isinstance(data.get("available"), bool):
+                return data
+    except (ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return {"supported": True, "available": False, "reason": "Apple Intelligence did not report availability"}
+
+
+async def ready_for_read(svc) -> bool:
+    """Share a single background availability check. Never hold up a web page for compilation."""
+    task = getattr(svc, "_foundation_probe", None)
+    if task is None or task.cancelled():
+        task = svc._foundation_probe = asyncio.create_task(asyncio.to_thread(probe_foundation))
+    if not task.done():
+        await asyncio.wait([task], timeout=0.1)
+    return task.done() and not task.cancelled() and task.result().get("available") is True
 
 
 async def distill_with_foundation(text: str, focus: str, title: str = "", timeout: float = 15.0) -> str:
     """Distill fetched page text using Apple Intelligence FoundationModels when ready; returns '' if unavailable."""
-    binary = _helper_binary()
+    binary = await asyncio.to_thread(_helper_binary)
     if binary is None:
         return ""
     proc = await asyncio.create_subprocess_exec(

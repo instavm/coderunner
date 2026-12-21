@@ -280,6 +280,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.svc.config.set("models.chat", "")
         self.assertEqual(self.job.start(), "No model is set up yet.")
         self.svc.config.set("models.chat", "coderunner-test")
+        self.site = sites.Sites()
         self.assertEqual(self.job.start(["answer"]), "")
         self.assertEqual(self.job.start(["answer"]), "A check is already running.")
         await self.job._job
@@ -945,7 +946,8 @@ class RealWorldTests(unittest.IsolatedAsyncioTestCase):
                          "Taj Holiday Village, rated 8.9, ₹18,200/night"]
             ctx.found.append("Labourdonnais Waterfront at ~₹26,344/night")
             await asyncio.sleep(60)
-        agent = Agent(svc, None, None)
+        from coderunner.agent.tools import ToolRegistry
+        agent = Agent(svc, None, ToolRegistry(svc, []))
         agent._run = working
 
         async def handle(channel, chat_id, text, origin="", events=None, task="", images=None):

@@ -380,11 +380,14 @@ def admin_app(svc, daemon) -> Starlette:
         return JSONResponse(svc.audit.tail(int(request.query_params.get("limit", 100))))
 
     async def chat(request: Request):
+        from .tasks import remote_review
         body = await request.json()
         message = str(body.get("message", "")).strip()
         if not message:
             return JSONResponse({"error": "message is required"}, status_code=400)
         conversation = str(body.get("conversation") or "web")
+        if review := remote_review(svc, body, ["chat", conversation, message]):
+            return JSONResponse(review, status_code=409)
         reply = await daemon.handle_message("web", conversation, message, origin=principal(request))
         return JSONResponse({"reply": reply})
 
@@ -502,15 +505,25 @@ def admin_app(svc, daemon) -> Starlette:
             if dictation is not None and not dictation.done():
                 dictation.cancel()
             shutil.rmtree(work, ignore_errors=True)
+        # Transcription can finish after the owner has dismissed Talk. Check
+        # before creating work, persisting a turn or starting spoken feedback.
+        if await request.is_disconnected():
+            return Response(status_code=204)
         if not heard:
             return JSONResponse({"error": "Nothing was heard."}, status_code=400)
         task = None
         if do:
-            speaker.follow(conversation)
+            from .tasks import follow_up_error, remote_route
             steerable = getattr(daemon.tasks, "_steerable", None)
-            busy = steerable is not None and steerable(conversation) is not None   # goes to the task at work
+            active = steerable(conversation) if steerable is not None else None
+            if reason := follow_up_error(svc, active):
+                return JSONResponse({"error": reason}, status_code=409)
+            if remote_route(svc)[1]:
+                # Return the local transcript to the ordinary task review flow.
+                return JSONResponse({"heard": heard, "review_task": True, "conversation": conversation})
+            speaker.follow(conversation)
             if say:
-                speaker.acknowledge(conversation, steer=busy)
+                speaker.acknowledge(conversation, steer=active is not None)
             task = daemon.tasks.start(conversation, heard, principal(request))
         # The turn in the thread, in order: the owner's words (the task's request, or the message to the task at
         # work), then what was said back. Before it is spoken, so a thread opened now has it.
@@ -695,7 +708,7 @@ def admin_app(svc, daemon) -> Starlette:
             if body.get("remove"):
                 return JSONResponse({"forgotten": index.remove_root(str(body["remove"])), **index.status()})
             if body.get("source_add"):
-                index.sources.add(str(body["source_add"]))
+                index.sources.add(str(body["source_add"]), search_only=body.get("search_only") is True)
                 index.wake.set()
                 return JSONResponse(index.sources.status())
             if body.get("source_remove"):
@@ -811,29 +824,78 @@ def admin_app(svc, daemon) -> Starlette:
         body = await request.json()
         message = str(body.get("message", "")).strip()
         given = body.get("attachments") or []
-        files = [str(item) for item in given if attached.path_of(str(item))] if isinstance(given, list) else []
+        if not isinstance(given, list):
+            return JSONResponse({"error": "Attachments must be a list."}, status_code=400)
+        files, missing = [], []
+        for position, item in enumerate(given, 1):
+            if attached.path_of(str(item)):
+                files.append(str(item))
+            else:
+                missing.append(position)
+        # Older clients allow best-effort attachment resolution. The app requires every file
+        # the owner sees in the composer, including when replaying a previously uploaded file.
+        if missing and body.get("require_attachments") is True:
+            positions = ", ".join(map(str, missing[:attached.MAX_PER_TASK]))
+            return JSONResponse({"error": f"Missing attachments ({positions}). Remove or replace them before sending.",
+                                 "missing_attachments": missing[:attached.MAX_PER_TASK]}, status_code=409)
         if not message and not files:
             return JSONResponse({"error": "message is required"}, status_code=400)
         if len(files) > attached.MAX_PER_TASK:
             return JSONResponse({"error": f"At most {attached.MAX_PER_TASK} files to a message."}, status_code=400)
-        # {"remote": true}: this one task on Claude with the kept key (the owner's retry of a task the local model
-        # did not finish). Not private, which the app says on the button that sends it.
-        on_claude = ""
+        # The old remote flag chooses Claude for one task. Choosing a provider does not confirm sending data.
+        one_off_model = ""
         from ..models import remote
-        if body.get("remote") and (getattr(svc, "remote", None) or {}).get("provider") != remote.PROVIDER:
+        retry = None
+        if "retry_target" in body:
+            from ..models import profiles
+            if (body.get("confirm_remote") is not True or body.get("remote") or body.get("files_only")
+                    or body.get("conversation") or given or daemon.tasks.model_destination()):
+                return JSONResponse({"error": "Review this one-time remote request first."}, status_code=409)
+            try:
+                retry = profiles.retry_target(svc.config, body["retry_target"])
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
+            one_off_model = retry["model"]
+        elif body.get("remote") and (getattr(svc, "remote", None) or {}).get("provider") != remote.PROVIDER:
             if not remote.key():
                 return JSONResponse({"error": "No Anthropic key is kept.", "needs_key": True}, status_code=409)
-            on_claude = remote.MODELS[remote.claude_model(svc.config)]
+            one_off_model = remote.MODELS[remote.claude_model(svc.config)]
         elif not svc.config.get("models.chat") and not getattr(svc, "remote", None):
             return JSONResponse({"error": "No model is set up yet."}, status_code=409)
         conversation = str(body.get("conversation") or "")
         if not conversation.startswith("app:"):
             conversation = "app:" + secrets.token_hex(6)
+        # A normal follow-up must never join a one-off cloud task without its own disclosure.
+        active = daemon.tasks._steerable(conversation) if hasattr(daemon.tasks, "_steerable") else None
+        from .tasks import follow_up_error
+        if reason := follow_up_error(svc, active):
+            return JSONResponse({"error": reason}, status_code=409)
+        files_only = body.get("files_only", False)
+        if not isinstance(files_only, bool):
+            return JSONResponse({"error": "Invalid file mode."}, status_code=400)
+        if files_only:
+            if body.get("remote") or daemon.tasks.model_destination() or getattr(svc.llm, "remote", False):
+                return JSONResponse({"error": "Files only requires a local model. Switch models first."}, status_code=409)
+            if svc.files is None:
+                return JSONResponse({"error": "File search is unavailable. Check Files & Search."}, status_code=409)
+            if active is not None and not active.files_only:
+                return JSONResponse({"error": "Start a new task for Files only, or wait for this one to finish."}, status_code=409)
+        depth = body.get("depth", "auto")
+        if depth not in ("auto", "quick", "thorough"):
+            return JSONResponse({"error": "Unknown task depth."}, status_code=400)
+        if not retry:  # retry_target already binds the review to its exact saved profile
+            from .tasks import remote_review
+            payload = ["task", body.get("conversation"), message, files, depth]
+            if review := remote_review(svc, body, payload, one_off_model):
+                return JSONResponse(review, status_code=409)
         speaker = getattr(daemon, "speaker", None)
         if body.get("talk") and speaker is not None:
             speaker.follow(conversation)    # said in Talk: narrated from its first line
         return JSONResponse(daemon.tasks.start(conversation, message, principal(request), attachments=files,
-                                               **({"remote": on_claude} if on_claude else {})))
+                                               **({"files_only": True} if files_only else {}),
+                                               **({"depth": depth} if depth != "auto" else {}),
+                                               **({"retry_target": retry} if retry else {}),
+                                               **({"remote": one_off_model} if one_off_model else {})))
 
     async def serves(base_url: str, model: str, key: str) -> str:
         """The owner's own OpenAI-compatible server has to answer, with that model, before it is used: the model's
@@ -863,10 +925,12 @@ def admin_app(svc, daemon) -> Starlette:
         from ..models import remote
 
         def state() -> dict:
+            from ..models import profiles
             now = remote.active(svc.config)
             warning = remote.server_warning(now["host"], bool(now.get("hosted"))) \
                 if now and now["provider"] == remote.SERVER else remote.WARNING
             return {"on": now is not None, **(now or {}), "has_key": bool(remote.key()), "warning": warning,
+                    "retry_options": [] if now else profiles.retry_options(svc.config),
                     "models": [{"id": key, "name": name} for key, name in remote.MODELS.items()],
                     "local": svc.config.get("models.chat") or ""}
         if request.method == "GET":
@@ -987,6 +1051,41 @@ def admin_app(svc, daemon) -> Starlette:
                         origin=principal(request))
         return JSONResponse(kept)
 
+    async def outputs(request: Request):
+        """The same top-level files the output route serves, newest first. No uploads or links."""
+        from ..files import attached
+
+        def recent():
+            rows = []
+            for name, modified in sorted(attached.outputs_now().items(), key=lambda item: -item[1]):
+                try:
+                    path = attached.output_path(name)
+                    if path is not None:
+                        rows.append({"name": name, "size": path.stat().st_size, "modified": modified})
+                except OSError:
+                    continue  # a task moved the file while the list was being read
+            return rows
+
+        return JSONResponse(await asyncio.to_thread(recent), headers={"Cache-Control": "no-store"})
+
+    preview_slot = asyncio.Semaphore(1)
+
+    async def preview_page(path, params):
+        from ..files import attached
+        from ..files.extract import Media
+        number = params["page"]
+        thumbnail = params.get("thumbnail") == "1"
+        if path.suffix.lower() != ".pdf" or not re.fullmatch(r"[1-9][0-9]{0,5}", number):
+            return JSONResponse({"error": "Invalid page"}, status_code=400)
+        try:
+            async with preview_slot:
+                data = await asyncio.to_thread(attached.preview_bytes, path, (8 if thumbnail else 32) << 20)
+                png, pages = await Media().preview_page(data, int(number), thumbnail=thumbnail)
+        except (ValueError, RuntimeError, OSError):
+            return JSONResponse({"error": "No page preview available"}, status_code=422)
+        return Response(png, media_type="image/png", headers={"Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff", "X-Page-Count": str(pages)})
+
     async def output_file(request: Request):
         """A file a task's code wrote to the sandbox's outputs folder, for the app to show under its answer: the
         same rule as an attached file (pictures, video, sound and PDFs in place, anything else as a download)."""
@@ -994,6 +1093,8 @@ def admin_app(svc, daemon) -> Starlette:
         path = attached.output_path(request.path_params["name"])
         if path is None:
             return JSONResponse({"error": "no such file"}, status_code=404)
+        if "page" in request.query_params:
+            return await preview_page(path, request.query_params)
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         headers = {"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff",
                    "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"}
@@ -1008,6 +1109,8 @@ def admin_app(svc, daemon) -> Starlette:
         info, path = attached.describe(request.path_params["id"]), attached.path_of(request.path_params["id"])
         if info is None:
             return JSONResponse({"error": "no such file"}, status_code=404)
+        if "page" in request.query_params:
+            return await preview_page(path, request.query_params)
         headers = {"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff",
                    "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"}
         if info["inline"]:
@@ -1141,6 +1244,10 @@ def admin_app(svc, daemon) -> Starlette:
         /api/computer/screen. Nothing here asks the owner to start or set anything up: while the screen is not
         there, the keeper (sandbox/keeper.py) gets the computer ready by itself and the app says only how that
         stands, in its own words: never the sandbox's error, a command to type, or a button."""
+        if svc.config.get("sandbox.driver") == "none":
+            return JSONResponse({"available": False, "running": False, "state": "disabled",
+                                 "message": "The sandbox is turned off. You can still use chat and shared files.",
+                                 "mode": svc.browser.mode, "browser_running": svc.browser.running()})
         keeper = getattr(svc, "computer", None)
         info = None
         with contextlib.suppress(Exception):
@@ -1354,6 +1461,7 @@ def admin_app(svc, daemon) -> Starlette:
         Route("/api/remote", remote_mode, methods=["GET", "POST"]),
         Route("/api/uploads", upload, methods=["POST"]),
         Route("/api/uploads/{id}", uploaded, methods=["GET"]),
+        Route("/api/outputs", outputs, methods=["GET"]),
         Route("/api/outputs/{name}", output_file, methods=["GET"]),
         Route("/api/conversations", conversations, methods=["GET"]),
         Route("/api/tray", tray, methods=["GET"]),
@@ -1438,6 +1546,8 @@ def admin_request(method: str, path: str, *, base_url: str, token: str, json_bod
     with httpx.Client(trust_env=False, timeout=timeout) as client:
         response = client.request(method, f"{base_url}{path}", json=json_body,
                                   headers={"Authorization": f"Bearer {token}"})
+    if response.status_code == 409 and path == "/api/chat" and response.json().get("remote_review"):
+        return response.json()
     if response.status_code >= 400:
         raise RuntimeError(f"{response.status_code}: {response.text[:500]}")
     return response.json()

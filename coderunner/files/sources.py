@@ -3,7 +3,7 @@
 Each item becomes an entry like a file, with an address instead of a path (mail://inbox/4120,
 message://12/2026-11-02, note://x-coredata..., event://A1B2-...), a name piece and passages of its text, found
 by the same search. Mail, Notes and Calendar are read through the connectors (JavaScript for Automation, dynamic
-values only ever through argv), so only enabled connectors are indexed; Messages through its database
+values only ever through argv), with separate permission for indexing alone; Messages through its database
 (~/Library/Messages/chat.db, which needs Full Disk Access), a day of one conversation per entry. Each source is
 opt-in (`coderunner files sources add mail`). One-time codes and sign-in links in mail are redacted before they
 are indexed, as the mail tools do.
@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from ..connectors.macos import CALENDAR_TIMEOUT, DEFAULT_TIMEOUT, PRELUDE, run_jxa
+from ..connectors.macos import CALENDAR_RANGE, CALENDAR_TIMEOUT, DEFAULT_TIMEOUT, PRELUDE, run_jxa
 from ..connectors.redact import redact
 from .extract import MAX_CHUNKS, Piece, passages, readable, wordy
 
@@ -140,35 +140,6 @@ function run(argv) {
 }
 """
 
-CALENDAR_RANGE = PRELUDE + r"""
-function run(argv) {
-  const start = new Date(Number(argv[0])), end = new Date(Number(argv[1])), max = Number(argv[2]);
-  const Cal = Application('Calendar');
-  const out = [];
-  for (const cal of Cal.calendars()) {
-    let name = '';
-    try {
-      name = cal.name();
-      const evs = cal.events.whose({_and: [{startDate: {_lessThan: end}}, {endDate: {_greaterThan: start}}]});
-      const titles = evs.summary();
-      if (!titles.length) continue;
-      const starts = evs.startDate(), ends = evs.endDate(), locs = evs.location(), ids = evs.uid();
-      let notes = [];
-      try { notes = evs.description(); } catch (e) { if (fatal(e)) throw e; }
-      for (let i = 0; i < titles.length; i++) {
-        out.push({id: ids[i], title: titles[i] || '', start: starts[i] ? starts[i].getTime() : 0,
-                  end: ends[i] ? ends[i].getTime() : 0, location: locs[i] || '', calendar: name,
-                  notes: (notes[i] || '').slice(0, max)});
-      }
-    } catch (e) {
-      if (fatal(e)) throw e;
-    }
-  }
-  return JSON.stringify(out);
-}
-"""
-
-
 # ---- helpers --------------------------------------------------------------
 
 def _when(ms: float) -> str:
@@ -222,6 +193,8 @@ class Sources:
         self._run = runner or self._jxa
         self.messages_db = messages_db or os.path.expanduser(MESSAGES_DB)
         self._last: dict[str, float] = {}
+        self._more: dict[str, bool] = {}
+        self._errors: dict[str, str] = {}
         self._read_to: dict[str, Any] = {}         # positions reached by the last pass, saved once it is stored
 
     async def _jxa(self, script: str, args: list[str], app: str, timeout: float) -> Any:
@@ -233,25 +206,36 @@ class Sources:
         return [s for s in (self.config.get("files.sources", []) or []) if s in SOURCES]
 
     def enabled(self) -> list[str]:
-        """The chosen sources that can be read: a connector source needs its connector enabled."""
+        """Older selections depend on the connector. A search-only opt-in grants no action tools."""
         connectors = set(self.config.get("connectors.enabled", []) or [])
-        return [s for s in self.chosen() if s not in CONNECTOR_SOURCES or s in connectors]
+        search_only = set(self.config.get("files.search_only", []) or [])
+        return [s for s in self.chosen() if s not in CONNECTOR_SOURCES or s in connectors or s in search_only]
 
-    def add(self, source: str) -> list[str]:
+    def add(self, source: str, *, search_only: bool = False) -> list[str]:
         if source not in SOURCES:
             raise ValueError(f"Unknown source {source!r}. Choose from: {', '.join(SOURCES)}")
         chosen = self.chosen()
         if source not in chosen:
             self.config.set("files.sources", chosen + [source])
-            self.config.save()
+        if search_only and source in CONNECTOR_SOURCES:
+            grants = self.config.get("files.search_only", []) or []
+            if source not in grants:
+                self.config.set("files.search_only", grants + [source])
+        self.config.save()
+        self._last.pop(source, None)
+        self._errors.pop(source, None)
         return self.chosen()
 
     def remove(self, source: str) -> list[str]:
         self.config.set("files.sources", [s for s in self.chosen() if s != source])
+        self.config.set("files.search_only", [s for s in self.config.get("files.search_only", []) or [] if s != source])
         self.config.save()
         # Its entries are forgotten with it: turned on again, it is read from the start. A position kept here
         # left every message up to it out of the index for good.
         self._read_to.pop(source, None)
+        self._errors.pop(source, None)
+        self._last.pop(source, None)
+        self._more.pop(source, None)
         if source in POSITIONS:
             self.store.set_kv(POSITIONS[source], 0)
         return self.chosen()
@@ -273,7 +257,9 @@ class Sources:
 
     def status(self) -> dict:
         counts = {source: len(self.indexed(source)) for source in self.chosen()}
-        return {"chosen": self.chosen(), "enabled": self.enabled(), "indexed": counts}
+        return {"chosen": self.chosen(), "enabled": self.enabled(), "indexed": counts,
+                "errors": dict(self._errors),
+                "indexing": [s for s in self.enabled() if s not in self._last or self._more.get(s)]}
 
     def text(self, path: str) -> str:
         """An entry's text as indexed (its passages), for reading it without going back to the app."""
@@ -298,18 +284,18 @@ class Sources:
             try:
                 found, dropped = await getattr(self, f"_{source}")(budget - len(items))
             except Exception as exc:
+                self._errors[source] = str(exc)[:180] or "Could not read this app."
                 self.audit.write("files.source_error", source=source, error=str(exc)[:300])
                 self._last[source] = now
                 self._more[source] = False
                 continue
+            self._errors.pop(source, None)
             items += found
             gone += dropped
             self._last[source] = now
             if len(items) >= budget:
                 break
         return items, gone
-
-    _more: dict[str, bool] = {}
 
     # ---- pieces ---------------------------------------------------------------
 
@@ -384,11 +370,10 @@ class Sources:
         days = int(self.config.get("files.calendar_days", CALENDAR_DAYS) or CALENDAR_DAYS)
         now = time.time()
         start, end = int((now - days * 86400) * 1000), int((now + days * 86400) * 1000)
-        events = await self._run(CALENDAR_RANGE, [str(start), str(end), str(MAX_TEXT)], "Calendar", LIST_TIMEOUT) or []
-        current: dict[str, dict] = {}
-        for event in events:
-            if event.get("id"):
-                current[f"event://{event['id']}"] = event
+        events = await self._run(CALENDAR_RANGE, [str(start), str(end), str(MAX_TEXT)], "Calendar", LIST_TIMEOUT)
+        if not isinstance(events, list) or any(not isinstance(e, dict) or not e.get("id") for e in events):
+            raise ValueError("Calendar returned an incomplete list. Keeping the last successful index.")
+        current = {f"event://{event['id']}": event for event in events}
         gone = [p for p in known if p not in current]
         items: list[Item] = []
         changed = []

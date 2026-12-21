@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 CODE_MASK = "[redacted code]"
 LINK_MASK = "[redacted link]"
@@ -39,6 +39,78 @@ def _is_token(text: str) -> bool:
     # Random tokens have long separator-free runs; slugs like "q3-2026-annual-report-final" do not.
     longest_run = max(len(part) for part in re.split(r"[-_]", text))
     return has_letter and has_digit and longest_run >= 16 and _entropy(text) >= 3.0
+
+
+# Browser addresses can carry credentials in redirects, signed download links,
+# URL fragments, or same-site paths. Match whole field names so e.g. postcode,
+# public product IDs and ordinary search filters remain usable.
+_BROWSER_LINK = re.compile(
+    r"""(?:https?://|(?<![\w:/])(?:/|[?#])|(?<![\w:/%.~-])(?:[\w.%-]+/)*[\w.%-]+[?#])[^\s<>"']+""", re.I,
+)
+_PRIVATE_FIELD = re.compile(
+    r"(?:^|[?&#;])(?:[\w.-]+[-_.])?(?:(?:access|refresh|id|auth|session|bearer)?token|"
+    r"signature|sig|secret|api[-_]?key|access[-_]?key|"
+    r"session(?:[-_]?(?:id|key))?|sid|auth(?:orization)?|credential|password|passwd|otp|code|jwt|key)=",
+    re.I,
+)
+_PRIVATE_PATH = re.compile(
+    r"(?:^|/)(?:reset(?:[-_]?password)?|password[-_]?reset|magic(?:[-_]?link)?|verify[-_]?email|"
+    r"sign[-_]?in|login|passwordless|access[-_]?token|session)(?:[/?#;]|$)", re.I,
+)
+_REDIRECT_USERINFO = re.compile(r"//[^/?#\s]*@")
+
+
+def private_browser_url(url: str) -> bool:
+    """Exclude credential-bearing links whole. Dropping the query could cite a different page."""
+    if url == LINK_MASK:
+        return True
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return True
+    if parts.username is not None or any(char in url for char in "\r\n\t"):
+        return True
+    # Redirects can wrap an already encoded destination. Inspect each layer
+    # without ever changing the address used by the browser. Bound the work
+    # on page-supplied strings and withhold links that still need decoding.
+    target = url
+    for _ in range(5):
+        if _PRIVATE_FIELD.search(target) or _PRIVATE_PATH.search(target) or _REDIRECT_USERINFO.search(target):
+            return True
+        decoded = unquote(target).replace("&amp;", "&")
+        if decoded == target:
+            return False
+        target = decoded
+    return True
+
+
+# Card suffixes are often incidental to an unrelated document question.
+# Never infer one from a bare four-digit number, date, phone or reference.
+_CARD_SUFFIX = re.compile(
+    r"\b(?:card|visa|mastercard|amex|american express)\b[ \t]*"
+    r"(?:ending(?:[ \t]+(?:in|with))?[ \t]*[:#-]?[ \t]*|(?:[•*xX][ \t]*){2,})"
+    r"\d{4}(?![\w-])", re.I)
+_PAYMENT_REQUEST = re.compile(
+    r"\b(?:(?:credit|debit|payment|bank) cards?|visa|mastercard|amex|american express|"
+    r"(?:which|what) card|card (?:number|ending|used|details)|last (?:four|4)(?: digits)?|"
+    r"payment (?:details|method|information)|how (?:did|was|were) [^?\n]{0,45}pa(?:y|id)|"
+    r"verbatim|transcribe|translate|unabridged|full text|exact copy|all fields)\b", re.I)
+
+
+def mask_card_suffixes(text: str, request: str) -> str:
+    """Minimize incidental payment data in read-only answers, retaining requested evidence."""
+    if not request or _PAYMENT_REQUEST.search(request):
+        return text
+    return _CARD_SUFFIX.sub(lambda m: m[0][:-4] + "[hidden]", text)
+
+
+def redact_browser_links(text: str) -> str:
+    """Suppress private absolute and relative links without masking ordinary page figures."""
+    def mask(match: re.Match) -> str:
+        value = match[0].rstrip(".,;:!?)]}")
+        return LINK_MASK + match[0][len(value):] if private_browser_url(value) else match[0]
+
+    return _BROWSER_LINK.sub(mask, text)
 
 
 def _sensitive_link(url: str) -> bool:

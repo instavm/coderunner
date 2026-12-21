@@ -1,13 +1,17 @@
 // CodeRunner app: tasks run in the background on the daemon; this page shows what each one does as it happens,
 // and the sandbox computer's screen, which the owner can watch or take over.
 import RFB from "./novnc/core/rfb.js";
-import {el, richText, inline, markdown, answer as answered, itemCards, setHost, onMac, thisMachine, yourMachine, hostBrowser} from "./render.js";
+import {el, richText, inline, fileLink, markdown, answer as answered, itemCards, setHost, onMac, thisMachine, yourMachine, hostBrowser} from "./render.js";
+import {enhanceAnswer, watchTimers} from "./rich.js";
+import {destination, reviewRemote} from "./destination.js";
 import {createSettings} from "./settings.js";
-import {fileSearch} from "./filesearch.js";
+import {fileURL, previewFile} from "./preview.js";
+import {createLibrary} from "./library.js";
 
 const $ = (id) => document.getElementById(id);
 // In the desktop app on a Mac the window's own buttons sit over the page's top-left corner.
 if (window.coderunnerShell && /Mac/i.test(navigator.platform || "")) document.documentElement.classList.add("mac-shell");
+watchTimers();
 const HEADERS = {"Content-Type": "application/json", "X-CodeRunner": "1"};
 
 // The daemon restarts now and then (a setting changed, the Mac slept, it was stopped). While it does not
@@ -22,11 +26,22 @@ class Offline extends Error {
 async function api(path, options = {}) {
   let response;
   try { response = await fetch(path, {credentials: "same-origin", headers: HEADERS, ...options}); }
-  catch { setOffline(true); throw new Offline(); }
+  catch (err) {
+    if (options.signal?.aborted) throw err;
+    setOffline(true); throw new Offline();
+  }
   if (response.status >= 502 && response.status <= 504) { setOffline(true); throw new Offline(); }
   setOffline(false);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "That did not work. Try again.");
+  options.signal?.throwIfAborted();
+  const reviewed = reviewRemote(path, options, response, data);
+  if (reviewed) return api(path, reviewed);
+  if (!response.ok) {
+    const err = new Error(data.error || "That did not work. Try again.");
+    err.status = response.status;
+    if (Array.isArray(data.missing_attachments)) err.missingAttachments = data.missing_attachments;
+    throw err;
+  }
   return data;
 }
 
@@ -129,18 +144,19 @@ function toolSurface(name) {
   if (name === "run_python" || name === "run_shell" || name === "shell_job") return "terminal";
   if (name === "write_file" || name === "edit_file") return "code";
   if (String(name || "").startsWith("browser_") || name === "web_read") return "screen";
-  if (name === "files_search" || String(name || "").startsWith("file_")) return "files";
+  if (["files_search", "files_copy", "check_file"].includes(name) || String(name || "").startsWith("file_")) return "files";
   if (String(name || "").startsWith("memory_") || name === "profile_update") return "memory";
   return "";
 }
 
 function toolBadge(name) {
+  if (name === "calendar_term") return {label: "Dates", cls: ""};
   if (name === "run_python") return {label: "Python", cls: "terminal"};
   if (name === "run_shell" || name === "shell_job") return {label: "Terminal", cls: "terminal"};
   if (name === "write_file" || name === "edit_file") return {label: "Code", cls: "terminal"};
   if (name === "web_read") return {label: "Reader", cls: ""};
   if (String(name || "").startsWith("browser_")) return {label: "Browser", cls: ""};
-  if (name === "files_search" || String(name || "").startsWith("file_")) return {label: "Files", cls: ""};
+  if (["files_search", "files_copy", "check_file"].includes(name) || String(name || "").startsWith("file_")) return {label: "Files", cls: ""};
   if (String(name || "").startsWith("memory_") || name === "profile_update") return {label: "Profile", cls: ""};
   return null;
 }
@@ -172,10 +188,19 @@ function describeTool(name, raw) {
       return said || (urls.length > 1 ? `Reading ${urls.length} pages in parallel` : urls[0] ? `Reading ${host(urls[0])}` : "Reading web pages");
     }
     case "profile_update": return "Updating your profile";
-    case "run_shell": return said || (a.command ? `Running in terminal` : "Working in terminal");
+    case "run_shell": {
+      if (said) return said;
+      const cmd = String(a.command || "").trim();
+      if (/\b(pytest|unittest|vitest|jest)\b|\b(?:npm|cargo|go|swift|yarn|pnpm|make)\s+(?:run\s+)?test\b/.test(cmd)) return "Running tests";
+      if (/\b(?:npm run|cargo|swift|yarn|pnpm|go) build\b/.test(cmd)) return "Building the project";
+      return "Running a command";
+    }
     case "shell_job": return said || "Checking terminal job";
-    case "run_python": return said || (a.code ? codeSummaryLine(a.code) : "Running Python");
+    case "run_python": return said || "Working in the sandbox";
+    case "check_file": return `Checking ${trunc(base(a.name) || "the output file", 58)}`;
     case "files_search": return `Searching your files for “${trunc(a.query, 50)}”`;
+    case "calendar_term": return "Calculating dates";
+    case "files_copy": return a.text_only ? "Recognizing text on this device" : "Preparing files in the sandbox";
     case "file_read": return `Reading ${base(a.path)}`;
     case "file_view": return `Looking at ${base(a.path)}`;
     case "file_listen": return `Listening to ${base(a.path)}`;
@@ -223,12 +248,10 @@ const state = {
   pending: new Set(),           // approval ids still waiting
   running: new Map(),           // task id -> {conversation, label}
   loading: null,                // {id, events}: the thread being read, and its live events held meanwhile
-  remoteOn: false,              // remote mode: every task is on Claude already, so none is offered there again
   lastSeq: 0,
   developer: false,             // developer mode (the desktop app's Help menu): the thread's "Export trace"
   deckTab: "activity",          // activity | pages | files (below the top-pinned VNC screen)
   deckPlanOpen: false,
-  activeSurface: "",            // screen | terminal | browser | thinking (where the active tool is executing)
   status: null,                 // latest /api/status snapshot for the idle companion deck
 };
 
@@ -250,6 +273,23 @@ function plainError(text) {
 
 const picture = (name) => `/api/shots/${encodeURIComponent(name)}`;
 
+// Use the shortest distinct folder suffix for duplicate names. Internal
+// upload directories are opaque, so distinguish those by reading order.
+function sourceLabel(source, sources) {
+  const {path, label, upload} = source;
+  const matches = sources.filter(s => s.label === label);
+  if (matches.length === 1) return label;
+  if (!upload && path.startsWith("/")) {
+    const parts = path.split("/");
+    for (let i = parts.length - 2; i > 0; --i) {
+      const suffix = parts.slice(i).join("/");
+      if (!matches.some(s => s !== source && s.path.endsWith("/" + suffix))) return suffix;
+    }
+    return path;
+  }
+  return label + " (" + (matches.indexOf(source) + 1) + ")";
+}
+
 class TaskView {
   constructor(task) {
     this.id = task.id;
@@ -258,6 +298,8 @@ class TaskView {
     this.status = task.status || "running";
     this.seq = 0;
     this.steps = 0;
+    this.access = new Set();
+    this.sources = new Map();
     this.feed = [];               // step-by-step entries for the Workspace Companion Deck
     this.toolById = new Map();
     this.pages = new Map();       // normalized url -> {url, host, path, title, status, visits}
@@ -288,13 +330,22 @@ class TaskView {
     if (!this.now) {
       const row = el("div", "now"), stop = el("button", "stop", "Stop");
       const what = el("span", "now-what"), time = el("span", "now-time");
+      const wrap = el("button", "stop wrap-now", "Answer now");
+      what.setAttribute("role", "status");
+      what.setAttribute("aria-atomic", "true");
+      wrap.hidden = true;
+      wrap.title = "Finish with the findings so far";
+      wrap.onclick = () => this.requestWrap();
       stop.onclick = async () => {
         stop.disabled = true;
-        await api(`/api/tasks/${this.id}/cancel`, {method: "POST", body: "{}"}).catch(() => {});
+        try { await api(`/api/tasks/${this.id}/cancel`, {method: "POST", body: "{}"}); }
+        catch (err) { stop.disabled = false; notice(err.message || "Couldn’t stop the task."); }
       };
-      row.append(el("span", "now-dot"), what, time, stop);
+      const actions = el("div", "now-actions");
+      actions.append(wrap, stop);
+      row.append(el("span", "now-dot"), what, time, actions);
       this.flow.appendChild(row);
-      this.now = {row, what, time};
+      this.now = {row, what, time, wrap};
     }
     this.now.what.textContent = text.replace(/…$/, "") + "…";
     setNow(text);
@@ -356,8 +407,8 @@ class TaskView {
   showAttached(files) {
     if (!Array.isArray(files) || !files.length || this.attached) return;
     this.attached = el("div", "attached");
-    this.threadFiles = [...(this.threadFiles || []), ...files.map((f) => ({name: f.name, url: `/api/uploads/${encodeURIComponent(f.id)}`, role: "Attached", kind: f.kind || "file"}))];
-    for (const file of files) this.attached.appendChild(attachedFile(file));
+    this.threadFiles = [...(this.threadFiles || []), ...files.map((f) => ({...f, url: `/api/uploads/${encodeURIComponent(f.id)}`, role: "Attached", kind: f.kind || "file"}))];
+    for (const file of files) this.attached.appendChild(attachedFile(file, files));
     this.root.insertBefore(this.attached, this.bubble);
     refreshThreadFiles();
     scheduleDeck();
@@ -367,34 +418,62 @@ class TaskView {
   showProduced(files) {
     if (!Array.isArray(files) || !files.length || this.produced) return;
     this.produced = el("div", "produced");
-    this.threadFiles = [...(this.threadFiles || []), ...files.map((f) => ({name: f.name, url: `/api/outputs/${encodeURIComponent(f.name)}`, role: "Output", kind: f.kind || "file"}))];
-    for (const file of files) this.produced.appendChild(attachedFile(file));
+    this.threadFiles = [...(this.threadFiles || []), ...files.map((f) => ({...f, url: `/api/outputs/${encodeURIComponent(f.name)}`, role: "Output", kind: f.kind || "file"}))];
+    const details = this.flow.querySelector(".task-details");
+    for (const file of files) {
+      this.produced.appendChild(attachedFile(file, files));
+      if (details) details.insertBefore(el("div", "", "Output · " + file.name), details.lastChild);
+    }
     this.flow.insertBefore(this.produced, this.flow.querySelector(".took-row, .took"));
     refreshThreadFiles();
     scheduleDeck();
   }
 
+  hasFindings() {
+    if (!this.now || this.canWrap) return;
+    this.canWrap = true;
+    this.now.wrap.hidden = false;
+    scheduleDeck();
+  }
+
+  async requestWrap() {
+    if (this.wrapping) return;
+    this.wrapping = true;
+    const refresh = () => {
+      for (const button of this.root.querySelectorAll(".wrap-now")) {
+        button.disabled = this.wrapping;
+        button.textContent = this.wrapping ? "Wrapping…" : "Answer now";
+      }
+      scheduleDeck();
+    };
+    refresh();
+    try {
+      const result = await api(`/api/tasks/${this.id}/wrap`, {method: "POST", body: "{}"});
+      if (!result.wrapping) throw new Error("This task can’t wrap up right now.");
+    } catch (err) {
+      this.wrapping = false;
+      refresh();
+      notice(err.message || "Couldn’t request an answer. Try again.");
+    }
+  }
+
   showCheckpoint(reason) {
     // Non-blocking progress notice: the task keeps running in the background without pausing.
-    if (this.checkpoint || this.status !== "running") return;
+    if (this.checkpoint || this.checkpointDismissed || this.status !== "running") return;
     const card = el("div", "checkpoint");
     const lead = el("div", "checkpoint-lead");
     lead.append(el("span", "now-dot"), el("span", "", reason || "Still working in the background."));
     const actions = el("div", "checkpoint-actions");
-    const wrapBtn = el("button", "btn", "Answer with what you have");
-    wrapBtn.type = "button";
-    wrapBtn.onclick = async () => {
-      wrapBtn.disabled = true; wrapBtn.textContent = "Wrapping up…";
-      await api(`/api/tasks/${this.id}/wrap`, {method: "POST", body: "{}"}).catch(() => {});
-    };
-    const ctrlBtn = el("button", "btn", "Take control");
-    ctrlBtn.type = "button";
-    ctrlBtn.onclick = () => { showComputer(true); setView("screen", false); setControl(true); };
+    lead.setAttribute("role", "status");
     const keepBtn = el("button", "linkish small", "Dismiss");
     keepBtn.type = "button";
     keepBtn.title = "Hide this notice — the task keeps running in the background";
-    keepBtn.onclick = () => { card.remove(); this.checkpointDismissed = true; };
-    actions.append(wrapBtn, ctrlBtn, keepBtn);
+    keepBtn.onclick = () => {
+      card.remove();
+      this.checkpointDismissed = true;
+      this.now?.row.querySelector("button:not([hidden]):enabled")?.focus();
+    };
+    actions.append(keepBtn);
     card.append(lead, actions);
     this.checkpoint = this.say(card);
   }
@@ -404,10 +483,17 @@ class TaskView {
     if (e.seq) this.seq = e.seq;
     switch (e.type) {
       case "started":
+        this.originalFiles = (e.attachments || []).filter(f => f.id);
         this.showAttached(e.attachments);
         if (e.routine) this.showRoutineRun(e.routine);
-        // A task sent to Claude says so under its words, once: what it read went to Anthropic.
-        if (e.remote) this.root.insertBefore(el("div", "on-claude muted small", `On ${e.remote} · not private`), this.flow);
+        this.depth = e.depth;
+        this.filesOnly = Boolean(e.files_only);
+        this.oneOff = Boolean(e.remote && e.destination);
+        this.destination = e.destination ? destination({remote: e.destination}).label : e.remote;
+        if (e.remote || e.destination) {
+          const label = e.destination ? this.destination : "Claude · " + e.remote;
+          this.root.insertBefore(el("div", "on-claude muted small", `Model requests sent to ${label}`), this.flow);
+        }
         break;
       // What it says as it works is the line saying what it is doing now, not a message: the owner reads the
       // question, the plan and the answer, not every page it opened on the way.
@@ -418,26 +504,41 @@ class TaskView {
         break;
       case "slowdown":
         this.showCheckpoint(e.swap_used_gb >= 1.5
-          ? `Slowed down (${e.gen_tok_s} tok/s — Mac memory is tight with ${e.swap_used_gb} GB swap).`
-          : `Slowed down (${e.gen_tok_s} tok/s).`);
+          ? "Your Mac is low on memory. You can switch chats while I keep working."
+          : "This is taking longer than usual. You can switch chats while I keep working.");
         break;
-      case "items":             // shown as they come; the answer places them with its words
+      case "items":
+        if (e.items?.length) this.hasFindings(); // shown as they come; the answer places them with its words
         this.shown = [...(this.shown || []), ...(e.items || [])];
         this.items?.remove();
         this.items = this.say(itemCards(this.shown, picture));
         break;
       case "plan": this.showPlan(e.steps); break;
+      case "document_read":
+        this.hasFindings();
+        this.sources.set(e.path, e);
+        break;
       case "file": case "files_changed": codeSaw(e, state.running.has(this.id), this.id); break;
       case "routine": this.say(routineLine(e)); break;
       case "tool": {
+        if (e.name === "load_tools") { this.setNow("Preparing the next step"); break; }
         if (e.name === "plan_update" || e.name === "tell_owner" || e.name === "show_items") break;
         this.steps += 1;
-        const label = describeTool(e.name, e.arguments);
+        const last = this.feed.at(-1);
+        const retrying = e.name === "run_python" && !args(e.arguments).say &&
+          (last?.state === "review" || (last?.state === "err" && ["run_python", "check_file"].includes(last.name)));
+        const label = retrying ? "Trying again in the sandbox" : describeTool(e.name, e.arguments);
         const surf = toolSurface(e.name);
-        if (this.status === "running") state.activeSurface = surf || "thinking";
-        if (this.status === "running" && state.running.has(this.id)) followTo(e.name, this.id);
+        const live = this.status === "running" && state.running.has(this.id);
+        if (live) state.running.get(this.id).surface = surf || "thinking";
         this.setNow(label);
         const a = args(e.arguments);
+        if (surf === "files" && e.name !== "check_file") {
+          if (e.name === "files_copy") this.access.add(a.text_only ? "Local text extraction requested" : "Sandbox file copy requested");
+          else this.access.add(e.name === "files_search" ? "Searched the local index" : "File requested · " + (a.path || e.name));
+        }
+        if (e.name === "web_read" && Array.isArray(a.urls))
+          for (const url of a.urls) { const site = hostOf(url); if (site) this.access.add("Reader request · " + site); }
         if (a.url && (e.name === "browser_open" || e.name === "browser_navigate")) this.recordPage(a.url, "", "ok", false, true);
         const entry = {
           id: e.id || `step-${this.steps}`,
@@ -453,12 +554,17 @@ class TaskView {
         };
         this.feed.push(entry);
         if (e.id) this.toolById.set(e.id, entry);
+        if (surf === "terminal") commandStep(entry, this.id);
+        if (live) followTo(e.name, this.id);
         scheduleDeck();
         break;
       }
       case "tool_done": {
         const entry = (e.id && this.toolById.get(e.id)) || [...this.feed].reverse().find((x) => x.state === "running" && x.name === e.name);
-        if (this.status === "running") { state.activeSurface = "thinking"; refreshNow(); }
+        if (this.status === "running" && state.running.has(this.id)) {
+          state.running.get(this.id).surface = "thinking";
+          refreshNow();
+        }
         const rawPreview = plain(e.preview || "");
         const urlMatch = /^url:\s*(\S+)/m.exec(rawPreview);
         const titleMatch = /^title:\s*(.+)$/m.exec(rawPreview);
@@ -468,10 +574,30 @@ class TaskView {
           this.recordPage(urlMatch[1], titleMatch ? titleMatch[1].trim() : "", dead, true);
         }
         if (entry) {
-          entry.state = e.ok === false ? "err" : "ok";
+          const needsReview = e.name === "check_file" && e.ok === true && rawPreview.startsWith("File needs review.");
+          entry.state = e.ok === false ? "err" : needsReview ? "review" : "ok";
+          if (needsReview) entry.sub = "Needs review";
           if (e.ts && entry.ts) entry.duration = Math.max(0.1, e.ts - entry.ts);
           entry.preview = rawPreview.slice(0, 400);
-          if (e.ok === false && rawPreview) entry.sub = trunc(failureLine(rawPreview), 90);
+          const surface = toolSurface(e.name);
+          if (e.ok === true && (surface || e.name === "calendar_term")) this.hasFindings();
+          if (surface === "terminal" && view === "terminal" && commands.rows.includes(entry)) drawCommands();
+          if (this.status === "running" && ["terminal", "code"].includes(surface)) {
+            const tests = entry.title === "Running tests";
+            const label = e.ok === false ? (surface === "code" ? "File change failed" : tests ? "Tests failed" : "Command failed") :
+              e.ok !== true ? "Checking the result" : surface === "code" ? "Reviewing changes to " + base(entry.sub || "the file") :
+              backgroundCommand(entry) ? "Job running in the background" : tests ? "Reviewing test results" : "Reviewing output";
+            this.setNow(label);
+          }
+          if (this.status === "running" && !this.feed.some(item => item.state === "running")) {
+            if (e.ok === true && surface === "screen") this.setNow("Reviewing the page");
+            if (e.ok === true && surface === "files")
+              this.setNow(needsReview ? "Checking what needs fixing" : e.name === "files_search" ? "Checking the matches" :
+                e.name === "check_file" ? "Reviewing the result" : "Reviewing the file");
+            if (e.ok === true && e.name === "calendar_term") this.setNow("Checking the dates");
+            if (e.ok === false && ["screen", "files"].includes(surface)) this.setNow("Checking what’s available");
+          }
+          if (e.ok === false && rawPreview) entry.sub = trunc(failureLine(rawPreview, e.name), 90);
           else if (titleMatch && !entry.sub) entry.sub = trunc(titleMatch[1].trim(), 90);
         }
         scheduleDeck();
@@ -490,6 +616,9 @@ class TaskView {
           if (item) item.state = e.status === "approved" ? "ok" : "err";
           scheduleDeck();
         } else if (e.event === "agent.pivot" || e.event === "agent.verify") {
+          // Keep an active tool's status. Site-specific failure details belong in the activity list.
+          if (e.reason && (e.event === "agent.verify" || (!e.host && !this.feed.some(item => item.state === "running"))))
+            this.setNow(e.reason);
           this.feed.push({id: `piv-${this.feed.length}`, name: e.event, title: e.reason || "Adjusted strategy", sub: e.host || "", state: "pivot", ts: e.ts || Date.now() / 1000, duration: null});
           scheduleDeck();
         } else {
@@ -500,7 +629,7 @@ class TaskView {
           if (e.ok !== false) this.setNow(describeActivity(e));
         }
         break;
-      case "interim": this.showInterim(e.text, e.answer); break;
+      case "interim": if (e.text) this.hasFindings(); this.showInterim(e.text, e.answer); break;
       case "done": case "failed": case "cancelled": this.finish(e); break;
       case "queued": this.setNow(e.model ? "Waiting for the model" : "Waiting its turn"); break;
       case "paused": this.setNow(e.text || "Paused while you have control"); break;
@@ -525,7 +654,7 @@ class TaskView {
     const box = el("div", "steer");
     if (Array.isArray(e.attachments) && e.attachments.length) {
       const files = el("div", "attached");
-      for (const file of e.attachments) files.appendChild(attachedFile(file));
+      for (const file of e.attachments) files.appendChild(attachedFile(file, e.attachments));
       box.appendChild(files);
     }
     if (e.text) box.appendChild(el("div", "bubble-user", e.text));
@@ -544,6 +673,21 @@ class TaskView {
       if (said) box.appendChild(said);
       this.flow.appendChild(box);
     } else if (said) this.say(said);
+  }
+
+  showAsk(e, card, row, options) {
+    if (!this.flow.querySelector(".ask:not(.closed)")) this.beforeApproval = this.now?.what.textContent || "Working";
+    this.say(card);
+    this.setNow("Waiting for you");
+    const waiting = this.now?.what.textContent;
+    const resume = () => {
+      if (card.isConnected && this.now && this.now.what.textContent === waiting &&
+          !this.flow.querySelector(".ask:not(.closed)")) this.setNow(this.beforeApproval);
+    };
+    state.approvals.set(e.id, {conversation: state.conversation, card, row, resume, ...options});
+    if (!state.pending.has(e.id) && e.ts && Date.now() / 1000 - e.ts > 5) closeAsk(e.id, null);
+    else if (options.secret) card.querySelector("input")?.focus({preventScroll: true});
+    card.scrollIntoView({block: "nearest", behavior: gently()});
   }
 
   ask(e) {
@@ -575,19 +719,19 @@ class TaskView {
     const grave = e.risk === "high" && !act;
     if (grave) this.showWhole(card, String(e.summary || ""));
     else if (step) {
-      const more = el("div", "ask-step", step);
-      more.title = "Show all of it";
-      more.onclick = () => more.classList.toggle("open");
+      const more = el("button", "ask-step", step);
+      more.type = "button";
+      more.setAttribute("aria-expanded", "false");
+      more.title = "Show full details";
+      more.onclick = () => {
+        const expanded = more.classList.toggle("open");
+        more.setAttribute("aria-expanded", String(expanded));
+        more.title = expanded ? "Collapse details" : "Show full details";
+      };
       card.appendChild(more);
     }
-    const row = el("div", "row"), before = this.now?.what.textContent || "Working";
-    const decide = async (allow, scope = "once") => {
-      row.querySelectorAll("button").forEach((b) => b.disabled = true);
-      try { await api(`/api/approvals/${e.id}`, {method: "POST", body: JSON.stringify({allow, scope})}); }
-      catch (err) { row.querySelectorAll("button").forEach((b) => b.disabled = false); notice(err.message); return; }
-      closeAsk(e.id, allow);
-      this.setNow(before);            // no longer waiting for the owner
-    };
+    const row = el("div", "row");
+    const decide = (allow, scope = "once") => submitApproval(e.id, card, {allow, scope});
     if (mac) {
       // Their sign-in for the site may come along, the first time only, and only if they tick it.
       const signIn = e.detail?.sign_in && shellBrowser ? el("label", "ask-check") : null;
@@ -603,7 +747,7 @@ class TaskView {
           catch (err) { notice(err.message); }
         }
         await decide(true, scope);
-        if (shellBrowser) { showComputer(true); setView("browser"); }
+        if (shellBrowser) { setView("browser"); }
       };
       const once = el("button", "btn primary", "Allow once");
       once.onclick = () => yes("once");
@@ -616,24 +760,22 @@ class TaskView {
       // The page is in the browser on this Mac: the Browser tab is where the owner does it.
       const look = el("button", "btn primary", "Show");
       const done = el("button", "btn", "I'm done");
-      look.onclick = () => { showComputer(true); setView("browser"); look.remove(); done.classList.add("primary"); };
+      look.onclick = () => { setView("browser"); look.remove(); done.classList.add("primary"); };
       done.onclick = () => decide(true);
       const skip = el("button", "btn danger", "Skip");
       skip.onclick = () => decide(false);
       row.append(look, done, skip);
-      showComputer(true);
       setView("browser");
     } else if (handoff) {
       const take = el("button", "btn primary", "Take control");
       const done = el("button", "btn", "I'm done");
       const finish = () => { setControl(false); setExpanded(false); decide(true); };
       // One button leads: taking the screen first, handing it back after (always switching off Terminal).
-      take.onclick = () => { showComputer(true); setView("screen", false); setControl(true); setExpanded(true); take.remove(); done.classList.add("primary"); };
+      take.onclick = () => { setView("screen"); setControl(true); setExpanded(true); take.remove(); done.classList.add("primary"); };
       done.onclick = finish;
       const skip = el("button", "btn danger", "Skip");
       skip.onclick = () => decide(false);
       row.append(take, done, skip);
-      showComputer(true);
       $("turnText").textContent = turn;
       $("turnDone").onclick = finish;
       $("turn").hidden = false;
@@ -653,11 +795,7 @@ class TaskView {
       row.append(deny);
     }
     card.appendChild(row);
-    this.say(card);
-    this.setNow("Waiting for you");
-    state.approvals.set(e.id, {conversation: state.conversation, card, row, handoff});
-    if (!state.pending.has(e.id) && e.ts && Date.now() / 1000 - e.ts > 5) closeAsk(e.id, null);
-    card.scrollIntoView({block: "nearest", behavior: gently()});
+    this.showAsk(e, card, row, {handoff});
   }
 
   // A protected file's password, typed here and sent to the task alone (never to the model): the file's name, its
@@ -686,46 +824,32 @@ class TaskView {
     remember.title = "Keep it in your Keychain for this folder";
     const wrong = el("div", "ask-wrong", "That password didn't open it.");
     wrong.hidden = true;
+    wrong.setAttribute("role", "alert");
     form.append(field, wrong, remember);
-    const row = el("div", "row"), before = this.now?.what.textContent || "Working";
+    const row = el("div", "row");
     const open = el("button", "btn primary", "Open"), skip = el("button", "btn danger", "Skip");
     open.type = "submit";
     skip.type = "button";
     row.append(open, skip);
     form.appendChild(row);
     card.appendChild(form);
-    const busy = (on) => { field.disabled = open.disabled = skip.disabled = on; };
-    form.onsubmit = async (event) => {
+    form.onsubmit = (event) => {
       event.preventDefault();
       const password = field.value;
       if (!password) { field.focus(); return; }
       field.value = "";             // out of the page once read: the request carries it, nothing keeps it
       wrong.hidden = true;
-      busy(true);
-      try { await api(`/api/approvals/${e.id}`, {method: "POST", body: JSON.stringify({allow: true, password, remember: box.checked})}); }
-      catch (err) { busy(false); field.focus(); notice(err.message); return; }
-      this.setNow(before);
+      submitApproval(e.id, card, {allow: true, password, remember: box.checked});
     };
-    skip.onclick = async () => {
-      busy(true);
-      try { await api(`/api/approvals/${e.id}`, {method: "POST", body: JSON.stringify({allow: false})}); }
-      catch (err) { busy(false); notice(err.message); return; }
-      closeAsk(e.id, false);
-      this.setNow(before);
-    };
-    this.say(card);
-    this.setNow("Waiting for you");
+    skip.onclick = () => submitApproval(e.id, card, {allow: false});
     const again = () => {
-      if (card.classList.contains("closed")) return;      // a thread read again: it ended long ago
-      busy(false);
+      if (card.classList.contains("closed")) return;
+      const entry = state.approvals.get(e.id);
       wrong.hidden = false;
-      field.focus();
+      retryApproval(entry, field);
       this.setNow("Waiting for you");
     };
-    state.approvals.set(e.id, {conversation: state.conversation, card, row, handoff: false, secret: true, again});
-    if (!state.pending.has(e.id) && e.ts && Date.now() / 1000 - e.ts > 5) closeAsk(e.id, null);
-    else field.focus({preventScroll: true});
-    card.scrollIntoView({block: "nearest", behavior: gently()});
+    this.showAsk(e, card, row, {secret: true, again});
   }
 
   // What a message, a call or a setting change will be, in full: who it reaches on lines of their own, then
@@ -752,6 +876,35 @@ class TaskView {
     if (check) card.appendChild(el("div", "ask-caution", check[1]));
   }
 
+  // Model-written paths can have a guessed home directory. A document
+  // citation may use a different root only when the parent folder and
+  // filename identify one source read by this task. Never guess between
+  // matching records or turn an upload into a file on the Mac.
+  bindDocumentLinks(answer) {
+    if (!this.sources.size && !this.filesOnly) return;
+    const files = [...this.sources.values()].filter(s => s.path.startsWith("/"));
+    for (const link of answer.querySelectorAll("a.file-link[data-path]")) {
+      const path = link.dataset.path;
+      const exact = this.sources.get(path);
+      if (exact) {
+        if (exact.upload) link.replaceWith(document.createTextNode(link.textContent));
+        continue;
+      }
+      const parts = path.split("/");
+      const canMatch = parts.length >= 3 && !parts.includes("..") && !parts.includes(".");
+      const suffix = "/" + parts.slice(-2).join("/");
+      const matches = canMatch ? files.filter(s => s.path.endsWith(suffix)) : [];
+      if (matches.length === 1 && !matches[0].upload) {
+        const source = matches[0];
+        const verified = fileLink(encodeURI(source.path), link.textContent);
+        verified.setAttribute("aria-label", link.textContent + " — " + (source.label || parts.at(-1)));
+        link.replaceWith(verified);
+      } else if (matches.length || this.filesOnly) {
+        link.replaceWith(document.createTextNode(link.textContent));
+      }
+    }
+  }
+
   // An answer written at the time limit or the step budget while the task carries on: chat messages like the
   // answer, above the line that still says it is working. The final answer, whole, follows as the next ones.
   // whole: the answer to a message before the owner's follow-up, which the task takes next (not a "so far").
@@ -759,17 +912,19 @@ class TaskView {
     if (!text) return;
     const answer = el("div", "answer interim");
     for (const part of answered(text, [], picture)) answer.appendChild(part);
+    this.bindDocumentLinks(answer);
     if (!whole) answer.appendChild(el("div", "so-far muted small", "So far"));
     this.say(answer);
     this.interim = {answer, text};
   }
 
   finish(e) {
-    this.status = e.type;
+    this.partial = e.type === "done" && Boolean(e.incomplete);
+    this.status = this.partial ? "partial" : e.type;
     this.finished = e.ts;
-    // Answered: the plan is done, whether or not the model ticked its last step (often "present the answer").
-    if (e.type === "done" && this.planSteps?.some((s) => s.status !== "done"))
-      this.showPlan(this.planSteps.map((s) => ({...s, status: "done"})));
+    // Ending the run does not establish that the remaining steps succeeded.
+    if (this.planSteps.length && this.status !== "done")
+      this.showPlan(this.planSteps.map((s) => s.status === "doing" ? {...s, status: "pending"} : s));
     this.now?.row.remove();
     this.now = null;
     this.checkpoint?.remove();
@@ -777,15 +932,19 @@ class TaskView {
     // The answer is a few chat messages, not a document in a box.
     const answer = el("div", "answer" + (e.type === "failed" ? " failed" : ""));
     for (const part of answered(e.reply || "", this.shown, picture)) answer.appendChild(part);
+    this.bindDocumentLinks(answer);
     // Nothing was missing after the interim answer: it is the answer, not said twice.
     const same = e.type === "done" && this.interim && this.interim.text.trim() === String(e.reply || "").trim();
     if (same) this.interim.answer.querySelector(".so-far")?.remove();
     else { this.items?.remove(); this.flow.appendChild(answer); }
     this.answer = same ? this.interim.answer : answer;
+    if (e.type === "done" && !this.partial)
+      enhanceAnswer(this.answer, {id: this.id, conversation: state.conversation, placeBrowser});
     const elapsed = (this.finished || Date.now() / 1000) - this.started;
     const took = clock(elapsed);
-    const metaParts = [e.type === "cancelled" ? `Stopped after ${took}` : e.type === "failed" ? `Failed after ${took}` : `Done in ${took}`];
-    if (e.model) metaParts.push(modelName(e.model));
+    const metaParts = [this.partial ? `Partial result · ${took}` : e.type === "cancelled" ? `Stopped after ${took}` : e.type === "failed" ? `Failed after ${took}` : `Done in ${took}`];
+    if (this.filesOnly) metaParts.push("Files only");
+    if (this.depth) metaParts.push(this.depth === "quick" ? "Quick" : "Thorough");
     const stepCount = this.steps || e.steps;      // the same count as "Step N" while it ran and the side panel
     if (stepCount > 0) metaParts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
     if (e.slowed) metaParts.push("memory was tight");
@@ -843,14 +1002,50 @@ class TaskView {
       acts.appendChild(printBtn);
       tookRow.appendChild(acts);
     }
-    this.flow.appendChild(tookRow);
+    if (this.sources.size) {
+      const used = el("div", "read-sources");
+      const sources = [...this.sources.values()];
+      if (sources.length === 1) used.append(el("span", "muted small", "Document read"));
+      for (const source of sources) {
+        const {path, upload} = source;
+        const label = sourceLabel(source, sources);
+        const canOpen = !upload && path.startsWith("/");
+        const chip = el(canOpen ? "button" : "span", "source-chip", label);
+        chip.title = upload ? label : path;
+        if (canOpen) {
+          chip.type = "button";
+          chip.onclick = () => document.dispatchEvent(new CustomEvent("open-file", {detail: {path}}));
+        }
+        used.appendChild(chip);
+      }
+      if (sources.length > 1) {
+        const group = el("details", "source-list");
+        group.append(el("summary", "", `${sources.length} documents read`), used);
+        this.flow.appendChild(group);
+      } else this.flow.appendChild(used);
+    }
+    const details = el("details", "task-details");
+    details.append(el("summary", "", "Task details"));
+    const facts = new Set(this.access);
+    if (this.filesOnly) facts.add("Local model · File search and reading only");
+    if (this.depth) facts.add("Task depth · " + this.depth);
+    for (const file of this.threadFiles || []) facts.add(file.role + " · " + file.name);
+    for (const page of this.pages.values()) facts.add("Browser request · " + page.host);
+    for (const item of this.feed.filter((f) => f.name === "approval"))
+      facts.add("Approval · " + item.sub + " · " + (item.state === "ok" ? "Allowed" : item.state === "err" ? "Not allowed" : "Requested"));
+    if (e.model || this.destination) facts.add("Model · " + [e.model, this.destination].filter(Boolean).join(" · "));
+    for (const fact of facts) details.append(el("div", "", fact));
+    details.append(el("p", "muted small", "From the recorded task steps. This list may omit background network requests."));
+    this.flow.append(tookRow, details);
     // Local-first recovery when a run failed, stopped, or was incomplete (only under the latest answer).
     $("thread").querySelectorAll(".retry, .recovery-card").forEach((row) => row.remove());
     if ((e.incomplete || e.type === "failed" || e.type === "cancelled") && this.prompt) {
-      this.flow.appendChild(recoveryCard(this.prompt, e));
+      this.flow.appendChild(recoveryCard(this.prompt, {...e, files_only: this.filesOnly || e.files_only,
+        remote: this.destination || e.remote, depth: this.depth, files: this.originalFiles || []}));
     }
     state.running.delete(this.id);
-    for (const item of this.feed) if (item.state === "running") item.state = e.type === "done" ? "ok" : "err";
+    for (const item of this.feed) if (item.state === "running") item.state = "unknown";
+    if (commands.task === this.id && view === "terminal") drawCommands();
     refreshNow();
     scheduleDeck();
   }
@@ -858,10 +1053,12 @@ class TaskView {
   tick() {
     if (!this.now) return;
     const elapsed = Date.now() / 1000 - this.started;
-    this.now.time.textContent = (this.steps ? `Step ${this.steps} · ` : "") + clock(elapsed);
+    this.now.time.replaceChildren();
+    if (this.steps) this.now.time.append(el("span", "now-step", `Step ${this.steps} · `));
+    this.now.time.append(clock(elapsed));
     updateDeckClock(this, elapsed);
-    if (elapsed >= 180 && !this.checkpoint && !this.checkpointDismissed) {
-      this.showCheckpoint(`Still working in the background (${clock(elapsed)}${this.steps ? ` · ${this.steps} steps` : ""}).`);
+    if (elapsed >= 45 && !this.checkpoint && !this.checkpointDismissed) {
+      this.showCheckpoint("You can switch chats while I keep working on this.");
     }
   }
 }
@@ -878,35 +1075,69 @@ function routineLine(e) {
   return line;
 }
 
+function retryApproval(entry, target) {
+  entry.card.querySelectorAll(".row button, input").forEach(b => b.disabled = false);
+  entry.sending = false;
+  if (entry.hadFocus && document.activeElement === document.body) target?.focus();
+  entry.hadFocus = false;
+}
+
+async function submitApproval(id, card, answer) {
+  const entry = state.approvals.get(id);
+  if (!entry || entry.card !== card || entry.sending || card.classList.contains("closed")) return;
+  const target = document.activeElement;
+  entry.hadFocus = card.contains(target);
+  entry.sending = true;
+  card.querySelectorAll(".row button, input").forEach(b => b.disabled = true);
+  try {
+    await api(`/api/approvals/${id}`, {method: "POST", body: JSON.stringify(answer)});
+  } catch (err) {
+    // Another window may already have answered. A 404 can also mean a
+    // password is being tried, so reconcile before offering another attempt.
+    if (err.status === 404) await pollApprovals();
+    if (state.approvals.get(id) !== entry || card.classList.contains("closed")) return;
+    retryApproval(entry, target);
+    notice(err.message);
+    return;
+  }
+  // A submitted password still needs to be tried. The decision or retry
+  // event can arrive before this request returns.
+  if (!entry.secret || !answer.allow) closeAsk(id, answer.allow);
+}
+
 function closeAsk(id, allowed) {
   const entry = state.approvals.get(id);
   state.pending.delete(id);
   if ($("turn").dataset.ask === id) $("turn").hidden = true;
-  // A thread read again closes an old card as "Answered" before its decision is replayed; the decision, when it
-  // comes, says how it ended ("Not answered in time" read as "Answered" after a reload).
+  // A later, authoritative event can refine the result inferred from polling.
   if (!entry || (entry.card.classList.contains("closed") && (allowed === null || entry.final))) return;
+  const {card, row, handoff, secret} = entry;
+  const moveFocus = (card.contains(document.activeElement) && !document.activeElement.matches(".ask-step")) ||
+    (entry.hadFocus && document.activeElement === document.body);
   entry.final = allowed !== null;
-  entry.card.classList.add("closed");
-  if (entry.secret) {             // a password card: its field goes with it
-    entry.card.querySelector("form")?.replaceWith(entry.row);
-    entry.row.replaceChildren(el("span", "muted small", allowed === "late" ? "Not answered in time" : allowed === null ? "Answered" :
-                                                        allowed === "failed" ? "Didn't open" : allowed ? "Opened" : "Skipped"));
-    return;
+  entry.hadFocus = false;
+  card.classList.add("closed");
+  card.querySelector(".ask-title").textContent = secret ? "File access" : handoff ? "Computer control" : "Approval";
+  if (secret) card.querySelector("form")?.replaceWith(row);
+  card.querySelector(".ask-check")?.remove();
+  if (handoff && control && card.isConnected) setControl(false);
+  let outcome = row.querySelector("[role=status]");
+  if (!outcome) {
+    outcome = el("span", "muted small");
+    outcome.tabIndex = -1;
+    outcome.setAttribute("role", "status");
+    row.replaceChildren(outcome);
   }
-  // A turn on the computer that ended (the page moved on, or Skip): the screen goes back to the task.
-  if (entry.handoff && control) setControl(false);
-  entry.row.replaceChildren(el("span", "muted small", allowed === "late" ? "Not answered in time" : allowed === null ? "Answered" :
-                                                      entry.handoff ? (allowed ? "Done" : "Skipped") : allowed ? "Allowed" : "Declined"));
+  outcome.textContent = allowed === "late" ? "Not answered in time" : allowed === null ? "No longer pending" :
+    allowed === "failed" ? "Didn’t open" : secret ? (allowed ? "Opened" : "Skipped") :
+    handoff ? (allowed ? "Done" : "Skipped") : allowed ? "Allowed" : "Declined";
+  entry.resume?.();
+  // A late decision only needs the outcome, not the task or password form.
+  entry.resume = entry.again = null;
+  if (moveFocus && card.isConnected) outcome.focus();
 }
 
 // ---- conversations ----------------------------------------------------------
-
-// The search box finds files in the shared folders too, in a Files group under the tasks it matches. The group
-// is one node that stays where it is while the task list is redrawn around it, so a refresh neither asks again
-// nor flickers, and a row being clicked or focused is not swapped out underneath.
-const filesGroup = el("div", "conv-files");
-filesGroup.setAttribute("role", "group");
-filesGroup.setAttribute("aria-label", "Files");
 
 // Not api(): with no file index the daemon answers 503, which api() takes for the daemon being away.
 async function askQuietly(path, signal) {
@@ -915,40 +1146,51 @@ async function askQuietly(path, signal) {
   return response.json();
 }
 
-function fileRow(label, sub, tip, open) {
-  const wrap = el("div", "conv-row");
-  const button = el("button", "conv conv-file");
-  button.type = "button";
-  button.title = tip;
-  const t = el("div", "t");
-  t.append(el("span", "label", label));
-  button.append(t);
-  if (sub) button.append(el("div", "w", sub));
-  button.onclick = open;
-  wrap.appendChild(button);
-  return wrap;
+// Electron does not implement window.prompt. Use a native modal with safe initial focus.
+function editConversation(id, title, deleting) {
+  const dialog = $("editConversation"), field = $("editTitle"), submit = $("editConfirm");
+  const cancel = $("editCancel"), error = $("editError");
+  $("editHeading").textContent = deleting ? "Delete task?" : "Rename task";
+  $("editDescription").textContent = deleting
+    ? "“" + title + "” and its messages, screenshots and unique attachments will be deleted. You can’t undo this."
+    : "Give this task a name you can find later.";
+  field.hidden = field.disabled = deleting;
+  field.value = title;
+  error.textContent = "";
+  submit.textContent = deleting ? "Delete task" : "Save";
+  submit.className = deleting ? "btn danger" : "btn primary";
+  submit.disabled = cancel.disabled = false;
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = (event) => { if (cancel.disabled) event.preventDefault(); };
+  dialog.onclose = () => { if (!dialog.open) { field.value = ""; placeBrowser(); } };
+  dialog.querySelector("form").onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const next = field.value.trim();
+    if (!deleting && !next) { error.textContent = "Enter a name."; field.focus(); return; }
+    cancel.disabled = submit.disabled = true;
+    try {
+      await api("/api/conversations/" + encodeURIComponent(id), deleting ? {method: "DELETE"} :
+        {method: "PATCH", body: JSON.stringify({title: next})});
+      if (deleting) {
+        if (id === state.conversation) openConversation(null);
+        discardDraft(id);
+      } else if (state.conversation === id) $("title").textContent = trunc(next, 90);
+      dialog.close();
+      loadConversations();
+    } catch (err) {
+      error.textContent = deleting ? "Couldn’t delete this task. Check that it has stopped and try again." : err.message;
+      cancel.disabled = submit.disabled = false;
+    }
+  };
+  dialog.showModal();
+  placeBrowser();
+  if (deleting) cancel.focus();
+  else { field.focus(); field.select(); }
 }
-
-function drawFileMatches(found) {
-  if (found.phase === "off") { filesGroup.remove(); filesGroup.replaceChildren(); return; }
-  const rows = [el("div", "conv-group", "Files")];
-  if (found.phase === "unshared")
-    rows.push(fileRow("Share a folder to search files", "", "Open Files in Settings", () => settingsUI.open("files")));
-  else if (found.phase === "waiting") rows.push(el("div", "conv-note", "Searching files…"));
-  else if (!found.items.length) rows.push(el("div", "conv-note", "No files match"));
-  // A match opens the way a file an answer links to does (the "open-file" handler below): on this computer.
-  else for (const f of found.items)
-    rows.push(fileRow(f.name, f.sub, f.tip, () => document.dispatchEvent(new CustomEvent("open-file", {detail: {path: f.path}}))));
-  filesGroup.replaceChildren(...rows);
-  const nav = $("conversations");
-  if (nav && filesGroup.parentNode !== nav) nav.appendChild(filesGroup);
-}
-
-const fileFinder = fileSearch({get: askQuietly, changed: drawFileMatches});
 
 let convCache = [];
 function drawConversations(list) {
-  const q = ($("convSearch")?.value || "").trim().toLowerCase();
   const box = $("conversations");
   const nav = document.createDocumentFragment();
   let group = "";
@@ -956,7 +1198,6 @@ function drawConversations(list) {
     // The check's own tasks are on the Check screen; here only the one running now, or the one being read.
     if (c.conversation.startsWith("app:check-") && c.status !== "running" && c.conversation !== state.conversation) continue;
     const title = c.title || "Attached files";
-    if (q && !title.toLowerCase().includes(q) && !String(c.prompt || "").toLowerCase().includes(q)) continue;
     const wrap = el("div", "conv-row");
     const button = el("button", "conv" + (c.conversation === state.conversation ? " on" : ""));
     const t = el("div", "t");
@@ -971,7 +1212,17 @@ function drawConversations(list) {
     button.title = (status === "running" ? "Working… " : status === "waiting" ? "Needs you. " : status === "queued" ? "Queued. " :
                     status === "failed" ? "Failed. " : "") + (c.prompt || title);
     button.append(t);
-    if (status === "waiting") button.append(el("div", "s", "Needs you"));
+    const saved = drafts.get(c.conversation);
+    const notes = [];
+    if (status === "waiting") notes.push("Needs you");
+    if (c.incomplete) notes.push("Partial result");
+    if ((saved?.text || saved?.files.length || saved?.dictating) && c.conversation !== state.conversation)
+      notes.push("Draft");
+    if (notes.length) {
+      const summary = el("div", notes[0] === "Draft" ? "s draft-label" : "s", notes.join(" · "));
+      summary.title = summary.textContent;
+      button.append(summary);
+    }
     button.onclick = () => openConversation(c.conversation, title);
     wrap.appendChild(button);
     if (!["running", "queued"].includes(c.status)) {
@@ -979,31 +1230,17 @@ function drawConversations(list) {
       const ren = el("button", "conv-act");
       ren.type = "button"; ren.title = "Rename"; ren.setAttribute("aria-label", "Rename task");
       ren.appendChild(icon("M4 20h4l10.5-10.5a2 2 0 0 0-4-4L4 16v4z"));
-      ren.onclick = async (ev) => {
-        ev.stopPropagation();
-        const next = prompt("Rename task:", title);
-        if (!next || !next.trim()) return;
-        await api(`/api/conversations/${encodeURIComponent(c.conversation)}`, {method: "PATCH", body: JSON.stringify({title: next.trim()})})
-          .catch((e) => notice(e.message));
-        loadConversations();
-      };
+      ren.onclick = () => editConversation(c.conversation, title, false);
       const del = el("button", "conv-act danger");
       del.type = "button"; del.title = "Delete"; del.setAttribute("aria-label", "Delete task");
       del.appendChild(icon("M6 6l12 12 M18 6L6 18"));
-      del.onclick = async (ev) => {
-        ev.stopPropagation();
-        await api(`/api/conversations/${encodeURIComponent(c.conversation)}`, {method: "DELETE"}).catch((e) => notice(e.message));
-        if (state.conversation === c.conversation) openConversation(null);
-        else loadConversations();
-      };
+      del.onclick = () => editConversation(c.conversation, title, true);
       acts.append(ren, del);
       wrap.appendChild(acts);
     }
     nav.appendChild(wrap);
   }
-  for (const node of [...box.childNodes]) if (node !== filesGroup) node.remove();
-  box.insertBefore(nav, filesGroup.parentNode === box ? filesGroup : null);
-  fileFinder.update($("convSearch")?.value || "");
+  box.replaceChildren(nav);
 }
 
 function updateApprovalBar(list) {
@@ -1035,10 +1272,6 @@ async function loadConversations() {
   drawConversations(list);
   scheduleDeck();
 }
-$("convSearch")?.addEventListener("input", () => drawConversations(convCache));
-// Escape or the clear button in a search box: some engines say so only with "search".
-$("convSearch")?.addEventListener("search", () => drawConversations(convCache));
-
 function refreshThreadFiles() {
   const btn = $("threadFilesBtn"), pop = $("threadFilesPop");
   if (!btn || !pop) return;
@@ -1049,7 +1282,8 @@ function refreshThreadFiles() {
   btn.textContent = `Files (${all.length})`;
   pop.replaceChildren(...all.map((f) => {
     const a = el("a", "", f.name);
-    a.href = f.url; a.target = "_blank"; a.rel = "noopener";
+    a.href = fileURL(f);
+    a.onclick = (event) => { event.preventDefault(); previewFile(f, placeBrowser); };
     return a;
   }));
 }
@@ -1061,39 +1295,37 @@ function updateScreenScope(focusInfo) {
   const openRunning = [...state.running.values()].some((r) => r.conversation === state.conversation);
   let lastShot = null;
   for (const v of state.views.values()) if (v.lastShot) lastShot = v.lastShot;
-  if (openRunning || !state.conversation || focusInfo?.shown) {
-    fb.hidden = true; fb.replaceChildren();
-    ctx.hidden = true; ctx.replaceChildren();
-    const host = focusInfo?.current_url ? focusInfo.current_url.replace(/^https?:\/\//, "").split("/")[0] : "";
-    if ($("viewScreenLabel")) $("viewScreenLabel").textContent = host || "Screen";
-    if ($("addressText")) $("addressText").textContent = focusInfo?.current_url
-      ? trunc(focusInfo.current_url.replace(/^https?:\/\//, ""), 44) : "Assistant's computer";
-    if ($("addressAction")) $("addressAction").hidden = true;
-    return;
-  }
-  if (lastShot) {
-    const img = el("img");
-    img.src = picture(lastShot.name);
-    img.alt = "Last page from this task";
-    fb.replaceChildren(img);
-    fb.hidden = false;
-    ctx.hidden = true; ctx.replaceChildren();
-    const shotHost = lastShot.url ? lastShot.url.replace(/^https?:\/\//, "").split("/")[0] : "";
-    if ($("viewScreenLabel")) $("viewScreenLabel").textContent = shotHost || "Screen";
-    if ($("addressText")) $("addressText").textContent = shotHost ? `${shotHost} · last page` : "Last page from this task";
-    if ($("addressAction")) {
-      $("addressAction").textContent = "Live";
-      $("addressAction").hidden = false;
-      $("addressAction").onclick = () => { fb.hidden = true; $("addressAction").hidden = true; $("addressText").textContent = "Assistant's computer"; };
+  // A saved page is available on request. Never cover a live desktop with an old image
+  // or let a click on a still frame reach the VM.
+  const action = $("addressAction"), address = $("addressText");
+  const current = focusInfo?.current_url?.replace(/^https?:\/\//, "") || "";
+  ctx.hidden = true;
+  ctx.replaceChildren();
+  const canReplay = lastShot && !openRunning && state.conversation && !focusInfo?.shown;
+  function display(saved) {
+    fb.hidden = !saved;
+    fb.replaceChildren();
+    $("viewScreenLabel").textContent = "Sandbox";
+    address.textContent = current ? trunc(current, 44) : "Assistant's computer";
+    action.hidden = !canReplay;
+    action.textContent = "Last page";
+    action.setAttribute("aria-pressed", String(saved));
+    if (saved) {
+      if (control) setControl(false);
+      const img = el("img");
+      img.src = picture(lastShot.name);
+      img.alt = "Last page from this task";
+      img.onerror = () => {
+        if (fb.contains(img)) { display(false); action.hidden = true; notice("This saved page is unavailable."); }
+      };
+      fb.appendChild(img);
+      address.textContent = "Saved page";
+      action.textContent = "Back to sandbox";
     }
-  } else {
-    fb.hidden = true; fb.replaceChildren();
-    ctx.hidden = true; ctx.replaceChildren();
-    if ($("viewScreenLabel")) $("viewScreenLabel").textContent = "Screen";
-    if ($("addressText")) $("addressText").textContent = focusInfo?.current_url
-      ? trunc(focusInfo.current_url.replace(/^https?:\/\//, ""), 38) : "Assistant's computer";
-    if ($("addressAction")) $("addressAction").hidden = true;
+    $("control").hidden = saved || view !== "screen" || !rfb?.connected;
   }
+  display(false);
+  action.onclick = canReplay ? () => display(fb.hidden) : null;
 }
 
 // Threads are grouped the way a person thinks of them: today, yesterday, this week, then by month.
@@ -1116,12 +1348,23 @@ async function openConversation(id, title, again) {
   }
   const kept = again ? $("thread").scrollTop : null;
   $("composer").hidden = false;
+  switchDraft(id);
   state.conversation = id;
+  drawConversations(convCache);
+  if (compactLayout.matches) showSidebar(false);
+  if (!again && !control && view !== "screen" && !$("shell").classList.contains("expanded")) setView("screen");
   showTraceButton();
   window.coderunnerShell?.threadOpen?.(id || "");       // the desktop app does not tell the owner about this one
   // The task being read comes to the front on the assistant's computer and goes first at the model.
   const focusPromise = api("/api/focus", {method: "POST", body: JSON.stringify({conversation: id || ""})}).catch(() => null);
   state.views.clear();
+  state.nowText = "";
+  commands.rows = [];
+  commands.task = "";
+  commands.interactive = false;
+  $("commandLog").replaceChildren();
+  if (view === "terminal") drawCommands();
+  refreshNow();
   codeReset(id);
   refreshThreadFiles();
   $("thread").replaceChildren();
@@ -1134,16 +1377,26 @@ async function openConversation(id, title, again) {
   catch (err) { if (state.loading === loading) state.loading = null; notice(err.message); return; }
   if (state.loading !== loading) return;      // another thread was opened meanwhile
   state.loading = null;
-  if (kept !== null) setTimeout(() => { $("thread").scrollTop = kept; }, 0);
   for (const task of data.tasks) state.views.set(task.id, new TaskView(task));
   for (const e of data.events) state.views.get(e.task)?.apply(e);
+  const latest = [...state.views.values()].at(-1);
+  if (latest?.filesOnly && currentDraft.filesOnly == null) currentDraft.filesOnly = true;
+  refreshNow();
   const read = Math.max(0, ...data.events.map((e) => e.seq || 0));
   for (const e of loading.events) if ((e.seq || 0) > read) showEvent(e);
   refreshThreadFiles();
-  updateScreenScope(await focusPromise);
+  const focus = await focusPromise;
+  if (state.conversation !== id) return;
+  updateScreenScope(focus);
+  if (!again && !control && !$("shell").classList.contains("expanded")) {
+    const current = [...state.views.values()].reverse().find(task => state.running.has(task.id));
+    const step = current?.feed.findLast(entry => entry.state === "running");
+    if (step) followTo(step.name, current.id);
+  }
   loadConversations();
   scheduleDeck();
-  scrollDown();
+  if (kept !== null) $("thread").scrollTop = kept;
+  else showLatestReply([...state.views.values()].at(-1)?.answer);
 }
 
 // ---- test this Mac: one of each kind of task, done here and checked ----------------------------------------
@@ -1155,6 +1408,7 @@ const CHECK_MARKS = {passed: "✓", failed: "✕", blocked: "!", needs_you: "→
 
 async function showCheck() {
   if (state.setup) return;
+  switchDraft("check");
   state.conversation = "check";             // not a conversation: no task's events belong to it
   showTraceButton();
   state.loading = null;
@@ -1172,14 +1426,18 @@ async function showCheck() {
   const draw = (data) => {
     const running = data.state === "running" && (data.suite || "check") === "check";
     const other = data.state === "running" && !running;
-    let result = data.suite === "real" ? data.check : data.result || data.check;
-    // A result about another model, or one that took in the long tasks, says nothing about this Mac today.
-    if (result && (result.model !== state.model || result.tasks?.some((t) => (data.names.find((n) => n.name === t.name) || {}).long)))
-      result = null;
+    let result = (data.suite || "check") === "check" ? data.result || data.check : data.check;
     const quick = data.names.filter((n) => !n.long);
-    const rows = running ? data.tasks : result ? result.tasks : [];
-    const failing = result ? result.tasks.filter((t) => !["passed", "skipped", "invalid"].includes(t.state)) : [];
-    const head = running ? "Testing…" : !result ? `Test ${thisMachine()}` : failing.length ? `${failing.length} ${failing.length === 1 ? "thing needs" : "things need"} attention` : "Everything works";
+    // Only compare like-for-like quick checks. The daemon strips the local model prefix.
+    if (result && (result.model !== state.model && result.model !== (state.model || "").replace(/^coderunner-/, "") ||
+        !Array.isArray(result.tasks) || result.tasks.some(t => !quick.some(n => n.name === t.name)))) result = null;
+    const rows = running ? data.tasks : (result?.tasks || []).map(task =>
+      task.state === "passed" && task.state_final && task.state_final !== "passed"
+        ? {...task, state: task.state_final, why: task.why_final, seconds: task.seconds_final} : task);
+    const passed = quick.filter(n => rows.filter(t => t.name === n.name).length === 1 &&
+      rows.some(t => t.name === n.name && t.state === "passed")).length;
+    const head = running ? "Testing…" : !result ? `Test ${thisMachine()}` :
+      result.error ? "Test interrupted" : `${passed} of ${quick.length} checks passed`;
     box.replaceChildren(el("h1", "", head));
     if (!running && !result)
       box.appendChild(el("p", "muted", `Does one of each kind of task here (${quick.length} in all) and checks the answers. About two minutes.`));
@@ -1261,7 +1519,15 @@ window.coderunnerShell?.onDeveloperMode?.((on) => setDeveloper(on));
 window.coderunnerShell?.developerMode?.().then(setDeveloper, () => {});
 
 
-function scrollDown() { const t = $("thread"); t.scrollTop = t.scrollHeight; }
+// Keep the first line of a long reply visible, including when its sources
+// and actions would otherwise push the answer above a short window.
+function showLatestReply(answer) {
+  const thread = $("thread");
+  const start = answer?.isConnected && answer.offsetHeight
+    ? thread.scrollTop + answer.getBoundingClientRect().top - thread.getBoundingClientRect().top - 16
+    : thread.scrollHeight;
+  thread.scrollTop = Math.min(start, thread.scrollHeight - thread.clientHeight);
+}
 
 // ---- live events ---------------------------------------------------------------
 
@@ -1276,10 +1542,7 @@ function showEvent(e) {
   view?.apply(e);
   // The reader at the end follows what arrives. An answer longer than the window is shown from its first
   // line, not its last: they were waiting to read it.
-  const answer = ["done", "failed"].includes(e.type) ? view?.answer : null, thread = $("thread");
-  if (nearBottom && answer && answer.offsetHeight > thread.clientHeight - 90)
-    thread.scrollTop += answer.getBoundingClientRect().top - thread.getBoundingClientRect().top - 14;
-  else if (nearBottom) scrollDown();
+  if (nearBottom) showLatestReply(["done", "failed"].includes(e.type) ? view?.answer : null);
 }
 
 // A file an answer links to: opened on this computer by the assistant (only from the shared folders).
@@ -1296,18 +1559,12 @@ function listen() {
     const e = JSON.parse(message.data);
     state.lastSeq = Math.max(state.lastSeq, e.seq || 0);
     if (e.type === "started") state.running.set(e.task, {conversation: e.conversation, label: "", title: e.prompt || ""});
-    if (e.type === "tool" && e.name && !["plan_update", "tell_owner", "show_items"].includes(e.name)) {
-      const s = toolSurface(e.name);
-      if (s) state.activeSurface = s;
-    }
-    if (e.type === "tool_done" && state.running.size) state.activeSurface = "thinking";
     // Another thread's status line is kept, so the panel can say what that task is doing rather than only that it is.
     if ((e.type === "note" || e.type === "paused") && state.running.has(e.task))
       state.running.get(e.task).label = trunc(String(e.text || "").split(/(?<=[.!?])\s/)[0], 90);
     if (e.type === "resumed" && state.running.has(e.task)) state.running.get(e.task).label = "";
     if (["done", "failed", "cancelled"].includes(e.type)) {
       state.running.delete(e.task);
-      if (!state.running.size) state.activeSurface = "";
     }
     talkSees(e);
     if (e.type === "voice_utterance" && e.utterance) {
@@ -1320,7 +1577,9 @@ function listen() {
     }
     if (["started", "done", "failed", "cancelled"].includes(e.type) ||
         (e.type === "activity" && ["approval.requested", "approval.decided"].includes(e.event))) {
-      if (e.type !== "started" && e.conversation !== state.conversation) notify("Task finished", trunc(e.reply, 120));
+      if (["done", "failed", "cancelled"].includes(e.type) && e.conversation !== state.conversation)
+        notify(e.type === "failed" ? "Task failed" : e.type === "cancelled" ? "Task stopped" :
+          e.incomplete ? "Partial result" : "Task finished", trunc(e.reply || "", 120));
       loadConversations();
     }
     if (e.type === "title") {             // a thread got its short name: the list, and the header when it is open
@@ -1364,83 +1623,158 @@ const MAX_ATTACHED = 8;
 const sizeText = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e5 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(Math.round(n / 1000), 1)} KB`;
 const mediaKind = (type) => /^image\/(?!svg)/.test(type) ? "image" : /^video\//.test(type) ? "video" : /^audio\//.test(type) ? "audio" : "file";
 
-// A picture at full size over the app; a click or Escape puts it away.
-function lightbox(src, alt) {
-  const box = el("div", "lightbox"), image = el("img");
-  box.setAttribute("role", "dialog"); box.setAttribute("aria-label", alt || "Picture"); box.title = "Click or press Escape to close";
-  image.src = src; image.alt = alt || "";
-  box.appendChild(image);
-  const close = () => { box.remove(); document.removeEventListener("keydown", onKey, true); };
-  const onKey = (event) => { if (event.key === "Escape") { event.stopPropagation(); close(); } };
-  box.onclick = close;
-  document.addEventListener("keydown", onKey, true);
-  document.body.appendChild(box);
+function pdfThumbnail(tile, file) {
+  const url = fileURL(file);
+  if (!url || !/\.pdf$/i.test(file.name) || file.size > (8 << 20)) return;
+  const page = el("img", "att-page");
+  page.loading = "lazy";
+  page.alt = "";
+  page.onerror = () => page.remove();
+  page.src = url + "?page=1&thumbnail=1";
+  tile.prepend(page);
 }
 
-// A file by its name and size, for what cannot be shown as itself.
-function fileCard(name, size, href) {
-  const card = el(href ? "a" : "div", "att-file"), words = el("span", "att-words");
-  words.append(el("span", "att-name", name), el("span", "att-size", sizeText(size)));
-  card.append(icon(FILE_ICON), words);
-  card.title = name;
-  if (href) { card.href = href; card.download = name; }
-  return card;
-}
-
-// One attached file in a task's thread: {name, kind, size, url, inline}.
-function attachedFile(file) {
-  if (file.kind === "image" && file.inline) {
-    const image = el("img", "att-image");
-    image.src = file.url; image.alt = file.name; image.title = file.name; image.loading = "lazy";
-    image.onclick = () => lightbox(file.url, file.name);
-    image.onerror = () => image.replaceWith(fileCard(file.name, file.size));
-    return image;
+// One keyboard-accessible target per file. The composer's remove button stays outside it.
+function attachedFile(file, group) {
+  const tile = el("button", "att-tile");
+  tile.type = "button";
+  tile.title = file.name;
+  tile.setAttribute("aria-label", "Preview " + file.name);
+  tile.onclick = () => previewFile(file, placeBrowser, group);
+  const label = () => {
+    const words = el("span", "att-words");
+    const ext = file.name.match(/\.([a-z0-9]{1,6})$/i)?.[1]?.toUpperCase();
+    const detail = [ext, Number.isFinite(file.size) && sizeText(file.size)].filter(Boolean);
+    words.append(el("span", "att-name", file.name), el("span", "att-size", detail.join(" · ")));
+    tile.replaceChildren(icon(FILE_ICON), words);
+    tile.classList.remove("att-media");
+    tile.classList.add("att-file");
+  };
+  const url = file.local ? file.thumbnail : fileURL(file);
+  if (url && file.inline && ["image", "video"].includes(file.kind)) {
+    const video = file.kind === "video", media = el(video ? "video" : "img");
+    if (video) { media.muted = true; media.preload = "metadata"; }
+    else { media.alt = file.name; media.loading = "lazy"; }
+    media.onerror = label;
+    media.src = url + (video ? "#t=0.1" : "");
+    tile.classList.add("att-media");
+    tile.appendChild(media);
+    if (video) tile.appendChild(el("span", "wait-play"));
+  } else {
+    label();
+    pdfThumbnail(tile, file);
   }
-  if (file.kind === "video" && file.inline) {
-    const video = el("video", "att-video");
-    video.src = `${file.url}#t=0.1`; video.controls = true; video.preload = "metadata"; video.title = file.name;
-    video.onerror = () => video.replaceWith(fileCard(file.name, file.size, file.url));   // a format this browser cannot play
-    return video;
-  }
-  if (file.kind === "audio" && file.inline) {
-    const box = el("div", "att-audio"), audio = el("audio");
-    audio.src = file.url; audio.controls = true; audio.preload = "metadata";
-    box.append(el("span", "att-name", file.name), audio);
-    return box;
-  }
-  return fileCard(file.name, file.size, file.url);
+  return tile;
 }
 
 // What is waiting in the composer: each file is sent to the daemon as soon as it is chosen, and shown small
 // with how far it has got. {file, id, tile, request, failed}
-const waiting = [];
+// Keep drafts in this window only. Upload callbacks and send receipts belong to the draft
+// that started them, even after the owner has switched to a different conversation.
+const drafts = new Map();
+const newDraft = () => ({text: "", depth: "auto", filesOnly: null, files: [], sending: false});
+let currentDraft = newDraft();
+let waiting = currentDraft.files;
 
-function refreshComposer() {
-  $("attachments").hidden = !waiting.length;
-  $("send").disabled = waiting.some((item) => !item.id && !item.failed);
+function usingLocalModel() {
+  return state.status && destination(state.status).kind === "local";
 }
 
-function dropWaiting(item) {
-  item.request?.abort();
-  if (item.preview) URL.revokeObjectURL(item.preview);
-  item.tile.remove();
-  waiting.splice(waiting.indexOf(item), 1);
+function syncFileMode() {
+  const control = $("filesOnly");
+  const active = Boolean(currentDraft.filesOnly);
+  const eligible = usingLocalModel();
+  const blocked = active && !eligible;
+  $("send").disabled = blocked || currentDraft.sending || waiting.some((item) => !item.id || item.failed);
+  control.hidden = !active && !eligible;
+  control.setAttribute("aria-pressed", String(active));
+  control.disabled = state.steering || currentDraft.sending;
+  $("talkBtn").disabled = active || $("input").readOnly;
+  if ($("talkBtn").disabled && talk.open) closeTalk();
+  const note = $("fileModeNote");
+  note.hidden = !active;
+  note.classList.toggle("blocked", blocked);
+  if (blocked) $("dataDestination").setAttribute("aria-describedby", note.id);
+  else $("dataDestination").removeAttribute("aria-describedby");
+  const message = eligible
+    ? "Only shared files on this computer will be searched and read. No web browsing or changes."
+    : "Files only keeps this draft on your computer. Switch back to local processing in Settings to send it.";
+  if (note.textContent !== message) note.textContent = message;
+}
+
+$("filesOnly").onclick = () => {
+  currentDraft.filesOnly = !currentDraft.filesOnly;
+  syncFileMode();
+  $("input").focus();
+};
+
+function preferFileMode() {
+  if (currentDraft.filesOnly == null && !$("input").value.trim() && !state.steering && usingLocalModel()) {
+    currentDraft.filesOnly = true;
+    syncFileMode();
+  }
+}
+
+function switchDraft(id) {
+  if (id === state.conversation) return;
+  if (!$("bMenu").hidden) closeBrowserMenu();
+  if (talk.pending) cancelTalkTurn();
+  if (dictation.recorder) stopDictation(true);
+  const input = $("input");
+  currentDraft.text = input.value;
+  if (currentDraft.text || waiting.length || currentDraft.sending || currentDraft.dictating ||
+      currentDraft.depth !== "auto" || currentDraft.filesOnly === true) drafts.set(state.conversation, currentDraft);
+  else drafts.delete(state.conversation);
+  currentDraft = drafts.get(id) || newDraft();
+  drafts.delete(id);
+  waiting = currentDraft.files;
+  input.value = currentDraft.text;
+  $("attachments").replaceChildren(...waiting.map((item) => item.tile));
   refreshComposer();
 }
 
+function discardDraft(id) {
+  const draft = drafts.get(id);
+  if (!draft) return;
+  for (const item of [...draft.files]) dropWaiting(item, draft);
+  drafts.delete(id);
+}
+
+function refreshComposer() {
+  $("attachments").hidden = !waiting.length;
+  syncFileMode();
+  grow();
+}
+
+function flagMissing(item) {
+  item.failed = "File unavailable";
+  item.tile.classList.add("failed");
+  item.tile.title = item.file.name + " · Remove this file or attach a new copy";
+  const label = item.tile.querySelector(".att-size");
+  if (label) label.textContent = item.failed;
+}
+
+function dropWaiting(item, draft = currentDraft) {
+  const index = draft.files.indexOf(item);
+  if (index < 0) return;
+  item.request?.abort();
+  if (item.preview) URL.revokeObjectURL(item.preview);
+  item.tile.remove();
+  draft.files.splice(index, 1);
+  if (currentDraft === draft) refreshComposer();
+}
+
 function attach(files) {
+  const draft = currentDraft;
   for (const file of files) {
     if (waiting.length >= MAX_ATTACHED) { notice(`At most ${MAX_ATTACHED} files to a message.`); break; }
     const kind = mediaKind(file.type), name = file.name || `pasted.${(file.type.split("/")[1] || "bin").replace(/\W.*/, "")}`;
     const item = {file, id: "", failed: "", preview: kind === "image" || kind === "video" ? URL.createObjectURL(file) : ""};
     const tile = item.tile = el("div", "wait " + kind), remove = el("button", "wait-remove", "×"), bar = el("span", "wait-bar");
     remove.type = "button"; remove.title = "Remove"; remove.setAttribute("aria-label", `Remove ${name}`);
-    remove.onclick = () => dropWaiting(item);
-    if (kind === "image") { const image = el("img"); image.src = item.preview; image.alt = name; tile.appendChild(image); }
-    else if (kind === "video") {
-      const video = el("video"); video.src = `${item.preview}#t=0.1`; video.muted = true; video.preload = "metadata";
-      tile.append(video, el("span", "wait-play"));
-    } else tile.appendChild(fileCard(name, file.size));
+    remove.onclick = () => dropWaiting(item, draft);
+    const staged = {name, size: file.size, kind, inline: true, local: file, thumbnail: item.preview};
+    tile.appendChild(attachedFile(staged));
     tile.title = `${name} · ${sizeText(file.size)}`;
     tile.append(bar, remove);
     $("attachments").appendChild(tile);
@@ -1453,14 +1787,17 @@ function attach(files) {
     request.upload.onprogress = (event) => { if (event.lengthComputable) bar.style.width = `${event.loaded / event.total * 100}%`; };
     // A file that was not kept says so in words, not only in the colour of its tile.
     const fail = (why) => {
+      if (!draft.files.includes(item)) return;
       item.failed = why; tile.classList.add("failed"); tile.title = `${name}: ${why}`; refreshComposer();
-      notice(`${name} was not attached. ${why}`);
+      if (draft === currentDraft) notice(`${name} was not attached. ${why}`);
     };
     request.onload = () => {
       let data = {};
       try { data = JSON.parse(request.responseText); } catch { /* not ours */ }
       if (request.status >= 300 || !data.id) return fail(data.error || "It was not kept.");
       item.id = data.id;
+      staged.id = data.id;
+      pdfThumbnail(tile.querySelector(".att-tile"), staged);
       tile.classList.add("kept");
       refreshComposer();
     };
@@ -1497,30 +1834,57 @@ window.addEventListener("drop", (event) => {
 const emptyState = $("empty");
 $("composer").onsubmit = async (event) => {
   event.preventDefault();
-  const message = $("input").value.trim();
-  const failed = waiting.find((item) => item.failed);
-  if (failed) { notice(`${failed.file.name || "A file"} was not attached: ${failed.failed} Remove it to go on.`); return; }
-  const attachments = waiting.filter((item) => item.id).map((item) => item.id);
-  if ((!message && !attachments.length) || waiting.some((item) => !item.id)) return;
-  $("send").disabled = true;
+  const draft = currentDraft, conversation = state.conversation;
+  if (draft.sending || state.setup || conversation === "check") return;
+  if (draft.filesOnly && !usingLocalModel()) {
+    $("dataDestination").focus();
+    return;
+  }
+  if ([...state.views.values()].some(view => view.oneOff && view.status === "running")) {
+    notice("A remote retry is running. Wait for it or start a new local task.");
+    return;
+  }
+  const original = $("input").value, message = original.trim();
+  const files = [...draft.files], attachments = files.map((item) => item.id);
+  const failed = files.find((item) => item.failed);
+  if (failed) { notice(`${failed.file.name || "A file"} was not attached. Remove it or try again.`); return; }
+  if ((!message && !files.length) || files.some((item) => !item.id)) return;
+  const depth = state.steering ? "auto" : currentDraft.depth;
+  draft.sending = true;
+  refreshComposer();
   try {
     const task = await api("/api/tasks", {method: "POST",
-      body: JSON.stringify({message, conversation: state.conversation || "", attachments})});
-    $("input").value = ""; grow();
-    // Sent to the task at work in this thread (the server decides): shown under it at once.
+      body: JSON.stringify({message, conversation: conversation || "", attachments, require_attachments: true,
+                            depth, files_only: Boolean(draft.filesOnly)})});
+    for (const item of files) dropWaiting(item, draft);
+    if (currentDraft !== draft) {
+      if (draft.text === original) draft.text = "";
+      if (draft.depth === depth) draft.depth = "auto";
+      if (!draft.text && !draft.files.length && !draft.dictating && draft.depth === "auto") drafts.delete(conversation);
+      loadConversations();
+      return;
+    }
+    if ($("input").value === original) $("input").value = "";
+    if (currentDraft.depth === depth) currentDraft.depth = "auto";
     if (task.steer && !attachments.length) state.views.get(task.id)?.addSteer({id: task.steer, text: message});
-    for (const item of [...waiting]) dropWaiting(item);
-    if (task.conversation !== state.conversation) {
+    draft.sending = false;
+    if (task.conversation !== conversation) {
+      draft.filesOnly = null;
       await openConversation(task.conversation, message || "Attached files");
     }
-  } catch (err) { notice(err.message); }
-  finally { refreshComposer(); }
+  } catch (err) {
+    for (const position of err.missingAttachments || []) {
+      const item = files[position - 1];
+      if (item) flagMissing(item);
+    }
+    if (currentDraft === draft) notice(err.message);
+  } finally { draft.sending = false; refreshComposer(); }
 };
 function grow() {
   const i = $("input");
   i.style.height = "auto";
   i.style.height = Math.min(i.scrollHeight, 200) + "px";
-  $("send")?.classList.toggle("ready", Boolean(i.value.trim() || (typeof pending !== "undefined" && pending.length)));
+  $("send")?.classList.toggle("ready", Boolean(i.value.trim() || waiting.length));
 }
 $("input").addEventListener("input", grow);
 $("input").addEventListener("keydown", (e) => {
@@ -1538,13 +1902,16 @@ const setMic = (d, label) => { $("mic").replaceChildren(icon(d)); $("mic").setAt
 setMic(MIC_ICON, "Dictate");
 
 async function startDictation() {
+  const draft = currentDraft;
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
   catch (err) { notice(err?.name === "NotFoundError" ? "No microphone was found on this computer." : NO_MICROPHONE); return; }
+  if (draft !== currentDraft || dictation.recorder) { stream.getTracks().forEach((t) => t.stop()); return; }
+  draft.dictating = true;
   const recorder = new MediaRecorder(stream);
   Object.assign(dictation, {recorder, stream, chunks: [], started: Date.now(), keep: true});
   recorder.ondataavailable = (event) => { if (event.data.size) dictation.chunks.push(event.data); };
-  recorder.onstop = () => finishDictation(recorder.mimeType);
+  recorder.onstop = () => finishDictation(recorder.mimeType, draft);
   recorder.start(1000);
   // A small live level, so the owner sees it hears them.
   try {
@@ -1590,8 +1957,9 @@ function stopDictation(keep) {
   dictation.audio?.close().catch(() => {});
 }
 
-async function finishDictation(kind) {
+async function finishDictation(kind, draft) {
   const idle = () => {
+    draft.dictating = false;
     dictation.busy = false;
     setMic(MIC_ICON, "Dictate");
     $("mic").classList.remove("recording");
@@ -1621,6 +1989,10 @@ async function finishDictation(kind) {
   idle();
   if (wrong) { notice(wrong); return; }
   if (!said) { notice("Nothing was heard. Try again, closer to the microphone."); return; }
+  if (draft !== currentDraft) {
+    draft.text = (draft.text.trimEnd() + " " + said).trim();
+    return;
+  }
   // Into the box where the cursor is, for the owner to read and send; a second dictation goes on from there.
   const box = $("input"), at = box.selectionStart ?? box.value.length, before = box.value.slice(0, at);
   box.setRangeText((before && !/\s$/.test(before) ? " " : "") + said, at, box.selectionEnd ?? at, "end");
@@ -1640,7 +2012,7 @@ const SPEAKER_ICON = "M11 5L6 9H3v6h3l5 4V5z M16 9a4 4 0 0 1 0 6 M18.5 7a7 7 0 0
 const SPEAKER_OFF_ICON = "M11 5L6 9H3v6h3l5 4V5z M16 9l5 6 M21 9l-5 6";
 const TALK_READY = "Hold to talk, or hold Space";
 const FINAL_SPEECH = new Set(["done", "failed", "cancelled", "listen", "interim", "talk"]);
-const talk = {open: false, want: false, recorder: null, stream: null, chunks: [], meter: null, timer: null,
+const talk = {open: false, want: false, recorder: null, stream: null, pending: null, meter: null, timer: null,
               sending: false, conversations: new Set(), base: ["Ready", TALK_READY]};
 const speechPlayer = {audio: null, source: null, id: "", queue: [], text: ""};
 
@@ -1703,10 +2075,21 @@ function openTalk() {
   if (state.conversation) { talk.conversations.add(state.conversation); talkFollow("open", [state.conversation]); }
 }
 
-function closeTalk() {
+// A recording owns its audio and all later callbacks. Ending Talk or leaving
+// the thread invalidates it even if the microphone or decoder resolves late.
+function cancelTalkTurn() {
+  talk.pending?.abort();
+  talk.pending = null;
   talk.want = false;
   stopTalkRecording(false);
+  talk.sending = false;
+  if (talk.open) talkBase("Ready", TALK_READY);
+}
+
+function closeTalk() {
   talk.open = false;
+  cancelTalkTurn();
+  clearSpeech();
   talkFollow("close", talk.conversations);
   talk.conversations.clear();
   $("talkStrip").hidden = true;
@@ -1715,22 +2098,35 @@ function closeTalk() {
 
 async function talkHold(start) {
   if (!talk.open) return;
-  if (!start) { talk.want = false; stopTalkRecording(true); return; }
+  if (!start) {
+    if (talk.want && !talk.recorder) { cancelTalkTurn(); return; }
+    talk.want = false;
+    stopTalkRecording(true);
+    return;
+  }
   if (talk.recorder || talk.sending || talk.want) return;
+  const turn = talk.pending = new AbortController();
   talk.want = true;
   clearSpeech();                                    // the owner talks: the assistant stops
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({audio: true}); }
   catch (err) {
-    talk.want = false;
+    if (turn.signal.aborted) return;
+    cancelTalkTurn();
     notice(err?.name === "NotFoundError" ? "No microphone was found on this computer." : NO_MICROPHONE);
     return;
   }
-  if (!talk.want || !talk.open) { stream.getTracks().forEach((t) => t.stop()); return; }   // let go meanwhile
+  if (turn.signal.aborted) { stream.getTracks().forEach((t) => t.stop()); return; }   // let go meanwhile
   const recorder = new MediaRecorder(stream);
-  Object.assign(talk, {recorder, stream, chunks: [], started: Date.now()});
-  recorder.ondataavailable = (e) => { if (e.data.size) talk.chunks.push(e.data); };
-  recorder.onstop = () => sendTalk(recorder.mimeType);
+  const chunks = [];
+  Object.assign(talk, {recorder, stream, started: Date.now()});
+  recorder.ondataavailable = e => { if (!turn.signal.aborted && e.data.size) chunks.push(e.data); };
+  const conversation = state.conversation;
+  recorder.onstop = () => {
+    if (turn.signal.aborted) return;
+    if (talk.recorder === recorder) { cancelTalkTurn(); return; }
+    sendTalk(new Blob(chunks, {type: recorder.mimeType || "audio/webm"}), conversation, turn.signal);
+  };
   recorder.start(250);
   try {
     const audio = new AudioContext(), meter = audio.createAnalyser(), heard = new Uint8Array(512);
@@ -1753,33 +2149,44 @@ function stopTalkRecording(keep) {
   const recorder = talk.recorder;
   talk.recorder = null;
   if (!recorder) return;
-  talk.keep = keep;
   talk.sending = keep;
   if (keep) setTalkUi("Sending", "…");
-  recorder.stop();                                  // onstop sends it, when kept
+  if (recorder.state !== "inactive") recorder.stop();
   talk.stream?.getTracks().forEach((t) => t.stop());
   talk.stream = null;
   setTalkLevel(0.18);
 }
 
-async function sendTalk(kind) {
-  const sound = new Blob(talk.chunks, {type: kind || "audio/webm"});
-  talk.chunks = [];
-  if (!talk.keep) { talk.sending = false; return; }
-  const done = (label, caption) => { talk.sending = false; if (talk.open) setTalkUi(label, caption); };
+async function sendTalk(sound, conversation, signal) {
+  const done = (label, caption) => {
+    if (signal.aborted) return;
+    talk.pending = null;
+    talk.sending = false;
+    if (talk.open) setTalkUi(label, caption);
+  };
   if (sound.size < 2000) { done(...talk.base); return; }        // a tap, not words
   // LFM3-Omni hears it and answers at once; the work, if any, starts as a task in this thread.
   let turn = null;
   try {
-    const at = state.conversation ? `?conversation=${encodeURIComponent(state.conversation)}` : "";
-    const response = await fetch(`/api/voice/turn${at}`, {method: "POST", credentials: "same-origin", body: sound,
+    const at = conversation ? `?conversation=${encodeURIComponent(conversation)}` : "";
+    const response = await fetch(`/api/voice/turn${at}`, {method: "POST", credentials: "same-origin", signal, body: sound,
                                                          headers: {"X-CodeRunner": "1", "Content-Type": sound.type}});
     const data = await response.json().catch(() => ({}));
+    if (signal.aborted) return;
     if (response.ok) turn = data;
     else if (response.status !== 503) { done(...talk.base); notice(data.error || "That could not be heard. Try again."); return; }
-  } catch { done(...talk.base); notice("That could not be heard. Try again."); return; }
-  if (!turn) turn = await talkByDictation(sound);                  // where the voice model cannot hear
+  } catch { if (signal.aborted) return; done(...talk.base); notice("That could not be heard. Try again."); return; }
+  if (!turn) turn = await talkByDictation(sound, conversation, signal);                  // where the voice model cannot hear
+  if (signal.aborted) return;
+  if (turn?.review_task) {
+    try {
+      turn.task = await api("/api/tasks", {method: "POST", signal,
+        body: JSON.stringify({message: turn.heard, conversation: turn.conversation, talk: true})});
+      if (signal.aborted) return;
+    } catch (err) { if (signal.aborted) return; done(...talk.base); notice(err.message); return; }
+  }
   if (!turn) { done(...talk.base); return; }
+  if (conversation !== state.conversation) { done(...talk.base); loadConversations(); return; }
   if (turn.say) playUtterance({...turn.say, kind: "talk"});
   const task = turn.task;
   if (task) {
@@ -1788,24 +2195,25 @@ async function sendTalk(kind) {
     talk.base = ["Working", `“${trunc(turn.heard, 80)}”`];
   } else if (!talk.base[0] || talk.base[0] === "Ready") talk.base = ["Ready", `“${trunc(turn.heard, 80)}”`];
   const where = task?.conversation || turn.conversation;
-  if (task && where && where !== state.conversation) await openConversation(where, turn.heard);
   done(...talk.base);
-  if (turn.say && talk.open && !talk.recorder) setTalkUi("Speaking", turn.say.text);
+  if (task && where && where !== state.conversation) await openConversation(where, turn.heard);
+  if (turn.say && talk.open && !talk.pending && speechPlayer.id === turn.say.id) setTalkUi("Speaking", turn.say.text);
 }
 
-async function talkByDictation(sound) {
+async function talkByDictation(sound, conversation, signal) {
   let heard = "";
   try {
-    const response = await fetch("/api/voice", {method: "POST", credentials: "same-origin", body: sound,
+    const response = await fetch("/api/voice", {method: "POST", credentials: "same-origin", signal, body: sound,
                                                 headers: {"X-CodeRunner": "1", "Content-Type": sound.type}});
     heard = response.ok ? String((await response.json().catch(() => ({}))).text || "").trim() : "";
   } catch {}
+  if (signal.aborted) return null;
   if (!heard) { notice("Nothing was heard. Hold the strip while you speak."); return null; }
   try {
-    const task = await api("/api/tasks", {method: "POST",
-      body: JSON.stringify({message: heard, conversation: state.conversation || "", talk: true})});
+    const task = await api("/api/tasks", {method: "POST", signal,
+      body: JSON.stringify({message: heard, conversation: conversation || "", talk: true})});
     return {heard, say: null, task, conversation: task.conversation};
-  } catch (err) { notice(err.message); return null; }
+  } catch (err) { if (!signal.aborted) notice(err.message); return null; }
 }
 
 // The open thread's events, as the strip shows them.
@@ -1823,7 +2231,7 @@ $("talkBtn").replaceChildren(icon(TALK_ICON));
 $("talkBtn").onclick = () => openTalk();
 $("talkHold").onpointerdown = (e) => { e.preventDefault(); $("talkHold").setPointerCapture?.(e.pointerId); talkHold(true); };
 $("talkHold").onpointerup = (e) => { e.preventDefault(); talkHold(false); };
-$("talkHold").onpointercancel = () => talkHold(false);
+$("talkHold").onpointercancel = () => { if (talk.want) cancelTalkTurn(); };
 $("talkEnd").onclick = () => closeTalk();
 const typing = (target) => target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 document.addEventListener("keydown", (e) => {
@@ -1932,13 +2340,22 @@ let retry = null;
 
 let screenNoteTimer = null;
 let screenWord = "";                // why there is no screen, while there is none
-function setNote(text) { $("screenNote").textContent = text; }
-function setScreenWord(word) { screenWord = word; $("computerState").textContent = word; }
+function setNote(text) {
+  const note = $("screenNote");
+  note.replaceChildren();
+  if (text) note.append(icon(NAV_ICONS.monitor), el("span", "", text));
+  $("screenStage").classList.toggle("awaiting-screen", Boolean(text));
+}
+function setScreenWord(word) {
+  if (screenWord !== word) scheduleDeck();
+  screenWord = word;
+  $("computerState").textContent = word;
+}
 
 // The daemon keeps the computer up by itself (started, repaired, given its desktop): there is nothing here to press.
 // While there is no screen the panel says only how that stands, and looks again, less often the longer it waits.
 let screenWait = 2000;
-const SCREEN_WORDS = {failed: "Unavailable", disk_full: "Disk full", absent: "Not installed"};
+const SCREEN_WORDS = {failed: "Unavailable", disk_full: "Low disk space", absent: "Not installed", disabled: "Off"};
 async function connectScreen() {
   clearTimeout(retry);
   let info;
@@ -1951,7 +2368,7 @@ async function connectScreen() {
   }
   if (info.note) noteOnce(info.note);
   if (!info.available || !info.running) {
-    setNote(info.message || "Getting the computer ready…");
+    setNote(info.message || "Getting the sandbox ready…");
     setScreenWord(SCREEN_WORDS[info.state] || "Getting ready");
     const resting = info.state in SCREEN_WORDS;
     screenWait = resting ? 30000 : Math.min(screenWait * 1.5, 15000);
@@ -1995,11 +2412,11 @@ async function connectScreen() {
 // Taking control is only offered while the screen is connected: with no screen there is nothing to take, and the
 // tasks would wait for an owner who cannot see them.
 function showSwitch(connected) {
-  $("control").hidden = !connected || view !== "screen";
+  $("control").hidden = !connected || view !== "screen" || !$("shotFallback").hidden;
   if (!connected && control) setControl(false);
 }
 function setControl(on) {
-  if (on && !rfb) on = false;
+  if (on && (!rfb?.connected || !$("shotFallback").hidden)) on = false;
   control = on;
   $("watching").classList.toggle("on", !on);
   $("takeControl").classList.toggle("on", on);
@@ -2018,26 +2435,29 @@ function setExpanded(on) {
   if (!on && control) setControl(false);     // leaving the big screen hands it back
   $("shell").classList.toggle("expanded", on);
   $("expand").replaceChildren(icon(on ? SHRINK_ICON : EXPAND_ICON));
-  $("expand").title = on ? "Shrink" : "Expand";
+  $("expand").title = on ? "Restore split view" : "Expand workspace";
+  $("expand").setAttribute("aria-label", $("expand").title);
 }
-// Each side pane can be put away and brought back from the icon at its end of the header; the choice is kept.
+// The sandbox is part of every task. Ignore legacy hidden-pane and tab preferences.
+// A narrow window uses the sidebar as a drawer over chat, never over the workspace.
 const PANES_KEY = "coderunner.panes";
-function savedPanes() { try { return JSON.parse(localStorage.getItem(PANES_KEY) || "{}"); } catch { return {}; } }
-function keepPane(name, on) {
-  const panes = savedPanes(); panes[name] = on;
-  try { localStorage.setItem(PANES_KEY, JSON.stringify(panes)); } catch { /* not remembered */ }
-}
-function showComputer(on, remember = false) {
-  $("shell").classList.toggle("no-computer", !on);
-  if (remember) keepPane("computer", on);
-  if (on) fitTerminal();
-  placeBrowser();
+function savedPanes() { try { return JSON.parse(localStorage.getItem(PANES_KEY) || "{}") || {}; } catch { return {}; } }
+const compactLayout = window.matchMedia("(max-width: 1049px)");
+function fitPanes() {
+  showSidebar(!compactLayout.matches && savedPanes().sidebar !== false, false);
 }
 function showSidebar(on, remember = true) {
+  if (remember && !compactLayout.matches) {
+    try { localStorage.setItem(PANES_KEY, JSON.stringify({sidebar: on})); } catch { /* private window */ }
+  }
   $("shell").classList.toggle("no-sidebar", !on);
-  if (remember) keepPane("sidebar", on);
+  $("toggleSidebar").setAttribute("aria-expanded", String(on));
   placeBrowser();
 }
+compactLayout.addEventListener("change", fitPanes);
+$("main").addEventListener("pointerdown", () => {
+  if (compactLayout.matches && !$("shell").classList.contains("no-sidebar")) showSidebar(false);
+});
 
 // ---- following the task: the panel shows where it works ------------------------------
 // While a task of the open thread works, the panel turns to where it is: its terminal for a command, its screen
@@ -2046,18 +2466,69 @@ const follow = {paused: ""};
 
 function ownerPicked() {
   const mine = [...state.running.entries()].find(([, run]) => run.conversation === state.conversation);
-  if (mine) follow.paused = mine[0];
+  if (mine) {
+    follow.paused = mine[0];
+    $("followTask").hidden = false;
+  }
 }
 
 function followTo(tool, task) {
-  if (follow.paused === task || control || $("shell").classList.contains("no-computer")) return;
+  const run = state.running.get(task);
+  if (!run || run.conversation !== state.conversation || follow.paused === task || control) return;
   const surface = toolSurface(tool);
   const macActive = shellBrowser && (browserState.tabs || []).some((t) => t.assistant);
+  if (surface === "code" && !code.files.size) return;  // wait for the first file, keep the current tab
   const next = surface === "terminal" ? "terminal"
     : surface === "code" ? "code"
     : String(tool).startsWith("browser_") ? (macActive ? "browser" : "screen")
     : "";
-  if (next && next !== view) setView(next, false);
+  if (!next) return;
+  if (next !== view) setView(next);
+}
+
+// The interactive PTY belongs to the owner. The assistant's separate shell and Python
+// sessions report through task events. Never replay their input in the owner's shell.
+const commands = {rows: [], interactive: false, task: ""};
+
+function backgroundCommand(entry) {
+  return /^Started job |^Job \S+ \(running\)/.test(entry.preview);
+}
+
+function commandStep(entry, task) {
+  if (commands.task !== task) {
+    commands.task = task;
+    commands.rows = [];
+    if (follow.paused !== task) commands.interactive = false;
+  }
+  entry.command = entry.sub || entry.title;
+  commands.rows.unshift(entry);
+  commands.rows.length = Math.min(commands.rows.length, 12);
+  if (view === "terminal") drawCommands();
+}
+
+function drawCommands() {
+  const available = commands.rows.length > 0;
+  const log = $("commandLog"), own = commands.interactive || !available;
+  $("term").hidden = view !== "terminal" || !own;
+  $("termSwitch").hidden = view !== "terminal" || !available;
+  $("termShell").setAttribute("aria-pressed", String(own));
+  $("termOutput").setAttribute("aria-pressed", String(!own));
+  log.hidden = view !== "terminal" || own;
+  if (log.hidden) {
+    if (!$("term").hidden) openTerminal();
+    return;
+  }
+  log.replaceChildren(...commands.rows.map(entry => {
+    const row = el("section", "command-row " + entry.state);
+    const what = entry.name === "run_python" ? "Python" : entry.name === "shell_job" ? "Background job" : "Shell";
+    const state = entry.state === "running" ? "Running" : entry.state === "err" ? "Failed" :
+      entry.state === "unknown" ? "No result" : backgroundCommand(entry) ? "In background" : "Finished";
+    const head = el("div", "command-head");
+    head.append(el("span", "", what), el("span", "", state));
+    row.append(head, el("code", "", entry.command));
+    if (entry.preview) row.appendChild(el("pre", "", entry.preview));
+    return row;
+  }));
 }
 
 // ---- Code: the files the task writes on its computer ------------------------------
@@ -2071,11 +2542,13 @@ function codeReset(conversation) {
   if (code.conversation === conversation) return;
   Object.assign(code, {conversation, files: new Map(), open: "", picked: false});
   $("viewCode").hidden = true;
-  if (view === "code") setView("screen", false);
+  if (view === "code") setView("screen");
 }
 
 function codeSaw(e, live, task) {
-  if (e.conversation && e.conversation !== code.conversation) codeReset(e.conversation);
+  if (e.conversation && e.conversation !== state.conversation) return;
+  if (code.conversation !== state.conversation) codeReset(state.conversation);
+  if (live && task !== follow.paused) code.picked = false;
   const paths = e.type === "file" ? [e.path] : (e.paths || []);
   const names = e.type === "file" ? [e.name || e.path] : paths.map((path, i) => (e.names || [])[i] || path);
   names.forEach((name, i) => {
@@ -2103,7 +2576,8 @@ async function drawCode() {
     tab.setAttribute("role", "tab");
     tab.textContent = path.split("/").pop();
     tab.title = file.made ? `${path} (made by a command)` : path;
-    tab.onclick = () => { code.open = path; code.picked = true; drawCode(); };
+    tab.setAttribute("aria-selected", String(path === code.open));
+    tab.onclick = () => { ownerPicked(); code.open = path; code.picked = true; drawCode(); };
     return tab;
   }));
   const file = code.files.get(code.open);
@@ -2152,47 +2626,40 @@ function paintCode(box, strip, file) {
 // shown in it, dim, as they run. xterm.js is loaded and the socket opened only when the tab is first opened; the
 // socket comes back quietly by itself, and the server replays what the shell printed meanwhile.
 
-const VIEW_KEY = "coderunner.computerView";
 const termState = {term: null, fit: null, ws: null, wait: 1000, timer: null, loading: null, size: ""};
 let view = "screen";
 // The browser on this Mac (the Browser tab): only in the desktop app, whose shell holds the browser itself.
 const shellBrowser = window.coderunnerShell?.browser || null;
 
-function setView(next, remember = true) {
+function setView(next) {
   view = next === "terminal" ? "terminal"
     : next === "browser" && shellBrowser ? "browser"
-    : next === "mac" ? "mac"
     : next === "code" && code.files.size ? "code"
     : "screen";
-  const terminal = view === "terminal", browsing = view === "browser", mac = view === "mac", screen = view === "screen";
+  const terminal = view === "terminal", browsing = view === "browser", screen = view === "screen";
   const coding = view === "code";
   if (!screen && control) setControl(false);   // the screen is handed back: nothing waits on the owner
-  for (const [id, name] of [["viewScreen", "screen"], ["viewTerminal", "terminal"], ["viewCode", "code"], ["viewBrowser", "browser"], ["viewMac", "mac"]]) {
+  for (const [id, name] of [["viewScreen", "screen"], ["viewTerminal", "terminal"], ["viewCode", "code"], ["viewBrowser", "browser"]]) {
     $(id)?.classList.toggle("on", view === name);
     $(id)?.setAttribute("aria-selected", String(view === name));
   }
   $("screenWrap").classList.toggle("terminal", terminal);
   $("screenWrap").classList.toggle("browsing", browsing);
-  $("screenWrap").classList.toggle("mac-on", mac);
   $("screenWrap").classList.toggle("code-on", coding);
-  $("computer").classList.toggle("terminal-on", terminal || browsing || mac || coding);   // light or dark like the app, not the desktop
+  $("computer").classList.toggle("terminal-on", terminal || browsing || coding);   // light or dark like the app, not the desktop
   $("codePane").hidden = !coding;
-  $("term").hidden = !terminal;
+  drawCommands();
   if ($("browser")) $("browser").hidden = !browsing;
-  if ($("macPane")) $("macPane").hidden = !mac;
   // Screen and terminal are the sandbox VM's; Mac browser has its own inline bar directly below the 44px tab strip.
   if ($("panelTitle")) $("panelTitle").textContent = browsing ? `Browser on ${thisMachine()}` : "Assistant's computer";
   if ($("panelBar")) $("panelBar").hidden = !screen;
   if ($("computerState")) $("computerState").hidden = browsing;
   if ($("computerDot")) $("computerDot").hidden = browsing;
   if ($("addressPill")) $("addressPill").hidden = browsing;
-  if ($("control")) $("control").hidden = !screen || !Boolean(rfb?.connected);
+  if ($("control")) $("control").hidden = !screen || !rfb?.connected || !$("shotFallback").hidden;
   if ($("macState")) $("macState").hidden = !browsing;
-  if (remember && !mac && !coding) { try { localStorage.setItem(VIEW_KEY, view); } catch { /* private window: not remembered */ } }
   if (coding) drawCode();
   setPanelWidth();
-  if (terminal) openTerminal();
-  if (mac) refreshMacPane();
   placeBrowser();
 }
 
@@ -2302,7 +2769,7 @@ async function openTerminal() {
     connectTerminal();
   }
   fitTerminal();
-  if (view === "terminal") termState.term.focus();
+  if (view === "terminal" && !$("term").hidden && !document.querySelector("dialog[open]") && document.activeElement !== $("input")) termState.term.focus();
 }
 
 function fitTerminal() {
@@ -2338,39 +2805,56 @@ function connectTerminal() {
   };
 }
 
+$("followTask").onclick = () => {
+  const task = follow.paused;
+  const current = state.views.get(task);
+  follow.paused = "";
+  $("followTask").hidden = true;
+  if (!current || control || state.running.get(task)?.conversation !== state.conversation) return;
+  const last = current.feed.findLast(entry => ["terminal", "code"].includes(toolSurface(entry.name)) ||
+    String(entry.name).startsWith("browser_"));
+  if (last) followTo(last.name, task);
+  else setView("screen");
+};
 $("viewScreen").onclick = () => { ownerPicked(); setView("screen"); };
-$("viewTerminal").onclick = () => { ownerPicked(); setView("terminal"); };
-$("viewCode").onclick = () => { ownerPicked(); setView("code", false); };
+$("viewTerminal").onclick = () => {
+  ownerPicked();
+  if (!commands.rows.length) commands.interactive = true;
+  setView("terminal");
+};
+$("termOutput").onclick = () => { ownerPicked(); commands.interactive = false; drawCommands(); };
+$("termShell").onclick = () => { ownerPicked(); commands.interactive = true; drawCommands(); };
+$("viewCode").onclick = () => { ownerPicked(); setView("code"); };
 $("viewBrowser").onclick = () => { ownerPicked(); setView("browser"); };
-try { if (localStorage.getItem(VIEW_KEY) === "terminal") setView("terminal", false); } catch { /* not remembered */ }
 setPanelWidth();                  // the width the owner left it at
-window.addEventListener("resize", () => { if (savedWidths()[view]) setPanelWidth(); });
+window.addEventListener("resize", () => { if (savedWidths()[view] || view !== "screen") setPanelWidth(); });
 
 $("watching").onclick = () => setControl(false);
 $("takeControl").onclick = () => setControl(true);
 $("expand").onclick = () => setExpanded(!$("shell").classList.contains("expanded"));
-$("closeComputer").onclick = () => { setControl(false); setExpanded(false); showComputer(false, true); };
-$("toggleComputer").onclick = () => showComputer($("shell").classList.contains("no-computer"), true);
 $("toggleSidebar").onclick = () => showSidebar($("shell").classList.contains("no-sidebar"));
 $("newTaskHead").onclick = () => $("newTask").click();
-if (savedPanes().sidebar === false) showSidebar(false, false);
-if (savedPanes().computer === false) showComputer(false);
 
 function setNow(text) { state.nowText = text; refreshNow(); }
 function refreshNow() {
   const busy = state.running.size > 0;
   const macActive = (browserState.tabs || []).some((t) => t.assistant);
-  const surface = !busy ? "" : macActive && state.activeSurface === "screen" ? "browser" : (state.activeSurface || "thinking");
+  const active = [...state.running.values()].find(run => run.conversation === state.conversation);
+  if (active && !$("addressAction").hidden) updateScreenScope(null);
+  $("followTask").hidden = !active || state.running.get(follow.paused) !== active || control;
+  const surface = !active ? "" : macActive && active.surface === "screen" ? "browser" : (active.surface || "thinking");
   $("viewScreen")?.classList.toggle("working", busy && surface === "screen");
   $("viewTerminal")?.classList.toggle("working", busy && surface === "terminal");
   $("viewCode")?.classList.toggle("working", busy && surface === "code");
   $("viewBrowser")?.classList.toggle("working", busy && surface === "browser");
   const whereLabel = surface === "terminal" ? "In terminal"
+    : surface === "code" ? "Editing code"
+    : surface === "files" ? "Reading files"
     : surface === "browser" ? `In ${hostBrowser()}`
     : surface === "screen" ? "In browser"
     : "Thinking";
   // Without a screen the word is why (getting ready, unavailable, disk full), not "Connecting" every few seconds.
-  $("computerState").textContent = control ? "In control" : rfb ? (busy ? whereLabel : "Idle") : screenWord || (busy ? whereLabel : "Connecting");
+  $("computerState").textContent = control ? "In control" : active && (rfb || view !== "screen") ? whereLabel : rfb ? "Idle" : screenWord || "Connecting";
   const statusWrap = $("computerState")?.parentElement;
   if (statusWrap) {
     const canJumpTerm = busy && surface === "terminal" && view !== "terminal";
@@ -2383,8 +2867,12 @@ function refreshNow() {
   const cdot = $("computerDot");
   if (cdot) cdot.className = "status-dot" + (control ? " control" : busy ? " busy" : rfb ? " live" : "");
   // The line speaks for the open task while it runs; otherwise for the others (its last words went stale).
-  const open = [...state.running.values()].some((r) => r.conversation === state.conversation);
-  $("input").placeholder = open && state.conversation ? "Add to this task…" : "Describe a task…";
+  const open = Boolean(active);
+  state.steering = Boolean(open && state.conversation);
+  const oneOff = [...state.views.values()].find(view => view.oneOff && view.status === "running");
+  $("input").readOnly = Boolean(oneOff);
+  syncFileMode();
+  $("input").placeholder = oneOff ? "Remote retry in progress · " + oneOff.destination : open && state.conversation ? "Add to this task…" : "Ask a question or describe a task…";
   // Another task at work: what it is doing, and a click opens its thread.
   const other = !open && busy ? [...state.running.values()][0] : null;
   const line = $("nowLine");
@@ -2403,36 +2891,16 @@ function modelName(id) {
   const claude = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(String(id));       // claude-haiku-5-5 -> Claude Haiku 5.5
   if (claude) return `Claude ${claude[1][0].toUpperCase()}${claude[1].slice(1)} ${claude[2]}${claude[3] ? "." + claude[3] : ""}`;
   const base = String(id).split("/").pop().split(":")[0].replace(/^coderunner-/, "").replace(/^hf-/, "");
+  if (base.startsWith("gpt-")) return "GPT-" + base.slice(4);
   if (MODEL_NAMES[base]) return MODEL_NAMES[base];
   return base.replace(/([a-z])(\d)/gi, "$1 $2").split(/[-\s]+/).filter(Boolean).map((word) =>
     /^[ae]?\d+(\.\d+)?[bm]$/i.test(word) ? word.toUpperCase() :
     /^\d+bit$/.test(word) ? word.replace("bit", "-bit") : word[0].toUpperCase() + word.slice(1)).join(" ");
 }
-const VOICES = {apple: "Apple's on-device speech", parakeet: "Parakeet", "parakeet-coreml": "Parakeet Ultra", "qwen3-asr": "Qwen3 ASR", whisper: "Whisper"};
-const BROWSERS = {computer: "The assistant's own computer", chrome: "Your Chrome, in its own tab group", dedicated: "A Chrome window of its own"};
-
-// What the assistant's computer takes on this Mac's disk, and the size it is kept under: "6.4 GB of 8 GB".
-function diskLine(sandbox) {
-  const used = sandbox?.disk_gb, budget = sandbox?.disk_budget_gb;
-  if (typeof used !== "number") return "";
-  return budget ? `${used} GB of ${budget} GB` : `${used} GB`;
-}
-
-// The host of a model endpoint that is not on this computer, else "".
-function offHost(url) {
-  try {
-    const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-    return ["localhost", "127.0.0.1", "::1", "host.docker.internal"].includes(host) || host.endsWith(".localhost") ? "" : host;
-  } catch { return ""; }
-}
-
 // What the page says about the machine the assistant runs on, once the daemon has said which it is (render.js).
 function nameHost(os) {
   setHost(os);
-  const intro = document.querySelector("#empty > p.muted");
-  if (intro) intro.textContent = `Runs locally on ${yourMachine()} with shared folders and a private browser you can watch or take over.`;
   if ($("viewBrowser")) $("viewBrowser").title = `Browser on ${thisMachine()} — its own profile, apart from your browser`;
-  if ($("viewBrowserLabel")?.textContent === "Mac browser") $("viewBrowserLabel").textContent = hostBrowser(true);
   if ($("bNote")) $("bNote").textContent = `Pages open here on ${yourMachine()}`;
 }
 
@@ -2441,6 +2909,7 @@ async function loadModels() {
     const status = await api("/api/status");
     nameHost(status.os);
     state.status = status;
+    syncFileMode();
     showModelState(status);
     scheduleDeck();
     $("mic").hidden = !(status.voice || []).length;      // dictation only where a voice engine is set up
@@ -2452,59 +2921,41 @@ async function loadModels() {
     syncSpeakToggle(Boolean(omni.speak_tasks));
     document.querySelectorAll(".listen-btn").forEach((b) => { b.hidden = !omni.ready; });
     const models = status.models || {}, remote = status.remote;
-    // On Claude every task is there already, so none is offered there again; on the owner's own server it is.
-    const server = remote?.provider === "openai";
-    // An external runtime (models.base_url) on another machine is not local either: name where it runs.
-    const elsewhere = !remote && offHost(status.model?.base_url);
-    state.remoteOn = !!remote && !server;
-    // In remote mode Claude (or the owner's server) plans, works the web pages and judges the steps; file search
-    // and voice stay here.
-    const here = remote ? " · on this computer" : "";
-    const voice = (status.voice || []).slice(0, 1).map((name) => VOICES[name] || name).join("");   // the one in use; the rest stand by
-    const search = modelName(models.embedding || status.model?.embedding);
+    const dest = destination(status);
     state.model = remote?.model || models.chat || status.model?.model || "";
-    const rows = [["Planning", modelName(models.chat || status.model?.model)], ["Web pages", modelName(models.driver)],
-                  ["Safety check", modelName(models.decision)], ["File search", search && search + here],
-                  ["Voice", voice && voice + here],
-                  ["Speed", remote?.step_s ? `${remote.step_s} s a step, measured` : ""],
-                  ["Browser", BROWSERS[status.browser?.mode] || status.browser?.mode],
-                  ["Computer disk", diskLine(status.sandbox)]];
-    const dl = $("models");
-    dl.replaceChildren();
-    for (const [k, v] of rows) if (v) dl.append(el("dt", "", k), el("dd", "", v));
     const line = $("modelsLine");
     line.replaceChildren();
     const leadWrap = el("span", "side-models-lead");
-    const kind = server || elsewhere ? "server" : remote ? "remote" : "local";
-    const avatar = el("span", `side-avatar ${kind}`);
-    avatar.appendChild(el("i", "side-avatar-dot"));
-    const shortName = server ? modelName(remote.model) : remote ? modelName(remote.model) : modelName(models.chat) || "Local";
+    const kind = dest.kind;
+    const device = el("span", `side-device ${kind}`);
+    device.appendChild(icon(kind === "local" ? NAV_ICONS.monitor : NAV_ICONS.globe));
+    const shortName = dest.target || "On " + thisMachine();
     // A 16 GB Mac that started short of memory runs its smaller model: said under its name, with why on hover.
-    const short = !remote && !elsewhere && models.low_memory;
-    const whereText = server || elsewhere ? "Your server" : remote ? "Claude API" : short ? "While memory is short" : `On ${thisMachine()}`;
+    const short = kind === "local" && models.low_memory;
     const textCol = el("span", "side-models-text");
-    textCol.append(el("span", "side-models-name", shortName), el("span", "side-models-sub", whereText));
-    leadWrap.append(avatar, textCol);
-    if (remote && !server) leadWrap.appendChild(el("span", "not-private", "Cloud"));
+    textCol.append(el("span", "side-models-name", kind === "local" ? `On ${thisMachine()}` : dest.target || dest.label));
+    if (short) textCol.append(el("span", "side-models-sub", "Using less memory"));
+    leadWrap.append(device, textCol);
+    if (dest.cloud) leadWrap.appendChild(el("span", "not-private", "Cloud"));
     const chev = el("span", "side-chevron");
-    chev.appendChild(icon("M7 10l5 5l5-5"));
+    chev.appendChild(icon("M10 7l5 5-5 5"));
     line.append(leadWrap, chev);
-    line.title = (server ? `Requests go to your server at ${remote.host}. ` :
-      elsewhere ? `Requests go to your server at ${elsewhere}. ` :
-      remote ? "Requests go to Anthropic (not private). " :
-      short ? "Local on this computer. The larger model loads at a start with more memory free. " :
-      "Local on this computer. ") + "Click for Models and Settings.";
-    if ($("quickModelBtn")) {
-      $("quickModelBtn").replaceChildren(el("span", "", shortName), icon("M7 10l5 5l5-5"));
-    }
-    const lead = document.querySelector("#empty p");
-    if (lead) lead.textContent = server || elsewhere ?
-      "Planned by your own model server, and carried out on a private Linux machine with its own browser that you can watch and take over." :
-      remote ?
-      "Planned by Claude on Anthropic's API, and carried out on a private Linux machine with its own browser that you can watch and take over." :
-      "Tasks run on your own computer: local models, and a private Linux machine with its own browser that you can watch and take over.";
-    loadRemote();
-    loadMacBrowser();
+    const privacy = dest.target ? `Requests and task context go to ${dest.target}.` :
+      short ? "Using the smaller local model while memory is short." : "Model runs on this computer.";
+    line.title = shortName + " · " + privacy + " Open assistant settings.";
+    line.setAttribute("aria-label", "Assistant settings. " + shortName + ". " + privacy);
+    const indicator = $("dataDestination");
+    indicator.hidden = !dest.target;
+    indicator.textContent = dest.target ? "Via " + dest.target : "";
+    indicator.title = privacy + " Open privacy settings.";
+    indicator.setAttribute("aria-label", indicator.title);
+    indicator.onclick = () => settingsUI.open("models");
+    // Keep the destination current even while the new-task view is offscreen.
+    const lead = emptyState.querySelector("p");
+    lead.classList.toggle("away", Boolean(dest.target));
+    lead.textContent = dest.target
+      ? `Messages, file excerpts and tool results may go to ${dest.target}.`
+      : `Replies are generated on ${yourMachine()}. You choose what to share.`;
   } catch { /* shown once the daemon answers */ }
 }
 
@@ -2519,8 +2970,7 @@ function showModelState(status) {
   box.title = "";
   box.hidden = !["starting", "failed"].includes(model.state);
   if (model.state === "starting") {
-    const name = modelName(status.models?.chat || model.model);
-    box.append(el("span", "offline-dot"), el("span", "", name ? `Loading ${name}…` : "Loading the model…"));
+    box.append(el("span", "offline-dot"), el("span", "", "Getting your assistant ready…"));
     modelWait.timer = setTimeout(watchModel, 2000);
   } else if (model.state === "failed") {
     const again = el("button", "linkish small", "Try again");
@@ -2543,106 +2993,155 @@ async function watchModel() {
   else loadModels();
 }
 
-// Remote mode, under the models: on with its warning and the way back, or the offer to turn it on with a key.
-async function loadRemote() {
-  const box = $("remoteBox");
-  let remote;
-  try { remote = await api("/api/remote"); } catch { box.replaceChildren(); return; }
-  box.replaceChildren();
-  const change = async (body, button) => {
-    button.disabled = true;
-    try { await api("/api/remote", {method: "POST", body: JSON.stringify(body)}); }
-    catch (err) { box.appendChild(el("p", "setup-error", err.message)); button.disabled = false; return; }
-    box.replaceChildren(el("p", "muted small", "Switching…"));
-    whenDaemonReturns(() => location.reload());
-  };
-  if (remote.on) {
-    box.appendChild(el("p", "remote-warning", remote.warning));
-    const back = el("button", "btn", remote.local ? "Use the local model" : "Set up a local model");
-    back.onclick = () => change({action: "off"}, back);
-    box.appendChild(back);
+// A retry draft reuses the upload handles, without reading or uploading any file again.
+const DRAFT_CONFLICT = "Your draft is still here. Send or clear it before editing an earlier request.";
+function editRetry(prompt, e) {
+  const input = $("input"), draft = currentDraft;
+  if (input.readOnly || draft.sending || draft.dictating || state.steering) {
+    notice("Wait for the current task or recording to finish before editing.");
     return;
   }
-  const offer = el("button", "linkish small", "Use an Anthropic key");
-  offer.type = "button";
-  offer.onclick = () => { box.replaceChildren(remoteForm(remote, change, loadRemote)); box.querySelector("input, button.primary")?.focus(); };
-  box.appendChild(offer);
+  if (input.value.trim() || draft.files.length) {
+    notice(DRAFT_CONFLICT);
+    input.focus();
+    return;
+  }
+  if ($("notice").textContent === DRAFT_CONFLICT) $("notice").hidden = true;
+  input.value = prompt;
+  currentDraft.depth = e.depth || "auto";
+  draft.filesOnly = Boolean(e.files_only || draft.filesOnly);
+  for (const [index, file] of e.files.entries()) {
+    const tile = el("div", "wait file"), remove = el("button", "wait-remove", "×");
+    const item = {file, id: file.id, tile};
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Remove " + file.name);
+    remove.onclick = () => dropWaiting(item, draft);
+    tile.append(attachedFile(file), remove);
+    if (e.missingAttachments?.includes(index + 1)) flagMissing(item);
+    $("attachments").appendChild(tile);
+    draft.files.push(item);
+  }
+  refreshComposer();
+  input.focus();
+  input.setSelectionRange(prompt.length, prompt.length);
 }
 
-// Local-first recovery when a run stopped, failed, or was incomplete: local retry and model switch first,
-// then Claude clearly marked as not private.
 function recoveryCard(prompt, e) {
   const card = el("div", "recovery-card");
+  const actions = el("div", "recovery-actions");
   const why = e.slowed ? "This run slowed down while memory was tight." :
     e.type === "failed" ? "Something interrupted this run." :
-    e.type === "cancelled" ? "Stopped before finishing — want me to keep going?" :
-    "This is a partial update — want me to go deeper and finish the missing parts?";
-  const actions = el("div", "recovery-actions");
-  if (e.incomplete || e.type === "cancelled") {
-    const deeper = el("button", "btn primary", "Continue & go deeper");
-    deeper.type = "button";
-    deeper.onclick = async () => {
-      deeper.disabled = true;
-      try {
-        await api("/api/tasks", {method: "POST", body: JSON.stringify({
-          message: "Continue from your partial update above: try alternative authoritative sources or tools to finish every remaining missing part, then give the complete answer.",
-          conversation: state.conversation,
-        })});
-        card.remove();
-      } catch (err) { deeper.disabled = false; notice(err.message); }
-    };
-    actions.appendChild(deeper);
-  }
-  const again = el("button", "btn", "Try again");
-  again.type = "button";
-  again.onclick = async () => {
-    again.disabled = true;
-    try {
-      await api("/api/tasks", {method: "POST", body: JSON.stringify({message: prompt, conversation: state.conversation})});
-      card.remove();
-    } catch (err) { again.disabled = false; notice(err.message); }
+    e.type === "cancelled" ? "Stopped before finishing." :
+    e.files_only ? "I couldn’t verify every part. Check the sources or attach a readable copy." :
+    "I couldn’t finish every part of this request.";
+  const warning = el("span", "muted", why);
+  const conversation = state.conversation;
+  const reviewNeeded = () => {
+    if (!state.status) return true;
+    const dest = destination(state.status);
+    return dest.kind !== "local" && (e.files_only || dest.label !== e.remote);
   };
-  const switchBtn = el("button", "linkish small", "Switch model…");
-  switchBtn.type = "button";
-  switchBtn.onclick = () => settingsUI.open("models");
-  actions.append(again, switchBtn);
-  if (e.incomplete && !e.remote && !state.remoteOn) actions.appendChild(retryOnClaude(prompt));
-  card.append(el("span", "muted", why), actions);
+  const submit = async resume => {
+    if (!card.isConnected || conversation !== state.conversation || card.inert) return;
+    if (reviewNeeded()) {
+      editRetry(prompt, e);
+      notice("The model destination changed. Review the request and attachments before sending.");
+      return;
+    }
+    card.inert = true;
+    try {
+      await api("/api/tasks", {method: "POST", body: JSON.stringify({
+        message: resume && !e.files_only
+          ? "Continue the following request. Check what is already done before taking any action. " +
+            "Finish only what remains or say exactly what is missing.\n\n" + prompt
+          : prompt,
+        attachments: e.files.map(f => f.id), require_attachments: true,
+        depth: resume ? "thorough" : e.depth || "auto",
+        conversation, files_only: Boolean(e.files_only),
+      })});
+      card.remove();
+    } catch (err) {
+      card.inert = false;
+      e.missingAttachments = err.missingAttachments;
+      if (e.missingAttachments?.length) {
+        actions.querySelector(".primary")?.remove();
+        actions.querySelector(".edit-retry")?.classList.add("primary");
+      }
+      warning.textContent = err.message || "Reconnect to try again.";
+      warning.setAttribute("role", "alert");
+    }
+  };
+  const button = (label, cls, action) => {
+    const b = el("button", cls, label);
+    b.type = "button";
+    b.onclick = action;
+    actions.appendChild(b);
+  };
+  const review = reviewNeeded();
+  if (review) {
+    warning.textContent = e.files_only ? "Switch to a local model to retry in Files only." :
+      "The model destination changed. Review your request and attachments before sending.";
+  } else if (e.incomplete || e.type === "cancelled") {
+    button(e.type === "cancelled" ? "Resume task" : "Finish remaining steps", "btn primary", () => submit(true));
+  } else {
+    button("Try again", "btn primary", () => submit(false));
+  }
+  button("Edit request", "btn edit-retry" + (review ? " primary" : ""), () => editRetry(prompt, e));
+  button("Assistant settings…", "linkish small", () => settingsUI.open("models"));
+  if ((e.incomplete || e.type === "failed") && !e.remote && !e.files_only)
+    offerRemoteRetry(actions, prompt);
+  card.append(warning, actions);
   return card;
 }
 
-// Under an answer that says the task was not done: the same task once more on Claude, said plainly to be not
-// private. Without a kept key, the key is asked for in place (kept only; remote mode stays off).
-function retryOnClaude(prompt) {
-  const row = el("div", "retry"), go = el("button", "btn", "Try with Claude");
-  row.append(go, el("span", "muted small", "Not private · sends to Anthropic"));
-  const send = async () => {
-    go.disabled = true;
-    try {
-      await api("/api/tasks", {method: "POST", body: JSON.stringify({message: prompt, conversation: state.conversation, remote: true})});
-      row.remove();
-    } catch (err) { go.disabled = false; notice(err.message); }
-  };
-  go.onclick = async () => {
-    let remote;
-    try { remote = await api("/api/remote"); } catch (err) { notice(err.message); return; }
-    if (remote.has_key) { send(); return; }
-    const form = el("form", "retry-key"), key = el("input"), save = el("button", "btn primary", "Try with Claude");
-    key.type = "password"; key.placeholder = "Anthropic API key (sk-ant-…)"; key.autocomplete = "off";
-    form.append(key, save);
-    form.onsubmit = async (event) => {
-      event.preventDefault();
-      if (!key.value.trim()) { key.focus(); return; }
-      save.disabled = true;
-      try { await api("/api/remote", {method: "POST", body: JSON.stringify({action: "key", key: key.value.trim()})}); }
-      catch (err) { save.disabled = false; notice(err.message); return; }
-      form.remove(); send();
+// A one-time retry always starts in a new conversation. The user can redact the request first.
+async function offerRemoteRetry(actions, prompt) {
+  await Promise.resolve();
+  if (!actions.isConnected) return;
+  const info = await api("/api/remote").catch(() => null);
+  if (!info?.retry_options?.length || info.on || !actions.isConnected || destination(state.status).kind !== "local") return;
+  const review = el("button", "btn review-remote", "Review remote retry…");
+  review.type = "button";
+  review.onclick = () => {
+    const dialog = $("remoteReview"), select = $("retryModel"), field = $("retryMessage");
+    const cancel = $("retryCancel"), submit = $("retrySend"), error = $("retryError");
+    const options = info.retry_options;
+    select.replaceChildren(...options.map(item => new Option(item.model + " · " + item.host, item.token)));
+    const describe = () => {
+      const item = options[select.selectedIndex];
+      $("retryWarning").textContent = "This task leaves your computer. " + item.host +
+        " receives the edited request, your assistant settings and any pages, file contents or tool results the model uses. API charges may apply.";
     };
-    go.hidden = true;
-    row.prepend(form);
-    key.focus();
+    select.onchange = describe;
+    describe();
+    field.value = prompt;
+    error.textContent = "";
+    cancel.disabled = submit.disabled = false;
+    dialog.oncancel = event => { if (submit.disabled) event.preventDefault(); };
+    cancel.onclick = () => dialog.close();
+    // The close event is queued. A quick reopen must keep the new draft intact.
+    dialog.onclose = () => { if (!dialog.open) { field.value = ""; placeBrowser(); } };
+    dialog.querySelector("form").onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled || !field.value.trim()) return;
+      const origin = state.conversation;
+      cancel.disabled = submit.disabled = true;
+      try {
+        const task = await api("/api/tasks", {method: "POST", body: JSON.stringify({
+          message: field.value.trim(), retry_target: select.value, confirm_remote: true,
+        })});
+        dialog.close();
+        if (origin === state.conversation) await openConversation(task.conversation);
+      } catch (err) {
+        cancel.disabled = submit.disabled = false;
+        error.textContent = err.message || "Couldn’t start the remote task.";
+      }
+    };
+    dialog.showModal();
+    placeBrowser();
+    cancel.focus();
   };
-  return row;
+  actions.append(review);
 }
 
 // The form that turns remote mode on: what it means in one sentence, the key (unless one is kept), one button.
@@ -2681,60 +3180,6 @@ const gb = (n) => n == null ? "size not known" : n < 0.1 ? `${Math.round(n * 100
 let setupTimer = null;
 let setupDone = 0;
 
-// Behind the setup screens: the owner's own things, drawn small in hairlines and laid at three depths, as if on a
-// desk seen from above. A document with the one line that was looked for, a web page, a day in the calendar, a
-// voice memo, a conversation, a sheet, a photo, a letter. The near ones are sharp and at the edges, the far ones
-// small and out of focus; all drift slowly and lean a little with the pointer. The middle, where the words are,
-// is left clear. Each drawing: [width, height, the lines, what is marked in the brand colour].
-const SHEETS = {
-  doc: [60, 76, "M12 16h22 M12 27h36 M12 49h36 M12 60h20", "M12 38h30"],
-  page: [84, 60, "M0 14h84 M9 7h.01 M15 7h.01 M21 7h.01 M34 7h38 M10 24h28v24h-28z M46 26h28 M46 34h22", "M46 46h16"],
-  day: [64, 64, "M0 16h64 M18 5v6 M46 5v6 M14 28h.01 M26 28h.01 M38 28h.01 M50 28h.01 M14 40h.01 M26 40h.01 M50 40h.01 M14 52h.01 M26 52h.01 M38 52h.01", "M38 40h.01"],
-  wave: [84, 44, "M12 18v8 M20 12v20 M28 16v12 M44 14v16 M52 10v24 M60 17v10 M68 14v16", "M36 8v28"],
-  chat: [76, 60, "M10 10h34v15h-34z M16 17.5h20", "M34 35h32v15h-32z"],
-  sheet: [76, 60, "M0 15h76 M0 30h76 M0 45h76 M25 0v60 M50 0v60", "M30 22.5h14"],
-  photo: [76, 60, "M8 48l18-22l12 14l8-8l22 16 M56 13a5 5 0 1 0 .01 0", ""],
-  mail: [76, 54, "M0 0l38 27l38-27", ""],
-};
-// [layer, left %, top %, width px, tilt deg, drawing]
-const FLOATS = [
-  ["near", 6.5, 15, 104, -9, "doc"], ["near", 84, 9, 132, 7, "page"], ["near", 8, 70, 96, 8, "day"], ["near", 85, 73, 116, -6, "chat"],
-  ["mid", 19.5, 7, 66, 12, "wave"], ["mid", 78.5, 40, 54, -12, "sheet"], ["mid", 17, 47, 50, -6, "photo"], ["mid", 78, 91, 58, 9, "mail"],
-  ["mid", 3, 45, 38, 16, "doc"], ["mid", 94.5, 44, 44, -10, "day"],
-  ["far", 14, 35, 20, 20, "doc"], ["far", 40, 2, 22, -12, "sheet"], ["far", 62, 4, 22, 26, "doc"], ["far", 34, 95, 24, -18, "page"],
-  ["far", 59, 96, 18, 8, "doc"], ["far", 2, 6, 24, -22, "mail"], ["far", 97, 28, 18, 14, "doc"], ["far", 3, 92, 20, 30, "photo"],
-  ["far", 96, 94, 22, -10, "sheet"], ["far", 16, 64, 16, 12, "doc"], ["far", 84, 57, 20, -26, "wave"], ["far", 73, 24, 14, 16, "doc"],
-];
-
-function floatField() {
-  const NS = "http://www.w3.org/2000/svg";
-  const field = el("div", "float-bg"), layers = {};
-  field.setAttribute("aria-hidden", "true");
-  for (const name of ["far", "mid", "near"]) field.appendChild(layers[name] = el("div", `float-layer ${name}`));
-  FLOATS.forEach(([layer, left, top, width, tilt, kind], i) => {
-    const [w, h, lines, mark] = SHEETS[kind], sheet = el("div", "ft"), svg = document.createElementNS(NS, "svg");
-    sheet.style.cssText = `left:${left}%;top:${top}%;width:${width}px;--r:${tilt}deg;--dr:${i % 2 ? 4 : -4}deg;` +
-      `--dx:${(i % 3 - 1) * 6}px;--dy:${i % 2 ? 12 : -10}px;--d:${17 + (i * 7) % 12}s;--delay:${-((i * 5) % 17)}s`;
-    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-    for (const [d, cls] of [[lines, "ink"], [mark, "mark"]]) {
-      if (!d) continue;
-      const path = document.createElementNS(NS, "path");
-      path.setAttribute("d", d);
-      path.setAttribute("class", cls);
-      svg.appendChild(path);
-    }
-    sheet.appendChild(svg);
-    layers[layer].appendChild(sheet);
-  });
-  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    addEventListener("pointermove", (event) => {
-      field.style.setProperty("--px", (event.clientX / innerWidth - 0.5).toFixed(3));
-      field.style.setProperty("--py", (event.clientY / innerHeight - 0.5).toFixed(3));
-    }, {passive: true});
-  }
-  return field;
-}
-
 // The first-run screens have the page to themselves: no task list, no computer panel, one thing to read.
 function setupCard(title, lead) {
   state.setup = true;
@@ -2749,8 +3194,6 @@ function setupCard(title, lead) {
   $("composer").hidden = true;
   $("title").textContent = "";
   $("shell").classList.add("first-run");
-  if (!$("main").querySelector(".float-bg")) $("main").prepend(floatField());
-  showComputer(false);            // nothing runs on the computer until there is a model
   return card;
 }
 
@@ -2765,12 +3208,12 @@ const EXPAND_ICON = "M14 4h6v6 M20 4l-7 7 M10 20H4v-6 M4 20l7-7";
 const SHRINK_ICON = "M4 14h6v6 M10 14l-7 7 M20 10h-6V4 M14 10l7-7";
 const CLOSE_ICON = "M6 6l12 12 M18 6L6 18";
 const SEND_ICON = "M12 19V5 M6 11l6-6l6 6";
-const SCREEN_ICON = "M4 5h16v14H4z M15 5v14";
 const SIDEBAR_ICON = "M4 5h16v14H4z M9 5v14";
 const TRACE_ICON = "M12 4v11 M7 10l5 5l5-5 M5 20h14";
 const NAV_ICONS = {
   plus: "M12 5v14 M5 12h14",
   search: "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14 M20 20l-3.8-3.8",
+  outputs: "M4 4h16v16H4z M8 4v5h8V4 M8 15h8",
   files: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
   routines: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M12 7v5l3 2",
   customize: "M4 6h16 M4 12h16 M4 18h16 M9 4v4 M15 10v4 M11 16v4",
@@ -2781,8 +3224,8 @@ const NAV_ICONS = {
   chip: "M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2 M7 7h10v10H7z",
   chevRight: "M9 6l6 6l-6 6",
 };
-for (const [id, d] of [["expand", EXPAND_ICON], ["closeComputer", CLOSE_ICON], ["send", SEND_ICON],
-                       ["toggleComputer", SCREEN_ICON], ["toggleSidebar", SIDEBAR_ICON], ["collapseSidebar", SIDEBAR_ICON],
+for (const [id, d] of [["expand", EXPAND_ICON], ["send", SEND_ICON],
+                       ["toggleSidebar", SIDEBAR_ICON], ["collapseSidebar", SIDEBAR_ICON],
                        ["newTaskHead", PLUS_ICON], ["exportTrace", TRACE_ICON]])
   document.getElementById(id)?.replaceChildren(icon(d));
 for (const slot of document.querySelectorAll("[data-ico]")) {
@@ -2863,7 +3306,7 @@ const discreteGpu = (hw) => ["nvidia", "amd"].includes(hw?.gpu) && !hw?.unified;
 // takes and where, and one button. How it was all chosen is a click away, not on the screen.
 function renderPlan(plan, problem) {
   const hw = plan.hardware, speed = plan.speed, here = hw.os === "mac" ? "this Mac" : "this computer";
-  const card = setupCard("Set up your assistant", `Private AI that runs on ${here}. Only what it looks up on the web leaves it.`);
+  const card = setupCard("Set up your assistant", `CodeRunner picks a setup that fits ${here}. Replies run locally. Web searches send queries to websites.`);
 
   const tiles = el("div", "tiles");
   const tile = (value, label, hint) => {
@@ -2881,7 +3324,7 @@ function renderPlan(plan, problem) {
        hw.gpu === "apple" ? `Apple GPU and ${ane.cores ? `${ane.cores}-core ` : ""}Neural Engine, sharing unified memory`
          : hw.gpu === "none" ? "Models will run on the processor, slowly"
          : hw.budget_gb ? `${hw.budget_gb} GB of it can go to models` : "");
-  if (speed) tile(`~${Math.round(speed.step_s)} s`, speed.measured ? "Per step, measured" : "Per step, estimated",
+  if (speed?.step_s > 0) tile(`~${Math.round(speed.step_s)} s`, speed.measured ? "Per step, measured" : "Per step, estimated",
                   "How long each step of a task takes here");
   card.appendChild(tiles);
   if (!plan.model && plan.declined) {
@@ -2914,7 +3357,8 @@ function renderPlan(plan, problem) {
     try { renderPlan(await api("/api/setup", {method: "POST", body: JSON.stringify({model: own ? plan.model.id : "", ...extra})})); }
     catch (err) { renderPlan(plan, err.message); }
   };
-  // Plain-English Fast / Balanced / Smartest presets (zero jargon)
+  const advanced = el("details", "setup-options");
+  advanced.append(el("summary", "", "Advanced model settings"), tiles);
   if ((plan.presets || []).length > 1) {
     const pGrid = el("div", "preset-grid");
     pGrid.style.gridTemplateColumns = `repeat(${plan.presets.length}, minmax(0, 1fr))`;   // two cards fill the row
@@ -2922,13 +3366,14 @@ function renderPlan(plan, problem) {
       const btn = el("button", "preset-card" + (p.model === plan.model.id ? " on" : ""));
       btn.type = "button";
       btn.append(el("div", "preset-head", p.label), el("div", "preset-model", p.name || modelName(p.model)),
-                 el("div", "preset-meta muted small", `~${Math.round(p.step_s || 0)} s/step · ${p.vision ? "Vision" : "Text only"}`));
+                 el("div", "preset-meta muted small", (p.step_s > 0 ? "~" + Math.max(1, Math.round(p.step_s)) + " s/step · " : "") + (p.vision ? "Vision" : "Text only")));
       btn.onclick = () => { if (p.model !== plan.model.id) replan({action: "plan", model: p.model}); };
       pGrid.appendChild(btn);
     }
-    card.appendChild(pGrid);
+    advanced.appendChild(pGrid);
   }
-  card.appendChild(el("div", "setup-label", own ? `Your choice for ${here}` : `Recommended for ${here}`));
+  const roleHeading = el("div", "setup-label", own ? `Your choice for ${here}` : `Recommended for ${here}`);
+  advanced.appendChild(roleHeading);
   const roles = el("div", "roles");
   for (const role of plan.roles || []) {
     const row = el("div", "role" + (role.shared ? " shared" : "") + (role.missing ? " missing" : ""));
@@ -2939,11 +3384,11 @@ function renderPlan(plan, problem) {
                el("span", "role-size", role.shared || role.missing ? "" : role.download_gb ? gb(role.download_gb) : "Installed"));
     roles.appendChild(row);
   }
-  card.appendChild(roles);
+  advanced.appendChild(roles);
   // 16 GB Macs: a smaller model is set up too, and used at a start that finds too little memory free.
   // When it is short right now, the note under the disk bar says so instead (below).
   if (plan.low_memory && !plan.memory?.short)
-    card.appendChild(el("p", "roles-note muted small", `${plan.low_memory.name} is used when memory is short.`));
+    advanced.appendChild(el("p", "roles-note muted small", `${plan.low_memory.name} is used when memory is short.`));
 
   // The free space as one bar, with what this takes of it. Then where it all goes.
   const disk = el("div", "disk"), line = el("div", "disk-line"), sizes = el("span", "disk-sizes");
@@ -2986,21 +3431,25 @@ function renderPlan(plan, problem) {
   disk.appendChild(form);
   if (problem) disk.appendChild(el("p", "setup-error", problem));
   if (tight) {
-    disk.appendChild(el("p", "setup-error", `Not enough room here: ${gb(plan.floor_gb)} is always left free. ` +
-                                            `Free ${gb(plan.download_gb - plan.room_gb)} or keep the models on another disk.`));
+    change.textContent = "Change folder";
+    const need = gb(plan.download_gb + plan.floor_gb - plan.free_gb);
+    disk.appendChild(el("p", "setup-error", `Free ${need} or choose another disk. Setup keeps ${gb(plan.floor_gb)} free.`));
+    const recheck = setupButton("Recheck space", () => replan({action: "plan"}));
+    recheck.classList.add("recheck-space");
+    disk.appendChild(recheck);
   }
   card.appendChild(disk);
   if (plan.disk_pick) {                   // the best model for this Mac needs more free space than there is
-    card.appendChild(el("p", "setup-note", `${plan.disk_pick.wanted_name} suits ${here} better. ` +
+    card.appendChild(el("p", "setup-note", `A more capable setup is available for ${here}. ` +
                                            `Free ${gb(plan.disk_pick.free_more_gb)} to use it.`));
   }
 
   if (plan.memory?.short) {
     // With a low-memory model beside it setup does not stop: it starts on that one, and says so here.
-    card.appendChild(el("p", "setup-note", `${plan.model.name} needs ${gb(plan.memory.need_gb)} of ` +
+    card.appendChild(el("p", "setup-note", `The recommended setup needs ${gb(plan.memory.need_gb)} of ` +
                                            `${plan.memory.graphics ? "graphics memory" : "memory"} and ` +
                                            `${gb(plan.memory.free_gb)} is free right now. ` +
-                                           (plan.low_memory ? `${plan.low_memory.name} is used until there is room.`
+                                           (plan.low_memory ? `A smaller model will run until there is room.`
                                                             : "Close a few apps before you start.")));
   }
   for (const note of plan.notes) card.appendChild(el("p", "setup-note", note));
@@ -3010,8 +3459,7 @@ function renderPlan(plan, problem) {
       .catch(() => {});                                                                             // 409: one is running
     watchSetup();
   });
-  go.disabled = tight;
-  card.appendChild(go);
+  if (!tight) card.appendChild(go);
 
   const why = el("details", "setup-why"), list = el("dl", "why");
   const say = (name, text) => list.append(el("dt", "", name), el("dd", "", text));
@@ -3031,8 +3479,8 @@ function renderPlan(plan, problem) {
   say("Disk", `${gb(plan.free_gb)} free now; ${plan.floor_gb} GB is always left free.`);
   why.append(el("summary", "", "How these were chosen"), list);
   why.addEventListener("toggle", () => { if (why.open) why.scrollIntoView({behavior: gently(), block: "end"}); });
-  card.appendChild(why);
-  const otherRow = el("div", "row");
+  advanced.appendChild(why);
+  const otherRow = el("div", "setup-connections");
   const srv = el("button", "linkish setup-other", "Connect your own model server");
   srv.type = "button";
   srv.onclick = () => renderServerSetup(plan);
@@ -3040,7 +3488,9 @@ function renderPlan(plan, problem) {
   other.type = "button";
   other.onclick = () => renderRemoteSetup(plan);
   otherRow.append(srv, other);
-  card.appendChild(otherRow);
+  if (tight || (plan.memory?.short && !plan.low_memory)) card.appendChild(otherRow);
+  else advanced.querySelector("summary").after(otherRow);
+  card.appendChild(advanced);
 }
 
 // Connect an OpenAI-compatible server on another machine (e.g. llama-server on a GPU box over Tailscale).
@@ -3079,104 +3529,116 @@ async function renderReachStep() {
     api("/api/settings").catch(() => ({})),
     api("/api/connectors").catch(() => ({connectors: []})),
   ]);
-  const card = setupCard("What can CodeRunner reach?", "Choose what it may search. Everything stays on this computer, and you can change it in Settings.");
-  const chosenFolders = new Set();
-  const chosenApps = new Set();
-  const sugs = (cfgData.suggestions || []).filter((s) => !s.added);
-  if (sugs.length) {
+  const card = setupCard("What can CodeRunner search?", "Choose sources to index on this computer. This grants read access only. You can change it later in Files & Search.");
+  const entries = [];
+  const addGroup = (title, choices) => {
+    if (!choices.length) return;
     const list = el("div", "set-list");
-    for (const s of sugs) {
-      const r = el("label", "set-row");
-      const cb = el("input"); cb.type = "checkbox";
-      cb.onchange = () => { if (cb.checked) chosenFolders.add(s.path); else chosenFolders.delete(s.path); };
-      r.append(el("span", "set-row-label", s.name), cb);
-      list.appendChild(r);
+    for (const {name, body} of choices) {
+      const row = el("label", "set-row"), box = el("input"), info = el("span", "muted small");
+      box.type = "checkbox";
+      row.append(el("span", "set-row-label", name), info, box);
+      list.appendChild(row);
+      entries.push({name, body, box, info});
     }
-    card.append(el("div", "setup-label", "Folders"), list);
+    card.append(el("div", "setup-label", title), list);
+  };
+  addGroup("Folders", (cfgData.suggestions || []).filter((s) => !s.added).map((s) => ({name: s.name, body: {add: s.path}})));
+  if (connData.supported !== false) {
+    addGroup("Mac apps · search only", (connData.connectors || []).filter((c) => ["calendar", "notes", "mail"].includes(c.name))
+      .map((c) => ({name: c.label, body: {source_add: c.name, search_only: true}})));
   }
-  // The Mac's own apps: off a Mac there is nothing for them to read, and a ticked one was dropped without a word.
-  const safeApps = connData.supported === false ? [] :
-    (connData.connectors || []).filter((c) => ["calendar", "reminders", "notes", "mail", "contacts"].includes(c.name) && !c.enabled);
-  if (safeApps.length) {
-    const list = el("div", "set-list");
-    for (const c of safeApps) {
-      const r = el("label", "set-row");
-      const cb = el("input"); cb.type = "checkbox";
-      cb.onchange = () => { if (cb.checked) chosenApps.add(c.name); else chosenApps.delete(c.name); };
-      r.append(el("span", "set-row-label", c.label), cb);
-      list.appendChild(r);
-    }
-    card.append(el("div", "setup-label", "Mac apps (optional)"), list);
-  }
+  const problem = el("p", "setup-error");
+  problem.setAttribute("role", "alert");
   const finish = async (apply) => {
+    skip.disabled = go.disabled = true;
+    problem.textContent = "";
+    const failures = [];
+    for (const entry of entries) entry.box.disabled = true;
     if (apply) {
-      for (const path of chosenFolders) await api("/api/files", {method: "POST", body: JSON.stringify({add: path})}).catch(() => {});
-      for (const name of chosenApps) await api("/api/connectors", {method: "POST", body: JSON.stringify({action: "toggle", name, enabled: true})}).catch(() => {});
+      for (const entry of entries.filter((e) => e.box.checked && !e.saved)) {
+        try {
+          await api("/api/files", {method: "POST", body: JSON.stringify(entry.body)});
+          entry.info.textContent = "Added";
+          entry.saved = true;
+        } catch (err) {
+          entry.info.textContent = "Couldn’t add";
+          failures.push(entry.name + " — " + (err.message || "Check your connection."));
+        }
+      }
     }
-    await api("/api/settings", {method: "PATCH", body: JSON.stringify({"owner.onboarded": true})}).catch(() => {});
-    location.reload();
+    if (!failures.length) {
+      try {
+        await api("/api/settings", {method: "PATCH", body: JSON.stringify({"owner.onboarded": true})});
+        location.reload();
+        return;
+      } catch (err) { failures.push(err.message || "Couldn’t save setup."); }
+    }
+    for (const entry of entries) entry.box.disabled = Boolean(entry.saved);
+    problem.textContent = failures.join(" · ");
+    go.textContent = "Try again";
+    skip.textContent = "Continue with saved sources";
+    skip.disabled = go.disabled = false;
   };
   const go = setupButton("Start using CodeRunner", () => finish(true));
   const skip = el("button", "linkish setup-other", "Skip for now");
   skip.type = "button";
   skip.onclick = () => finish(false);
-  card.append(go, skip);
+  card.append(problem, go, skip);
+}
+
+function addDraft(text) {
+  const input = $("input");
+  input.value = input.value.trim() ? input.value.trimEnd() + "\n\n" + text : text;
+  input.dispatchEvent(new Event("input"));
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
 }
 
 async function refreshStarters() {
   const list = $("starterList"), hint = $("starterHint");
-  if (!list || !hint) return;
-  const [files, status] = await Promise.all([api("/api/files").catch(() => null), api("/api/status").catch(() => null)]);
-  const hasFiles = Boolean(files && Array.isArray(files.roots) && files.roots.length);
-  // A short label, and the request it fills in. Each needs what a chat model alone does not have: a browser that
-  // works a real booking, listings or supermarket site, a sandbox that runs what it builds, a routine that comes
-  // back every day, the owner's own files. They are the bench suites' own tasks (server/realworld.py: table,
-  // london, dinners, the price watch, subscriptions; server/buildsuite.py: api), so a first try shows what the
-  // checks measure. A booking goes as far as the page that asks for the owner's details, and no further.
-  const starters = [
-    ["globe", "Book a table for Saturday",
-     "Can you get me a table for four at an Italian restaurant in central Manchester rated 4.5 or more, with vegan options for one of us, next Saturday between 7 and 8pm? Use OpenTable or whatever works, and take it up to the point where it wants my contact details."],
-    ["search", "Flats to rent under a budget",
-     "Find three one-bedroom flats to rent in Islington, London for under £2,500 a month on Rightmove, Zoopla or OpenRent. Give the rent, the nearest station, when it is available, and the link for each."],
-    ["globe", "A week of dinners, priced",
-     "Plan five vegetarian dinners for two for next week, turn them into one shopping list with quantities, and price it all at Tesco (or another UK supermarket site if Tesco won't load). What's the total?"],
-    ["term", "Build a web app with an API",
-     "Make a small web app, in any language: GET /api/items returns a JSON list of at least three products, each with a name and a price, and the page at / fetches that list and shows every product's name and price. Run it on your computer, open it in your browser to check that it works, and give me its address."],
-    ["routines", "Watch a price every morning",
-     "Keep an eye on the price of the Sony WH-1000XM6 on amazon.com: check every morning at 9 and let me know as soon as it falls under $300. What does it cost right now?"],
-    ["files", hasFiles ? "Key dates from my files" : "Subscriptions in a bank statement",
-     hasFiles ? "Search my shared folders for my most recent contract or receipt and summarise the key dates"
-              : "Here's my bank statement for the last three months (attach it here). Which subscriptions am I paying every month, and what do they come to per month and per year?"],
-  ];
+  if (!list || !hint || !$("empty")) return;
+  const files = await askQuietly("/api/files").catch(() => null);
+  if (!$("empty")) return;
+  const shared = files?.roots?.length || files?.sources?.enabled?.length;
   list.replaceChildren();
-  for (const [icoKey, label, text] of starters) {
-    const b = el("button", "example");
+  const choice = (symbol, label, detail, action) => {
+    const b = el("button", "example"), ic = el("span", "example-ico"), copy = el("span", "example-txt");
     b.type = "button";
-    b.title = text;
-    const ic = el("span", "example-ico");
-    ic.appendChild(icon(NAV_ICONS[icoKey] || NAV_ICONS.search));
-    b.append(ic, el("span", "example-txt", label));
-    b.onclick = () => { $("input").value = text; $("input").dispatchEvent(new Event("input")); $("input").focus(); };
+    ic.appendChild(icon(NAV_ICONS[symbol]));
+    copy.append(el("strong", "", label), el("span", "muted", detail));
+    b.append(ic, copy, icon(NAV_ICONS.chevRight));
+    b.onclick = action;
     list.appendChild(b);
-  }
+  };
+  choice("search", shared ? "Search files and apps" : "Choose folders and apps",
+    shared ? "Find a name, date or phrase." : "Choose where CodeRunner can search.",
+    () => shared ? openLibrary() : settingsUI.open("files"));
+  choice("files", "Attach a document", "Ask about a bill, contract or notes.", () => $("filePick").click());
+  choice("routines", "Schedule a task", "Get a daily briefing or track a price.", () => settingsUI.open("routines"));
   hint.replaceChildren();
-  if (!hasFiles) {
-    const link = el("button", "ghost-pill", "");
-    link.type = "button";
-    link.append(icon(NAV_ICONS.files), el("span", "", "Share a folder to search files"));
-    link.onclick = () => settingsUI.open("files");
-    hint.append(link);
-  }
-  if (status && status.model && status.model.vision === false) {
-    hint.append(el("span", "", (hint.childNodes.length ? " · " : "") + "Current model reads text only."));
-  }
+  const sample = el("button", "linkish", "Try a sample invoice");
+  sample.type = "button";
+  sample.onclick = () => {
+    if (waiting.length >= MAX_ATTACHED) { notice("Remove an attachment before adding a sample."); return; }
+    preferFileMode();
+    if (!waiting.some((w) => w.file.name === "sample-invoice.txt")) {
+      const invoice = "Sample invoice #1042 · Example Studio\nIssued 7 April 2026 · Due 21 April 2026\nDesign work $240\nPrinting $60\nDeposit paid $100\n";
+      attach([new File([invoice], "sample-invoice.txt", {type: "text/plain"})]);
+    }
+    if (!$("input").value.trim()) addDraft("How much is still due on the sample invoice, and when? Show the calculation.");
+  };
+  const research = el("button", "linkish", "Compare products online");
+  research.type = "button";
+  research.onclick = () => addDraft("Compare three options using current prices and links to the pages you read. My budget and requirements are ");
+  hint.append(sample, research);
 }
 
 // The other way to start: Claude on Anthropic's API with the owner's key. Nothing to download, and not private,
 // which this screen says in place of the promise the local one makes.
 async function renderRemoteSetup(plan, problem) {
   const here = plan.hardware.os === "mac" ? "this Mac" : "this computer";
-  const card = setupCard("Use Claude with your key", "Nothing to download. Tasks take a second or two a step.");
+  const card = setupCard("Use Claude with your key", "Use your Anthropic account for replies. API charges may apply.");
   let remote;
   try {
     remote = await api("/api/remote");
@@ -3571,13 +4033,13 @@ const FORWARD_ICON = "M9 6l6 6l-6 6";
 const RELOAD_ICON = "M19 12a7 7 0 1 1-2-4.9 M19 4v4h-4";
 const MORE_ICON = "M5 12h.01 M12 12h.01 M19 12h.01";
 const browserState = {tabs: [], canBack: false, canForward: false, connected: false, keep: "always", placed: "", timer: null,
-                      covered: false};
+                      menuPage: null};
 
 function placeBrowser() {
   if (!shellBrowser) return;
   const r = $("bView").getBoundingClientRect();
-  const shown = view === "browser" && !$("shell").classList.contains("no-computer") && !document.hidden &&
-    !document.querySelector(".lightbox, .set-backdrop") && !browserState.covered && r.width > 0 && r.height > 0;
+  const shown = view === "browser" && !document.hidden &&
+    !document.querySelector(".lightbox, .set-backdrop, dialog[open]") && !browserState.menuPage && r.width > 0 && r.height > 0;
   const placed = `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)},${shown}`;
   if (placed === browserState.placed) return;
   browserState.placed = placed;
@@ -3615,12 +4077,13 @@ function drawBrowser(next) {
   add.onclick = () => { shellBrowser.act({action: "new"}); $("bUrl").focus(); };
   row.appendChild(add);
   const active = tabs.find((tab) => tab.active);
+  const menuPage = browserState.menuPage;
+  if (menuPage && (menuPage.id !== active?.id || menuPage.url !== active?.url)) closeBrowserMenu();
   $("browser").classList.toggle("single-tab", tabs.length <= 1);
-  if ($("viewBrowserLabel")) {
-    // The site, not the page's title: a blocked page would otherwise name the tab "Access Denied".
-    const label = active && active.url !== "about:blank" ? (hostOf(active.url) || hostBrowser(true)) : hostBrowser(true);
-    $("viewBrowserLabel").textContent = label;
-  }
+  // Keep the workspace tool in a predictable place. The current site
+  // belongs in the address bar and the tab's tooltip.
+  const site = active && active.url !== "about:blank" ? hostOf(active.url) : "";
+  $("viewBrowser").title = [hostBrowser(true), site].filter(Boolean).join(" · ");
   if (document.activeElement !== $("bUrl")) $("bUrl").value = active && active.url !== "about:blank" ? active.url : "";
   $("bBack").disabled = !browserState.canBack;
   $("bForward").disabled = !browserState.canForward;
@@ -3641,18 +4104,26 @@ function startBrowser() {
   document.addEventListener("pointerdown", (event) => {
     if (!$("bMenu").hidden && !event.target.closest?.("#bMenu, #bMore")) closeBrowserMenu();
   });
-  $("bBack").onclick = () => shellBrowser.act({action: "back"});
-  $("bForward").onclick = () => shellBrowser.act({action: "forward"});
-  $("bReload").onclick = () => shellBrowser.act({action: "reload"});
+  const navigate = (action, url) => {
+    const active = browserState.tabs.find(tab => tab.active);
+    if (active) shellBrowser.act({action, id: active.id, url});
+    else if (action === "go") shellBrowser.act({action: "new", url});
+  };
+  $("bBack").onclick = () => navigate("back");
+  $("bForward").onclick = () => navigate("forward");
+  $("bReload").onclick = () => navigate("reload");
   $("bBar").onsubmit = (event) => {
     event.preventDefault();
     const typed = $("bUrl").value.trim();
-    if (typed) shellBrowser.act({action: "go", url: typed});
+    if (typed) navigate("go", typed);
     $("bUrl").blur();
   };
   shellBrowser.onState((next) => drawBrowser(next));
   // The assistant went on with a page here: the tab is shown, unless the owner has the sandbox's screen.
-  shellBrowser.onFront(() => { if (!control && !$("shell").classList.contains("no-computer")) setView("browser"); });
+  shellBrowser.onFront(() => {
+    const active = [...state.running.entries()].find(([, run]) => run.conversation === state.conversation);
+    if (active && active[0] !== follow.paused && active[1].surface === "screen" && !control) setView("browser");
+  });
   shellBrowser.state().then((first) => drawBrowser(first)).catch(() => {});
   new ResizeObserver(() => placeBrowser()).observe($("bView"));
   $("computer").addEventListener("scroll", placeBrowser, {passive: true});
@@ -3660,22 +4131,11 @@ function startBrowser() {
   document.addEventListener("visibilitychange", placeBrowser);
   // A move with no change of size (the sidebar put away, the panel scrolled by a fold opening) is caught here.
   browserState.timer = setInterval(() => { if (view === "browser" || browserState.placed.endsWith("true")) placeBrowser(); }, 400);
-  try { if (localStorage.getItem(VIEW_KEY) === "browser") setView("browser", false); } catch { /* not remembered */ }
 }
 
 // The "..." menu beside the address: the page's address out (the default browser, the clipboard), its cookies in
 // (import, for the sites the owner names), how long cookies stay, and a clean slate. The page itself is a view
 // drawn over everything here, so while the menu is open the page is shown as a still in its place.
-async function coverBrowser(on) {
-  if (on && !browserState.covered) {
-    const still = await shellBrowser.act({action: "still"}).catch(() => "");
-    $("bView").style.backgroundImage = still ? `url("${still}")` : "";
-  }
-  browserState.covered = on;
-  if (!on) $("bView").style.backgroundImage = "";
-  placeBrowser();
-}
-
 function menuItem(label, onclick, {danger = false, disabled = false} = {}) {
   const item = el("button", "b-item" + (danger ? " danger" : ""), label);
   item.type = "button";
@@ -3685,10 +4145,23 @@ function menuItem(label, onclick, {danger = false, disabled = false} = {}) {
   return item;
 }
 
-async function openBrowserMenu() {
+function openBrowserMenu() {
   const menu = $("bMenu"), active = (browserState.tabs || []).find((tab) => tab.active);
   const web = /^https?:/.test(active?.url || "");
-  await coverBrowser(true);
+  // Each opening owns its capture, even if the same tab is reopened before it arrives.
+  const page = {id: active?.id, url: active?.url};
+  browserState.menuPage = page;
+  if (active) shellBrowser.act({action: "still", ...page}).then(still => {
+    if (still && browserState.menuPage === page) $("bView").style.backgroundImage = `url("${still}")`;
+  }).catch(() => {});
+  placeBrowser();
+  const sendLink = async action => {
+    if (browserState.menuPage !== page) return;
+    closeBrowserMenu();
+    const sent = await shellBrowser.act({action, ...page}).catch(() => false);
+    if (!sent) notice(action === "copy" ? "Couldn’t copy the link. Check the current page." : "Couldn’t open the link. Check the current page.");
+    else if (action === "copy") notice("Link copied.");
+  };
   const keep = el("div", "b-item");
   const choice = el("div", "b-keep");
   for (const [mode, label] of [["quit", "Until quit"], ["always", "Always"]]) {
@@ -3703,8 +4176,8 @@ async function openBrowserMenu() {
   }
   keep.append(el("span", "", "Keep cookies"), choice);
   menu.replaceChildren(
-    menuItem("Open in default browser", () => { shellBrowser.act({action: "open-outside"}); closeBrowserMenu(); }, {disabled: !web}),
-    menuItem("Copy link", () => { shellBrowser.act({action: "copy"}); closeBrowserMenu(); notice("Link copied."); }, {disabled: !web}),
+    menuItem("Open in default browser", () => sendLink("open-outside"), {disabled: !web}),
+    menuItem("Copy link", () => sendLink("copy"), {disabled: !web}),
     el("div", "b-sep"),
     menuItem("Import cookies…", () => importForm(active?.url)),
     keep,
@@ -3717,7 +4190,9 @@ async function openBrowserMenu() {
 function closeBrowserMenu() {
   $("bMenu").hidden = true;
   $("bMore").setAttribute("aria-expanded", "false");
-  coverBrowser(false);
+  browserState.menuPage = null;
+  $("bView").style.backgroundImage = "";
+  placeBrowser();
 }
 
 function formRow(...buttons) {
@@ -3781,34 +4256,6 @@ async function importForm(url) {
   site.focus();
 }
 
-// Models and privacy: the sites always let through to this Mac's browser, each cleared with one click (cookies
-// come in from the Browser tab's menu).
-async function loadMacBrowser() {
-  const box = $("macBox");
-  let info;
-  try { info = await api("/api/browser/mac"); } catch { return; }
-  box.replaceChildren();
-  if (!info.available) return;
-  const sites = info.sites || [];
-  if (sites.length) {
-    box.appendChild(el("div", "mac-title muted", `Always in ${yourMachine()}'s browser`));
-    for (const entry of sites) {
-      const line = el("div", "mac-site");
-      const clear = el("button", "b-tab-close");
-      clear.type = "button";
-      clear.title = "Ask again next time";
-      clear.setAttribute("aria-label", `Stop using ${yourMachine()}'s browser for ${entry.site} without asking`);
-      clear.replaceChildren(icon(CLOSE_ICON));
-      clear.onclick = async () => {
-        try { await api(`/api/grants/${entry.id}`, {method: "DELETE"}); } catch (err) { notice(err.message); }
-        loadMacBrowser();
-      };
-      line.append(el("span", "", entry.site), clear);
-      box.appendChild(line);
-    }
-  }
-}
-
 // ---- start -------------------------------------------------------------------------
 
 // A thread opened by id: #c=<id> in the address (the desktop app's menu bar or a notification, as the window
@@ -3833,116 +4280,78 @@ async function openById(id) {
 }
 function expandComputer() {
   if (state.setup) return;
-  showComputer(true);
-  setView("screen", false);
+  setView("screen");
   setExpanded(true);
 }
-async function refreshMacPane() {
-  const box = $("macSummary");
-  if (!box) return;
-  const data = await api("/api/models").catch(() => null);
-  if (!data) return;
-  const hw = data.hardware || {}, mem = data.live_memory || data.memory || {}, probe = data.probe;
-  box.replaceChildren();
-
-  const card = el("div", "hw-card");
-  const head = el("div", "hw-head");
-  const chip = el("div", "hw-chip", hw.chip || thisMachine(true));
-  const ramGb = Number(hw.ram_gb || 0);
-  const badge = el("span", "hw-badge", ramGb ? `${ramGb} GB${hw.unified ? " Unified" : ""}` : "Local");
-  head.append(chip, badge);
-  card.appendChild(head);
-
-  const freeGb = mem.free_gb != null ? Number(mem.free_gb) : null;
-  const budgetGb = hw.budget_gb != null && Number(hw.budget_gb) > 0 ? Number(hw.budget_gb) : null;
-  if (ramGb > 0) {
-    const usedGb = freeGb != null ? Math.max(0, ramGb - freeGb) : (budgetGb ? Math.max(0, ramGb - budgetGb) : ramGb * 0.4);
-    const usedPct = Math.min(100, Math.max(4, Math.round((usedGb / ramGb) * 100)));
-    const bar = el("div", "hw-bar");
-    const fill = el("span", "hw-bar-fill");
-    fill.style.width = `${usedPct}%`;
-    bar.appendChild(fill);
-    card.appendChild(bar);
-    const memMeta = el("div", "hw-mem-meta");
-    const leftTxt = freeGb != null ? `${freeGb.toFixed(1)} GB available` : budgetGb ? `${budgetGb.toFixed(1)} GB model budget` : `${ramGb} GB unified`;
-    const swapGb = Number(mem.swap_used_gb || 0);
-    const rightTxt = swapGb >= 0.1 ? `${swapGb.toFixed(1)} GB swap` : "No swap pressure";
-    memMeta.append(el("span", "", leftTxt), el("span", "muted", rightTxt));
-    card.appendChild(memMeta);
-  }
-
-  const stats = el("div", "hw-stats");
-  const addStat = (label, val, sub) => {
-    const cell = el("div", "hw-stat");
-    cell.append(el("div", "hw-stat-k", label), el("div", "hw-stat-v", val));
-    if (sub) cell.appendChild(el("div", "hw-stat-s", sub));
-    stats.appendChild(cell);
+function reviewProfile(profile, target) {
+  const dialog = $("switchReview");
+  $("switchHeading").textContent = "Switch to " + profile.name + "?";
+  $("switchWarning").textContent = "New requests, conversation context, file excerpts and tool results will go to "
+    + target + " until you switch back. Usage charges may apply.";
+  dialog.returnValue = "";
+  dialog.onclose = async () => {
+    placeBrowser();
+    $("modelsLine").focus();
+    if (dialog.returnValue !== "switch") return;
+    try { await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: profile.id})}); }
+    catch (err) { notice(err.message); return; }
+    notice("Switching…");
+    whenDaemonReturns(() => location.reload());
   };
-  const bw = Math.round((probe && probe.ok && probe.bandwidth_gbs) || hw.bandwidth_gbs || 0);
-  addStat("Bandwidth", bw ? `${bw} GB/s` : "—", probe && probe.ok && probe.gpu_fp16_tflops ? `${probe.gpu_fp16_tflops} TFLOPS` : "Measured");
-  const aneCores = (probe && probe.ane_cores) || hw.ane_cores || 0;
-  const aneTops = (probe && probe.ane_fp16_tops) || hw.ane_tops || 0;
-  addStat("Neural Engine", aneCores ? `${aneCores}-core` : "Apple ANE", aneTops ? `${aneTops} TOPS FP16` : "Active");
-  const tier = data.tier || {};
-  addStat("Context", tier.target_ctx ? `${Math.round(tier.target_ctx / 1024)}K` : "32K", tier.parallel_tasks ? `${tier.parallel_tasks} parallel slots` : "");
-  card.appendChild(stats);
-  box.appendChild(card);
+  dialog.showModal();
+  placeBrowser();
 }
 
-async function openQuickModelMenu() {
-  const pop = $("quickModelPop");
-  if (!pop) return;
-  if (!pop.hidden) { pop.hidden = true; return; }
-  pop.replaceChildren(el("div", "muted small", "Loading…"));
-  pop.hidden = false;
-  const [data, saved] = await Promise.all([api("/api/models").catch(() => null), api("/api/profiles").catch(() => null)]);
-  if (!data) { pop.hidden = true; return; }
-  pop.replaceChildren();
+async function renderChoices(pop, data) {
+  const saved = await api("/api/profiles").catch(() => null);
+  if (!pop.isConnected) return;
+  const heading = label => pop.appendChild(el("div", "quick-heading", label));
   const opt = (label, side, on, title) => {
     const b = el("button", "quick-opt" + (on ? " on" : ""));
     b.type = "button";
     b.append(el("span", "", label), el("span", "muted small", side || ""));
+    if (on) { b.setAttribute("aria-current", "true"); b.appendChild(icon("M5 12l4 4L19 6")); }
     if (title) b.title = title;
     pop.appendChild(b);
     return b;
   };
-  // Saved setups (models/profiles.py): a server, OpenAI, Claude or this Mac, switched without entering them again.
-  const profiles = ((saved && saved.profiles) || []).filter((p) => p.kind !== "local");
+  const profiles = (saved?.profiles || []).filter(p => p.kind !== "local");
+  const choices = data?.choices || [];
+  const dest = destination(state.status);
+  if (!profiles.some(p => p.active) && !choices.some(c => c.active) && state.model) {
+    heading("Current model");
+    opt(modelName(state.model), dest.label, true).onclick = () => settingsUI.close();
+  }
+  if (choices.length) heading(onMac() ? "On this Mac" : "On this computer");
+  for (const c of choices) {
+    const timing = c.step_s > 0 ? "~" + Math.max(1, Math.round(c.step_s)) + "s/step" : "Installed";
+    const side = (c.recommended ? "Recommended · " : "") + (c.installed ? timing : "Download") +
+                 (c.warning ? " · small" : "");
+    opt(c.name, side, c.active, c.warning || "").onclick = () => { settingsUI.close(); if (!c.active) switchLocal(c); };
+  }
+  if (profiles.length) heading("Saved connections");
   for (const p of profiles) {
-    const where = p.kind === "claude" ? "Claude API" : p.hosted ? "OpenAI API" : "Your server";
-    opt(p.name, where, p.active).onclick = async () => {
-      pop.hidden = true;
-      if (p.active) return;
-      try { await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: p.id})}); }
-      catch (err) { notice(err.message); return; }
-      notice("Switching…");
-      whenDaemonReturns(() => location.reload());
+    const where = destination({remote: {...p, provider: p.kind === "claude" ? "anthropic" : "openai"}});
+    opt(p.name, where.label, p.active).onclick = () => {
+      settingsUI.close();
+      if (!p.active) reviewProfile(p, where.target || where.label);
     };
   }
-  if (profiles.length) pop.appendChild(el("div", "quick-sep"));
-  // Every model this Mac can run (manager.choices): set up on pick, smaller ones with their warning.
-  for (const c of data.choices || []) {
-    const side = (c.recommended ? "Recommended · " : "") + (c.installed ? `~${Math.round(c.step_s || 0)}s` : "Download") +
-                 (c.warning ? " · small" : "");
-    opt(c.name, side, c.active, c.warning || "").onclick = () => { pop.hidden = true; if (!c.active) switchLocal(c); };
-  }
-  pop.appendChild(el("div", "quick-sep"));
-  const openai = el("button", "quick-opt", "Add an OpenAI key…");
-  openai.type = "button";
-  // Kept open: the click-outside handler would see a button no longer in the menu and close it.
+  if (!data || !saved) pop.appendChild(el("p", "muted small", "Some models could not be loaded."));
+  if (pop.childElementCount) pop.appendChild(el("div", "quick-sep"));
+  const settings = (label, section) => {
+    opt(label).onclick = () => { settingsUI.close(); settingsUI.open(section); };
+  };
+  settings("Set up Claude…", "claude");
+  const openai = opt("Add an OpenAI key…");
   openai.onclick = (e) => { e.stopPropagation(); pop.replaceChildren(openaiForm(pop)); };
-  pop.appendChild(openai);
-  const more = el("button", "quick-opt", "Models, servers & benchmarks…");
-  more.type = "button";
-  more.onclick = () => { pop.hidden = true; settingsUI.open("models"); };
-  pop.appendChild(more);
 }
 
 // A model on this computer: set up (downloaded first when it is not here yet), then used. Progress and any
 // failure are shown, since setup runs in the background (/api/setup).
 async function switchLocal(choice, acceptLicense = false) {
   try {
-    await api("/api/models", {method: "POST", body: JSON.stringify({action: "switch", model: choice.id,
+    await api("/api/models", {method: "POST", body: JSON.stringify({action: choice.automatic ? "automatic" : "switch", model: choice.id,
                                                                      accept_license: acceptLicense})});
   } catch (err) { notice(err.message); return; }
   notice(`Setting up ${choice.name}…`);
@@ -3988,7 +4397,7 @@ function openaiForm(pop) {
       key.value = "";
       await api("/api/profiles", {method: "POST", body: JSON.stringify({action: "switch", id: done.added})});
     } catch (err) { notice(err.message); add.disabled = false; return; }
-    pop.hidden = true;
+    settingsUI.close();
     notice("Switching…");
     whenDaemonReturns(() => location.reload());
   };
@@ -3996,56 +4405,35 @@ function openaiForm(pop) {
   return form;
 }
 
-const THINK_MODES = ["auto", "on", "off"];
-const THINK_LABELS = {auto: "Auto", on: "Thinking on", off: "Fast (no thinking)"};
-let curThinking = "auto";
-async function loadThinkingLabel() {
-  const cfg = await api("/api/settings").catch(() => null);
-  if (cfg?.settings && $("quickThinkBtn")) {
-    curThinking = String(cfg.settings["agent.thinking"] || "auto");
-    $("quickThinkBtn").textContent = THINK_LABELS[curThinking] || "Auto";
-  }
-}
-$("quickThinkBtn")?.addEventListener("click", async () => {
-  curThinking = THINK_MODES[(THINK_MODES.indexOf(curThinking) + 1) % THINK_MODES.length];
-  $("quickThinkBtn").textContent = THINK_LABELS[curThinking];
-  await api("/api/settings", {method: "PATCH", body: JSON.stringify({"agent.thinking": curThinking})}).catch(() => {});
-});
-$("quickModelBtn")?.addEventListener("click", (e) => { e.stopPropagation(); openQuickModelMenu(); });
-document.addEventListener("click", (e) => {
-  const pop = $("quickModelPop");
-  if (pop && !pop.hidden && !pop.contains(e.target) && e.target !== $("quickModelBtn")) pop.hidden = true;
-});
-
 $("collapseSidebar")?.addEventListener("click", () => showSidebar(false));
-$("navSearch")?.addEventListener("click", () => {
-  const wrap = $("sideSearchWrap");
-  if (!wrap) return;
-  wrap.hidden = !wrap.hidden;
-  if (!wrap.hidden) $("convSearch")?.focus();
-  else if ($("convSearch")) { $("convSearch").value = ""; drawConversations(convCache); }
+const openLibrary = createLibrary({
+  get: askQuietly, conversations: () => convCache, openConversation, placeBrowser, sizeText,
+  draft: (text, documents) => { if (documents) preferFileMode(); addDraft(text); }, openSettings: () => settingsUI.open("files"),
 });
+$("navSearch").onclick = () => openLibrary();
+$("navOutputs").onclick = () => openLibrary(true);
 $("navFiles")?.addEventListener("click", () => settingsUI.open("files"));
 $("navRoutines")?.addEventListener("click", () => settingsUI.open("routines"));
 $("navCustomize")?.addEventListener("click", () => settingsUI.open("models"));
-$("viewMac")?.addEventListener("click", () => setView("mac"));
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    if ($("shell").classList.contains("no-sidebar")) showSidebar(true);
-    if ($("sideSearchWrap")) $("sideSearchWrap").hidden = false;
-    $("convSearch")?.focus();
+    if (!state.setup && !document.querySelector(".set-backdrop, dialog[open]")) openLibrary();
   }
 });
-loadThinkingLabel();
+
 
 // ---- Workspace Companion Deck (fills the space cleanly below the top-pinned VNC screen) ----
 
 // A failed step's own words: its error line, else its first line that is not one of the browser tools' headers
 // (tab, url, title), which mean nothing to the owner.
-function failureLine(preview) {
+function failureLine(preview, tool) {
   const lines = String(preview || "").split("\n").map((l) => l.trim()).filter(Boolean);
   const said = lines.find((l) => /^(error|reason|failed)\s*:/i.test(l));
+  if (tool === "browser_batch" && said === "Error: batch stopped.") {
+    const step = /^Step (\d+) \([^)]+\) Error:\s*(.+)$/i.exec(lines[lines.indexOf(said) + 1] || "");
+    if (step) return `Step ${step[1]} · ${step[2].replace(/; steps \d+-\d+ were not taken$/, "")}`;
+  }
   if (said) return said.replace(/^[^:]+:\s*/, "");
   return lines.find((l) => !/^(tab|url|title|page|status|ok)\s*:/i.test(l)) || "That did not work";
 }
@@ -4060,6 +4448,12 @@ function toolDetail(name, a, title = "") {
     case "browser_find": sub = a.text ? `“${trunc(a.text, 50)}”` : ""; break;
     case "browser_select": sub = a.option ? trunc(a.option, 50) : ""; break;
     case "browser_type": sub = a.text ? `“${trunc(a.text, 44)}”` : ""; break;
+    case "calendar_term":
+      if (Array.isArray(a.lengths) && a.lengths.every(Number.isInteger)) {
+        const overlap = a.timing === "concurrent" && a.lengths.length > 1;
+        sub = trunc(`${a.start} · ${a.lengths.join(overlap ? " and " : " + ")} ${a.unit}${overlap ? " (concurrent)" : ""}`, 72);
+      }
+      break;
     case "run_python": sub = codeSummaryLine(a.code); break;
     case "run_shell": sub = codeSummaryLine(a.command); break;
     case "files_search": sub = trunc(String(a.query || ""), 60); break;
@@ -4110,7 +4504,7 @@ function activeDeckData() {
       if (prev) prev.visits += p.visits; else pages.set(k, {...p});
     }
     for (const f of v.threadFiles || []) files.push(f);
-    if (v.planSteps && v.planSteps.length) planSteps = v.planSteps;
+    if (v === (runningView || latestView)) planSteps = v.planSteps || [];
   }
   return {views, runningView, latestView, feed, pages: [...pages.values()], files, planSteps};
 }
@@ -4150,16 +4544,14 @@ function renderDeck() {
     const wrapBtn = el("button", "deck-wrap-btn", "Answer now");
     wrapBtn.type = "button";
     wrapBtn.title = "Ask the assistant to wrap up and answer with what it has found so far";
-    wrapBtn.onclick = async () => {
-      wrapBtn.disabled = true; wrapBtn.textContent = "Wrapping…";
-      await api(`/api/tasks/${runningView.id}/wrap`, {method: "POST", body: "{}"}).catch(() => { wrapBtn.disabled = false; wrapBtn.textContent = "Answer now"; });
-    };
-    meta.append(clk, wrapBtn);
+    wrapBtn.disabled = Boolean(runningView.wrapping);
+    if (runningView.wrapping) wrapBtn.textContent = "Wrapping…";
+    wrapBtn.onclick = () => runningView.requestWrap();
+    meta.append(clk);
+    if (runningView.canWrap) meta.append(wrapBtn);
   } else if (latestView && latestView.finished) {
     const took = clock(latestView.finished - latestView.started);
     meta.append(el("span", "", latestView.steps ? `${latestView.steps} steps · ${took}` : took));
-  } else {
-    meta.append(el("span", "", rfb?.connected ? "Live screen" : "Workspace"));
   }
 
   // Compact expandable plan progress bar (only when this thread has a plan)
@@ -4167,13 +4559,13 @@ function renderDeck() {
     const doneCount = planSteps.filter((s) => s.status === "done").length;
     const doing = planSteps.find((s) => s.status === "doing");
     const pct = Math.round((doneCount / planSteps.length) * 100);
-    const allDone = doneCount === planSteps.length;
+    const allDone = doneCount === planSteps.length && !latestView?.partial;
     planBox.hidden = false;
     planBox.replaceChildren();
     const top = el("div", "deck-plan-top");
     top.title = "Click to expand or collapse plan steps";
     top.append(
-      el("span", "deck-plan-label", doing ? doing.step : allDone ? "Plan complete" : planSteps[0].step),
+      el("span", "deck-plan-label", latestView?.partial ? "Partial result" : doing ? doing.step : allDone ? "Plan complete" : planSteps.find((s) => s.status !== "done")?.step || "Plan"),
       el("span", "deck-plan-frac", `${doneCount}/${planSteps.length} steps`)
     );
     const bar = el("div", "deck-plan-bar" + (allDone ? " all-done" : ""));
@@ -4244,8 +4636,8 @@ function renderDeck() {
     }
     for (const f of files) {
       const a = el("a", "deck-file-row");
-      a.href = f.url; a.target = "_blank"; a.rel = "noopener";
-      if (f.kind === "image") { a.onclick = (ev) => { ev.preventDefault(); lightbox(f.url, f.name); }; }
+      a.href = fileURL(f);
+      a.onclick = (event) => { event.preventDefault(); previewFile(f, placeBrowser); };
       a.append(el("span", "deck-file-name", f.name), el("span", "deck-tag", f.role || "File"));
       body.appendChild(a);
     }
@@ -4257,18 +4649,30 @@ function renderDeck() {
     const list = el("div", "deck-feed");
     for (const item of feed) {
       const row = el("div", "deck-row " + item.state + (item.preview ? " clickable" : ""));
-      const glyph = el("span", "deck-glyph", item.state === "ok" ? "✓" : item.state === "err" ? "!" : item.state === "pivot" ? "↻" : "");
+      const glyph = el("span", "deck-glyph", item.state === "ok" ? "✓" : ["err", "review"].includes(item.state) ? "!" : item.state === "pivot" ? "↻" : "");
       const main = el("div", "deck-row-main");
       main.appendChild(el("div", "deck-row-title", item.title));
       const subText = item.sub || (item.preview ? trunc(item.preview.split("\n")[0], 80) : "");
       const sub = subText ? el("div", "deck-row-sub", subText) : null;
       if (sub) main.appendChild(sub);
       if (item.preview) {
-        row.title = "Click to inspect output";
-        row.onclick = () => {
-          const open = row.classList.toggle("open");
+        row.tabIndex = 0;
+        row.setAttribute("role", "button");
+        const showOutput = (open) => {
+          row.classList.toggle("open", open);
+          row.setAttribute("aria-expanded", String(open));
+          row.title = open ? "Hide output" : "Inspect output";
           if (sub) sub.textContent = open ? item.preview : subText;
-          else if (open) main.appendChild(el("div", "deck-row-sub", item.preview));
+        };
+        showOutput(Boolean(item.expanded));
+        row.onclick = () => {
+          item.expanded = !item.expanded;
+          showOutput(item.expanded);
+        };
+        row.onkeydown = (event) => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          if (!event.repeat) row.click();
         };
       }
       const timeTxt = item.duration != null ? (item.duration < 10 ? `${item.duration.toFixed(1)}s` : clock(item.duration))
@@ -4291,41 +4695,12 @@ function renderDeck() {
     return;
   }
 
-  // Idle or direct-answer thread: Workspace Overview + Quick Actions + Recent Runs (zero dead void!)
-  if (state.conversation && state.conversation !== "check" && latestView && !feed.length) {
-    const card = el("div", "deck-card");
-    const row1 = el("div", "deck-kv");
-    row1.append(el("span", "deck-kv-k", "Tools used"), el("span", "deck-kv-v", "Direct answer (no browser or code)"));
-    card.appendChild(row1);
-    body.appendChild(card);
-  }
-
-  const st = state.status || {};
-  const card = el("div", "deck-card");
-  const sb = st.sandbox || {};
-  const disk = diskLine(sb);
-  const vmLive = Boolean(sb.healthy || (rfb && rfb.connected));
-  const vmRow = el("div", "deck-kv");
-  const vmLead = el("span", "deck-kv-k");
-  vmLead.append(el("span", "status-dot " + (vmLive ? "live" : "")), el("span", "", "Sandbox VM"));
-  vmRow.append(vmLead, el("span", "deck-kv-v", vmLive ? (disk ? `Running · ${disk}` : "Running") : "Starting…"));
-  card.appendChild(vmRow);
-
-  const modRow = el("div", "deck-kv");
-  const modName = modelName(st.remote?.model || st.models?.chat || st.model?.model) || "Local";
-  const where = st.remote?.provider === "openai" ? "Your server" : st.remote ? "Claude API" : `On ${thisMachine()}`;
-  const modBtn = el("button", "deck-kv-btn", `${modName} · ${where}`);
-  modBtn.type = "button";
-  modBtn.onclick = () => settingsUI.open("models");
-  modRow.append(el("span", "deck-kv-k", "Active model"), modBtn);
-  card.appendChild(modRow);
-
-  if (st.browser) {
-    const brRow = el("div", "deck-kv");
-    brRow.append(el("span", "deck-kv-k", "Browser"), el("span", "deck-kv-v", st.browser.running ? "Chrome ready" : "On demand"));
-    card.appendChild(brRow);
-  }
-  body.appendChild(card);
+  // Only describe the selected task. History stays in the sidebar.
+  const idle = el("div", "deck-empty");
+  idle.textContent = latestView
+    ? "No workspace steps recorded."
+    : "You’ll see each step here as the assistant works.";
+  body.appendChild(idle);
 
   const acts = el("div", "deck-actions");
   const addAct = (icoKey, label, fn) => {
@@ -4335,26 +4710,10 @@ function renderDeck() {
     b.onclick = fn;
     acts.appendChild(b);
   };
-  addAct("monitor", control ? "Watch screen" : "Take control", () => { if (rfb?.connected) setControl(!control); else notice("Waiting for screen connection…"); });
-  addAct("term", "Open terminal", () => setView("terminal"));
-  addAct("chip", "Benchmarks", () => settingsUI.open("bench"));
-  addAct("customize", `Test ${thisMachine()}`, () => showCheck());
+  if (rfb?.connected && $("shotFallback").hidden) addAct("monitor", control ? "Watch screen" : "Take control", () => setControl(!control));
+  if (shellBrowser) addAct("globe", "Open browser", () => { ownerPicked(); setView("browser"); });
+  addAct("term", "Open terminal", () => { ownerPicked(); setView("terminal"); });
   body.appendChild(acts);
-
-  const recent = (convCache || []).filter((c) => !c.conversation.startsWith("app:check-") && c.conversation !== state.conversation).slice(0, 4);
-  if (recent.length) {
-    body.appendChild(el("div", "deck-sec-lbl", "Recent tasks"));
-    const rec = el("div", "deck-recent");
-    for (const c of recent) {
-      const b = el("button", "deck-rec-item");
-      b.type = "button";
-      const stCls = ["running", "waiting", "queued", "failed", "done"].includes(c.status) ? c.status : "done";
-      b.append(el("span", "dot " + stCls), el("span", "deck-rec-title", trunc(c.title || c.prompt || "Task", 46)));
-      b.onclick = () => openConversation(c.conversation, c.title || "Task");
-      rec.appendChild(b);
-    }
-    body.appendChild(rec);
-  }
 }
 
 $("deckTabActivity")?.addEventListener("click", () => setDeckTab("activity"));
@@ -4365,14 +4724,20 @@ const settingsUI = createSettings({
   api,
   modelName,
   notice,
+  onDraft: (prompt) => { openConversation(null); addDraft(prompt); },
+  onOpen: placeBrowser,
+  onClose: () => { if (!state.conversation) refreshStarters(); placeBrowser(); },
   onRestart: () => whenDaemonReturns(() => location.reload()),
   onRunCheck: () => showCheck(),
   onReloadModels: () => { checkSetup(); loadModels(); },
-  onOpenMacBrowser: () => { showComputer(true); setView("browser"); },
+  renderChoices,
+  onAutomatic: () => switchLocal({automatic: true, name: "your assistant"}),
+  onOpenMacBrowser: () => { setView("browser"); },
 });
 $("modelsLine")?.addEventListener("click", () => settingsUI.open("models"));
-$("panelModelsBtn")?.addEventListener("click", () => settingsUI.open("models"));
 window.coderunnerShell?.onOpenSettings?.((sec) => settingsUI.open(sec || "models"));
+
+fitPanes();
 
 window.addEventListener("hashchange", () => openById(threadInAddress()));
 window.coderunnerShell?.onShowThread?.((id) => openById(id));

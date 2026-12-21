@@ -116,6 +116,17 @@ def spark(driver=NEW_DRIVER, name="NVIDIA GB10", cap="12.1", ram_gb=128):
 # ---- hardware -----------------------------------------------------------------
 
 class HardwareTests(unittest.TestCase):
+    def test_short_context_limits_mac_parallelism_even_with_plenty_of_ram(self):
+        hw = apple(64)
+        cfg = Config({"models": {"context": 12288}})
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 1)
+        cfg.set("models.context", 32768)
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 2)
+        cfg.set("models.context", 65536)
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 3)
+        cfg.set("agent.parallel_tasks", 1)
+        self.assertEqual(hardware.parallel_tasks(cfg, hw), 1)
+
     def test_free_memory_right_now_is_read_from_the_kernel(self):
         answers = {"hw.memsize": str(18 * 1024 ** 3), "kern.memorystatus_level": "34"}
         self.assertAlmostEqual(hardware.available_gb(run=lambda cmd: answers[cmd[-1]], system="Darwin"), 6.12, places=2)
@@ -264,6 +275,22 @@ class FitTests(TempHome):
         self.assertAlmostEqual(moe["tok_s"], round(0.55 * 150 / (20.42 * 3 / 35.95), 1))
         tight = hardware.Hardware("darwin", "arm64", budget_gb=need / 0.9, bandwidth_gbs=100)
         self.assertEqual(fit.estimate(catalog.get("qwen3.5-9b"), tight, 32768, "llama.cpp")["fit"], "tight")
+
+    def test_automatic_context_follows_apple_ram_model_and_manual_limits(self):
+        cfg = self.config()
+        for ram, ceiling in ((8, 16384), (18, 32768), (36, 65536), (96, 131072), (256, 262144)):
+            hw = apple(ram)
+            self.assertEqual(fit.context_target(hw, cfg, "llama.cpp"), ceiling)
+            entry = dict(catalog.get("qwen3.5-4b"), ctx_max=24576)
+            chosen = fit.candidate(entry, hw, cfg, runtime="llama.cpp")
+            self.assertLessEqual(chosen["ctx"], min(24576, ceiling))
+        self.assertEqual(fit.best_context(dict(entry, ctx_max=4096), hw, runtime="llama.cpp")["ctx"], 4096)
+        self.assertEqual(fit.best_context(entry, hw, runtime="llama.cpp")["ctx"], 24576)
+        self.assertEqual(fit.best_context(dict(entry, ctx_max=4096), hw, target=0, runtime="llama.cpp")["ctx"], 4096)
+        self.assertGreater(fit.candidate(dict(entry, ctx_max=None), hw, cfg, runtime="llama.cpp")["ctx"], 0)
+        cfg.set("models.context", 16384)
+        self.assertEqual(fit.context_target(hw, cfg, "llama.cpp"), 16384)
+        self.assertEqual(fit.context_target(hw, self.config(context=32768), "llama.cpp"), 32768)
 
     def test_context_drops_before_tier(self):
         entry = catalog.get("qwen3.5-9b")
@@ -695,6 +722,8 @@ class HubTests(TempHome):
         self.assertIn("No model could be set up: Hugging Face is limiting requests", result["error"])
         self.assertEqual(rt.pulled, [])
 
+    # Exercise all eight ranges and verification without allocating a 256 MiB model.
+    @mock.patch.object(hub_module, "PARALLEL_MIN", 4 << 20)
     def test_a_file_at_a_plain_address_comes_in_as_many_ranges_as_asked_and_resumes_with_more(self):
         blob = os.urandom(hub_module.PARALLEL_MIN + 12_345)
         seen = []
@@ -932,6 +961,18 @@ class SmokeTestTests(unittest.TestCase):
         text = '<tool_call>{"name": "add_numbers", "arguments": {"a": 3, "b": 7}}</tool_call>'
         result, checks, _ = self.run_against({"add": {"content": text}})
         self.assertTrue(checks["tool_arguments"]["passed"], checks["tool_arguments"])
+
+    def test_keyword_matches_and_extra_calls_do_not_demonstrate_capability(self):
+        extra = tool_call("get_weather", {"city": "Paris"})
+        result, checks, _ = self.run_against({
+            "ready": {"content": "not ready"},
+            "colour": {"content": "green, not red"},
+            "weather": {"tool_calls": [tool_call("get_weather", {"city": "Paris, Texas"})]},
+            "add": {"tool_calls": [*GOOD["add"]["tool_calls"], extra]},
+        }, vision=True)
+        self.assertFalse(result["passed"])
+        self.assertTrue(all(c["passed"] is False for c in checks.values()), checks)
+        self.assertTrue(smoketest.check_weather({"tool_calls": [tool_call("get_weather", {"city": "Paris, France"})]})[0])
 
     def test_wrong_arguments_fail(self):
         # The failure seen with a 1.7B model: it reported 13 instead of 10.
@@ -3005,6 +3046,37 @@ class StartChoiceTests(TempHome):
         manager.chat_for_start(self.cfg, self.hw, free_gb=12.0)
         with mock.patch.object(runtimes.LlamaCppRuntime, "running", return_value=True):
             self.assertFalse(manager.chat_for_start(self.cfg, self.hw, free_gb=6.0)["low_memory"])
+
+    def test_automatic_context_can_shrink_and_grow_on_a_cold_start_without_switching_models(self):
+        self.cfg.set("models.auto_context", True)
+        self.cfg.set("models.low_memory", {})
+        hw = apple(36)
+        roomy = manager.chat_for_start(self.cfg, hw, free_gb=25)
+        self.assertEqual(roomy["context"], 65536)
+        entry = catalog.get("bonsai-2.5-27b")
+        small = fit.estimate(entry, hw, 16384, "llama.cpp")
+        free = small["need_gb"] + manager.MEMORY_MARGIN_GB + 0.01
+        busy = manager.chat_for_start(self.cfg, hw, free_gb=free)
+        self.assertEqual(busy["context"], 16384)
+        self.assertEqual(self.active(), entry["id"])
+        manager.use_for_run(self.cfg, busy)
+        self.assertEqual(self.cfg.get("models.context"), 16384)
+        self.assertEqual(self.cfg.saved("models.context"), 32768)
+        self.assertEqual(manager.chat_in_use(self.cfg)["context"], 16384)
+        with mock.patch.object(runtimes.LlamaCppRuntime, "running", return_value=True):
+            self.assertEqual(manager.chat_for_start(self.cfg, hw, free_gb=25)["context"], 16384)
+        self.assertEqual(manager.chat_for_start(self.cfg, hw, free_gb=25)["context"], 65536)
+
+    def test_pressure_below_every_window_never_reverts_to_the_largest_allocation(self):
+        self.cfg.set("models.auto_context", True)
+        low = manager.chat_for_start(self.cfg, self.hw, free_gb=1)
+        self.assertTrue(low["low_memory"])
+        self.assertEqual(low["context"], min(fit.CONTEXTS))
+        self.cfg.set("models.low_memory", {})
+        busy = manager.chat_for_start(self.cfg, apple(36), free_gb=1)
+        self.assertFalse(busy["low_memory"])
+        self.assertEqual(busy["context"], min(fit.CONTEXTS))
+        self.assertEqual(self.cfg.saved("models.context"), 32768)
 
     def test_without_a_record_nothing_is_chosen(self):
         self.cfg.set("models.low_memory", {})

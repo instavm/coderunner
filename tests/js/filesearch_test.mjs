@@ -246,4 +246,28 @@ const names = (finder) => finder.state.items.map((f) => f.name);
   assert.equal(other.state.phase, "off");
 }
 
+// The full search view retains non-filesystem results and changes the query when only the filter changes.
+{
+  const d = daemon(SHARED);
+  const finder = fileSearch({get: d.get, changed: () => {}, wait: 0, expanded: true});
+  finder.update("lease");
+  await pause(15);
+  finder.update("lease", "mail");
+  await pause(15);
+  assert.ok(d.fulls()[0].signal.aborted);
+  assert.match(d.fulls()[1].path, /&kind=mail&/);
+  d.fulls()[1].resolve([{path: "mail://inbox/9", kind: "mail", snippet: "Lease terms"}, {path: "unknown://x"}]);
+  await pause(0);
+  assert.deepEqual(names(finder), ["Mail"]);
+  assert.equal(finder.state.items[0].snippet, "Lease terms");
+}
+const {destination} = await import(new URL("destination.js", new URL(process.argv[2], `file://${process.cwd()}/`)));
+assert.equal(destination({remote: {provider:"openai", hosted:true}}).target, "OpenAI");
+assert.equal(destination({remote: {provider:"openai", host:"api.openai.com"}}).cloud, true);
+assert.equal(destination({remote: {provider:"openai", host:"models.lan"}}).label, "models.lan");
+assert.equal(destination({remote: {host:"models.lan"}, model: {base_url:"http://localhost:8080"}}).label, "models.lan");
+assert.equal(destination({remote: {provider:"openai", hosted:true, host:"other.example"}}).target, "other.example");
+assert.equal(destination({remote: {provider:"anthropic"}}).target, "Anthropic");
+assert.equal(destination({model: {base_url:"http://localhost:8080/v1"}}).kind, "local");
+assert.equal(destination({model: {base_url:"https://inference.lan/v1"}}).kind, "server");
 console.log("ok");

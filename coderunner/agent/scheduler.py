@@ -25,6 +25,7 @@ import hashlib
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta, tzinfo
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
@@ -165,6 +166,14 @@ def _zone(name: str | None) -> tzinfo:
 
 
 class Scheduler:
+    @staticmethod
+    def checked_reply(row: dict, reply: str, *, incomplete: bool, in_app: bool = False) -> str:
+        """Incomplete watches must reach _run as failures, never as new observations."""
+        if row.get("on_change") and incomplete:
+            detail = "; see the task for details" if in_app else ""
+            raise RuntimeError("could not verify the latest observation" + detail)
+        return reply
+
     def __init__(self, store, audit, run_task: RunTask, deliver: Deliver, tz: str | None = None,
                  run_timeout: float | None = 900):
         self.store = store
@@ -195,8 +204,9 @@ class Scheduler:
         if next_run is None:
             raise ValueError(f"{spec!r} is in the past")
         cursor = self.store.execute(
-            "INSERT INTO schedules(name, spec, prompt, channel, chat_id, next_run, last_status, enabled, on_change, created) "
-            "VALUES (?, ?, ?, ?, ?, ?, '', 1, ?, ?)",
+            "INSERT INTO schedules(name, spec, prompt, channel, chat_id, next_run, last_status, enabled, "
+            "on_change, created, run_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, '', 1, ?, ?, hex(randomblob(16)))",
             (name, spec, prompt, channel or "", str(chat_id or ""), next_run.timestamp(),
              1 if on_change else 0, current.timestamp()),
         )
@@ -239,9 +249,14 @@ class Scheduler:
             changes.update(spec=spec, next_run=next_run.timestamp(), enabled=1)
         if not changes:
             return row
+        # An edited subject needs a new baseline, even if the first value happens
+        # to match. A title or cadence change leaves the observation intact.
+        if any(key in changes and changes[key] != row[key] for key in ("prompt", "on_change")):
+            changes.update(last_run=None, last_success=None, last_status="", last_reply="", last_digest="",
+                           run_key=os.urandom(16).hex())
         columns = ", ".join(f"{column} = ?" for column in changes)     # names from the fixed set above
         self.store.execute(f"UPDATE schedules SET {columns} WHERE id = ?", (*changes.values(), id))
-        self.audit.write("schedule.update", id=id, fields=sorted(set(changes) - {"next_run", "enabled"}),
+        self.audit.write("schedule.update", id=id, fields=sorted(changes.keys() & {"spec", "name", "prompt", "on_change"}),
                          spec=changes.get("spec", row["spec"]),
                          **({"next_run": datetime.fromtimestamp(changes["next_run"], self.tz).isoformat()}
                             if "next_run" in changes else {}))
@@ -264,7 +279,7 @@ class Scheduler:
                 raise ValueError(f"{row['spec']!r} is in the past; add a new schedule instead")
             self.store.execute("UPDATE schedules SET enabled = 1, next_run = ? WHERE id = ?", (next_run.timestamp(), id))
         elif not enabled:
-            self.store.execute("UPDATE schedules SET enabled = 0 WHERE id = ?", (id,))
+            self.store.execute("UPDATE schedules SET enabled = 0, run_key = hex(randomblob(16)) WHERE id = ?", (id,))
         self.audit.write("schedule.enable" if enabled else "schedule.disable", id=id)
         return True
 
@@ -333,18 +348,39 @@ class Scheduler:
 
     @staticmethod
     def _reply_digest(text: str) -> str:
-        """Stable normalized digest for diff-aware on_change routines (ignores whitespace/case/clock jitter)."""
-        norm = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm|utc|ist|pst|est)?\b", "", text.lower())
-        norm = " ".join(re.findall(r"[a-z0-9₹$€£¥.%+-]+", norm))
+        """Ignore observation timestamps while preserving event times and multilingual replies."""
+        norm = unicodedata.normalize("NFC", text).casefold()
+        clock = r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|utc|ist|pst|est))?\b"
+        norm = re.sub(r"\b(?:last )?checked (?:at )?" + clock, "", norm)
+        # A trailing price observation, e.g. '€329 at 10:00'. Keep 'departure at 10:00'.
+        norm = re.sub(r"([₹$€£¥]\s*[\d.,]+ at )" + clock + r"(?=\s*[.!]?\s*$)", r"\1", norm)
+        norm = " ".join(norm.replace("**", "").replace("`", "").split())
+        # Compare exact, standalone currency values without floating point.
+        # Do not collapse symbols into codes, exchange currencies, or remove
+        # qualifications such as a billing period or a conditional discount.
+        unit = r"(?:usd|gbp|eur|inr|cad|aud|nzd|jpy|chf|[$€£¥₹])"
+        value = r"(?:0|[1-9]\d{0,16})(?:\.\d{1,2})?"
+        if price := re.fullmatch(rf"({unit})\s*({value})|({value})\s*({unit})", norm):
+            whole, _, fraction = (price[2] or price[3]).partition(".")
+            norm = f"{price[1] or price[4]} {whole}.{fraction.ljust(2, '0')}"
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
 
     async def _run(self, row: dict, started: float) -> None:
         clock, stage = time.monotonic(), "run"
+        text = ""
         digest = str(row.get("last_digest") or "")
         saved_reply = str(row.get("last_reply") or "")
+        # A complete stored reply can be compared across normalization upgrades.
+        if digest and saved_reply and len(saved_reply) < 1200:
+            digest = self._reply_digest(saved_reply)
         try:
             text = await asyncio.wait_for(self.run_task(row), self.run_timeout)
             text = "" if text is None else str(text)
+            # A check may finish after a pause, edit or removal. SQLite can
+            # even reuse a deleted routine's numeric ID for another routine.
+            current = self.get(row["id"])
+            if not current or current["run_key"] != row["run_key"]:
+                return
             if text.strip():
                 new_digest = self._reply_digest(text)
                 if row.get("on_change") and digest and new_digest == digest:
@@ -357,15 +393,19 @@ class Scheduler:
                     saved_reply = text[:1200]
                     status = "changed" if row.get("on_change") else "ok"
             else:
-                status = "ok"
+                status = "no_result" if row.get("on_change") else "ok"
         except Exception as exc:
             reason = f"timed out after {self.run_timeout}s" if isinstance(exc, asyncio.TimeoutError) else (
                 str(exc) or type(exc).__name__)
             status = f"error: {reason}" if stage == "run" else f"error: delivery failed: {reason}"
         status = status[:500]
-        self.store.execute(
-            "UPDATE schedules SET last_run = ?, last_status = ?, last_digest = ?, last_reply = ? WHERE id = ?",
-            (started, status, digest, saved_reply, row["id"]),
+        success = started if status in ("unchanged", "changed", "ok") and text.strip() else None
+        saved = self.store.execute(
+            "UPDATE schedules SET last_run = ?, last_status = ?, last_digest = ?, last_reply = ?, "
+            "last_success = COALESCE(?, last_success) WHERE id = ? AND run_key = ?",
+            (started, status, digest, saved_reply, success, row["id"], row["run_key"]),
         )
+        if not saved.rowcount:
+            return
         self.audit.write("schedule.run", id=row["id"], name=row["name"], status=status,
                          seconds=round(time.monotonic() - clock, 3))

@@ -482,14 +482,16 @@ def _prompt_key(approval: dict) -> str:
     return f"{approval['id']}:{(approval.get('detail') or {}).get('tries', 0)}"
 
 
-def _chat_once(config: Config, message: str, conversation: str) -> str:
+def _chat_once(config: Config, message: str, conversation: str, *, reviewed: str = "") -> str:
     result: dict = {}
+    body = {"message": message, "conversation": conversation}
+    if reviewed:
+        body.update(confirm_remote=True, remote_review=reviewed)
 
     def worker():
         try:
             # Long tasks (a browser search with a local model) can take far longer than an API call.
-            result["reply"] = _admin(config, "POST", "/api/chat", {"message": message, "conversation": conversation},
-                                     timeout=CHAT_TIMEOUT)["reply"]
+            result.update(_admin(config, "POST", "/api/chat", body, timeout=CHAT_TIMEOUT))
         except Exception as exc:
             result["reply"] = f"Error: {exc}"
 
@@ -509,7 +511,14 @@ def _chat_once(config: Config, message: str, conversation: str) -> str:
         except Exception:
             pass
         thread.join(1)
-    return result.get("reply", "")
+    if result.get("remote_review") and not reviewed:
+        target = result["destination"]
+        warning = (f"Send this message and relevant history to {target}? Files, recognized text, web pages "
+                   "and tool results may also be shared for this task. API charges may apply.")
+        if sys.stdin.isatty() and input(warning + " [y/N] ").strip().lower() in {"y", "yes"}:
+            return _chat_once(config, message, conversation, reviewed=result["remote_review"])
+        return f"Nothing sent to {target}. Remote requests require confirmation in an interactive session."
+    return result.get("reply", result.get("error", ""))
 
 
 def _record(voice) -> str | None:
@@ -936,7 +945,7 @@ def cmd_files(args, config: Config) -> int:
         # coderunner files sources [add|remove <mail|messages|notes|calendar>]
         words = args.target or []
         if len(words) == 2 and words[0] in ("add", "remove"):
-            _print(_admin(config, "POST", "/api/files", {f"source_{words[0]}": words[1]}))
+            _print(_admin(config, "POST", "/api/files", {f"source_{words[0]}": words[1], "search_only": words[0] == "add"}))
         elif words:
             print("Usage: coderunner files sources [add|remove mail|messages|notes|calendar]")
             return 2

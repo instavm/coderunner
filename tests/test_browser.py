@@ -35,6 +35,7 @@ class FakeBrowser:
 
     def __init__(self):
         self.calls = []
+        self._next_target = 2
         self.pages = {"P1": {"url": "about:blank", "title": ""}}
         self.titles = {}
         self.ax = []
@@ -90,7 +91,11 @@ class FakeBrowser:
                 raise CDPError("No target with given id found")
             return {"targetInfo": {"targetId": params["targetId"], "type": "page", **self.pages[params["targetId"]]}}
         if method == "Target.createTarget":
-            target = f"P{len(self.pages) + 1}"
+            # Closing a background tab must not make the next open overwrite a surviving page.
+            while f"P{self._next_target}" in self.pages:
+                self._next_target += 1
+            target = f"P{self._next_target}"
+            self._next_target += 1
             self.pages[target] = {"url": params["url"], "title": ""}
             return {"targetId": target}
         if method == "Target.attachToTarget":
@@ -401,6 +406,33 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(refs[3]["password"])
         self.assertEqual(refs[4]["name"], "Buy now")
 
+    def test_disclosure_state_is_available_to_the_click_judge(self):
+        tree = [ax(1, "RootWebArea", children=[2, 3]),
+                ax(2, "button", "Rates", parent=1, backend=22, expanded=False),
+                ax(3, "button", "Next", parent=1, backend=23)]
+        _, refs = render_ax(tree, "https://shop.example/")
+        self.assertIs(refs[1]["expanded"], False)
+        self.assertNotIn("expanded", refs[2])
+
+    def test_control_confirmation_requires_the_same_target_and_explicit_state(self):
+        def control(value):
+            tree = [ax(1, "RootWebArea", children=[2]),
+                    ax(2, "button", "Pin", parent=1, backend=22, pressed=value)]
+            content, refs = render_ax(tree)
+            self.assertIn('button "Pin" ' + {"false": "unpressed", "true": "pressed", "mixed": "mixed"}[value],
+                          content)
+            return refs[1]
+
+        before, after = control("false"), control("true")
+        plan = {"hit": "element", "toggles": {"pressed": False}}
+        changed = broker_module._control_changed
+        self.assertTrue(changed(before, plan, after))
+        for other in (before, {}, control("mixed"), dict(after, backend=23), dict(after, name="Other"),
+                      dict(after, role="tab")):
+            self.assertFalse(changed(before, plan, other), other)
+        self.assertFalse(changed(before, dict(plan, hit=24), after))
+        self.assertFalse(changed(before, dict(plan, toggles={"pressed": True}), after))
+
     def test_result_lists_keep_each_entrys_values(self):
         def card(first, logo, stop, button):
             return [ax(first, "listitem", parent=1, children=[first + 1, first + 2, first + 3], backend=first),
@@ -413,7 +445,7 @@ class RenderTests(unittest.TestCase):
         nodes += card(10, "IndiGo", "Direct", 300) + card(20, "IndiGo", "Direct", 301)
         content, _ = render_ax(nodes)
         self.assertEqual(content.splitlines(), [
-            '[1] radio "One-way" checked',                  # its label is not repeated under it
+            '[1] radio "One-way" checked (current choice)',                  # its label is not repeated under it
             "IndiGo Direct", '[2] button "View details"',
             "IndiGo Direct", '[3] button "View details"'])   # each result keeps its airline and stops
 
@@ -927,6 +959,54 @@ class OwnTabsTests(BrokerTestCase):
         return current_run.set(SimpleNamespace(conversation=conversation, content_tainted=False,
                                                private_sources=set(), shared=set()))
 
+    async def test_pending_numeric_tab_beats_edited_tabs_without_expanding_the_limit(self):
+        token = self.as_task("app:forms")
+        try:
+            await self.broker.open("https://index.example/")
+            first = self.broker._active
+            current_run.get()._pending_browser_tabs = {self.broker._tab_id(first)[1:]}
+            for host in ("notes", "schedule"):
+                await self.broker.open(f"https://{host}.example/")
+                self.broker._edited.add(self.broker._active)
+            await self.broker.open("https://lookup.example/")
+            self.assertIn(first, self.launcher.browser.pages)
+            self.assertIn("P1", self.launcher.browser.pages)
+            self.assertEqual(len(self.broker._edited), 1)
+            self.assertEqual(len(self.broker._opened), 3)
+            self.broker.release("app:forms")
+            self.assertFalse(self.broker._edited)
+        finally:
+            current_run.reset(token)
+
+    async def test_grouped_tabs_have_distinct_stable_controls_and_route_to_their_owner(self):
+        token = self.as_task("app:compare")
+        try:
+            await self.broker.open("https://fares.example/")
+            self.launcher.browser.ax = SHOP_AX
+            await self.broker.snapshot()
+            first = self.broker._active
+            original = set(self.broker._refs[first])
+            self.assertTrue(original)
+            ref = min(original)
+            label = self.broker._label(ref, None)
+            self.assertTrue(label)
+            await self.broker.open("https://shop.example/")
+            second = self.broker._active
+            self.assertNotEqual(first, second)
+            self.assertFalse(original & set(self.broker._refs[second]))
+            self.assertEqual(self.broker._label(ref, None), label)
+            self.assertEqual(await self.broker._target_for_ref(None, ref), first)
+            await self.broker.snapshot()
+            self.assertEqual(original, set(self.broker._refs[first]))
+            other = self.as_task("app:other")
+            try:
+                self.assertEqual(self.broker._label(ref, None), "")
+                self.assertEqual(self.broker.link_destination(ref), "")
+            finally:
+                current_run.reset(other)
+        finally:
+            current_run.reset(token)
+
     async def test_each_task_keeps_to_its_own_tabs(self):
         from coderunner.browser import broker as broker_module
         a = self.as_task("app:a")
@@ -976,7 +1056,10 @@ class OwnTabsTests(BrokerTestCase):
         a = self.as_task("app:a")
         await self.broker.open("https://fares.example/")
         browser, tab_a = self.launcher.browser, self.broker._active
-        fronts = lambda: [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+
+        def fronts():
+            return [sid[2:] for name, _, sid in browser.calls if name == "Page.bringToFront"]
+
         await self.broker.snapshot()
         await self.broker.snapshot()
         current_run.reset(a)
@@ -1023,6 +1106,18 @@ class OwnTabsTests(BrokerTestCase):
 
 
 class TabTidyTests(BrokerTestCase):
+    async def test_returning_to_a_working_tab_protects_it_before_opening_another_page(self):
+        await self.broker.open("https://form.example/")
+        form = self.broker._active
+        await self.broker.open("https://directory.example/")
+        directory = self.broker._active
+        await self.broker.snapshot(tab=self.broker._tab_id(form))
+        await self.broker.open("https://details.example/")
+        await self.broker.open("https://prices.example/")
+        self.assertIn(form, self.launcher.browser.pages)
+        self.assertNotIn(directory, self.launcher.browser.pages)
+        self.assertIn("P1", self.launcher.browser.pages)
+
     async def test_the_assistants_older_tabs_close_as_new_ones_open_and_after_a_task(self):
         from coderunner.browser import broker as broker_module
         for n in range(8):                                  # eight pages opened one after another, none closed
@@ -1143,6 +1238,14 @@ class RecoveryTests(BrokerTestCase):
 class InteractionPolicyTests(BrokerTestCase):
     browser_config = {"allow": ["shop.example"]}
     rules = [{"kind": "browser.interact", "target": "shop.example", "decision": "allow"}]
+
+    async def test_truncated_snapshot_distinguishes_loaded_content_and_a_continuation(self):
+        from coderunner.browser.page import continuation
+        lines = ["News", "Item " * 500, '[312] button "Load 8 more entries"']
+        text = self.broker._fitted("sample", "https://example.org/items", lines, 450)
+        self.assertIn("[312]", text)
+        self.assertIsNone(continuation('\n'.join(lines + lines)))
+        self.assertIsNone(continuation('[3] button "Show 8 more entries and submit"'))
 
     async def test_a_click_that_changes_nothing_says_what_it_landed_on(self):
         browser, _ = await self.load_shop()
@@ -1694,6 +1797,95 @@ class InteractionPolicyTests(BrokerTestCase):
 
 
 class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_invalid_read_targets_never_default_to_the_active_tab(self):
+        from coderunner.agent.tools import browser_tools
+
+        broker = SimpleNamespace(**{op: mock.AsyncMock(return_value={"ok": False, "error": "No open tab"})
+                                    for op in ("snapshot", "items", "find")})
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
+        for name, op in (("snapshot", "snapshot"), ("list", "items"), ("find", "find")):
+            for tab in ("", 0, None):
+                result = await tools["browser_" + name].handler({"tab": tab, "text": "train"}, SimpleNamespace(tainted=True))
+                self.assertIn("No open tab", result)
+                self.assertEqual(getattr(broker, op).await_args.kwargs["tab"], str(tab))
+
+    async def test_actions_keep_the_requested_tab_and_reject_mixed_batches_before_acting(self):
+        from coderunner.agent.tools import browser_tools
+
+        actions = {"click": {"ref": 7}, "type": {"ref": 8, "text": "olive"},
+                   "select": {"ref": 9, "option": "blue"}, "press": {"key": "Tab"}, "scroll": {}, "back": {}}
+        broker = SimpleNamespace(**{op: mock.AsyncMock(return_value={"ok": True, "tab": "m3"}) for op in actions})
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=True, trail=[])
+        for op, args in actions.items():
+            tool = tools["browser_" + op]
+            self.assertIn("tab", tool.parameters["properties"])
+            await tool.handler(dict(args, tab="m3"), ctx)
+            handler = getattr(broker, op)
+            self.assertEqual(handler.await_args.kwargs["tab"], "m3")
+            self.assertTrue(handler.await_args.kwargs["tainted"])
+            handler.reset_mock()
+        steps = [dict(actions[op], action=op) for op in ("click", "type", "select", "press")]
+        batch = tools["browser_batch"]
+        rejected = await batch.handler({"tab": "m3", "steps": steps + [dict(steps[0], tab="m4")]}, ctx)
+        self.assertIn("No steps were taken", rejected)
+        broker.click.assert_not_awaited()
+        broker._visible_ref = lambda ref, tab=None: {} if ref == 9 and tab == "m3" else {"name": "field"}
+        rejected = await batch.handler({"tab": "m3", "steps": steps}, ctx)
+        self.assertIn("different tab", rejected)
+        broker.click.assert_not_awaited()
+        del broker._visible_ref
+        # This path exercises a successful sequence. An unobserved click
+        # must stop the batch and is tested separately.
+        broker.click.return_value = {"ok": True, "tab": "m3", "control_changed": True, "changes": "+ Form expanded"}
+        await batch.handler({"tab": "m3", "steps": steps}, ctx)
+        for step in steps:
+            handler = getattr(broker, step["action"])
+            handler.assert_awaited_once()
+            self.assertEqual(handler.await_args.kwargs["tab"], "m3")
+
+    async def test_focus_evidence_cannot_release_a_later_submit_or_keypress(self):
+        from coderunner.agent.tools import browser_tools
+
+        broker = SimpleNamespace(
+            click=mock.AsyncMock(return_value={"ok": True, "focus_changed": True, "changes": broker_module.NO_CHANGE}),
+            type=mock.AsyncMock(), press=mock.AsyncMock(),
+            _visible_ref=lambda ref, tab=None: {"role": "textbox", "text_focus": False})
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
+        for last in (dict(action="type", ref=3, text="Example", submit=True), dict(action="press", key="Enter")):
+            steps = [dict(action="click", ref=2), dict(action="click", ref=3), last]
+            ctx = SimpleNamespace(tainted=False, trail=[])
+            result = await tools["browser_batch"].handler(dict(steps=steps), ctx)
+            self.assertIn("batch stopped after step 1", result)
+            broker.click.assert_awaited_once_with(2, tainted=False)
+            broker.click.reset_mock()
+            broker.type.assert_not_awaited()
+            broker.press.assert_not_awaited()
+
+    async def test_focus_and_type_share_one_action_only_on_the_same_textbox(self):
+        from coderunner.agent.tools import browser_tools
+        broker = SimpleNamespace(click=mock.AsyncMock(return_value={"ok": True, "control_changed": True, "changes": "+ Expanded"}),
+                                 type=mock.AsyncMock(return_value={"ok": True, "changes": "+ Typed"}))
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=True, trail=[])
+        cases = [({"role": role}, ref, count) for role, ref, count in
+                 (("textbox", 3, 0), ("searchbox", 3, 0), ("button", 3, 1), ("textbox", 4, 1), ("combobox", 3, 1))]
+        cases.extend([({"role": "combobox", "text_focus": False}, 3, 0),
+                      ({"role": "combobox", "text_focus": True}, 3, 0),
+                      ({"role": "combobox", "text_focus": False}, 4, 1)])
+        for field, second, clicks in cases:
+            broker._visible_ref = lambda ref, tab=None, field=field: field
+            steps = [{"action": "click", "ref": 3}, {"action": "type", "ref": second, "text": "West"}]
+            await tools["browser_batch"].handler({"steps": steps, "tab": "m2"}, ctx)
+            self.assertEqual(broker.click.await_count, clicks)
+            broker.type.assert_awaited_once_with(second, "West", submit=False, pick=True, tab="m2", tainted=True)
+            broker.click.reset_mock()
+            broker.type.reset_mock()
+        for flag in ("submit", "pick"):
+            reply = await tools["browser_type"].handler({"ref": 3, "text": "West", flag: "false"}, ctx)
+            self.assertIn("Nothing was typed", reply)
+            broker.type.assert_not_awaited()
+
     async def test_changes_say_how_many_and_a_snapshot_reads_on(self):
         from coderunner.agent.tools import browser_tools
         asked = []
@@ -1839,6 +2031,33 @@ class BrowserToolTextTests(unittest.IsolatedAsyncioTestCase):
 class ReadinessTests(BrokerTestCase):
     browser_config = {"allow": ["shop.example"]}
     rules = [{"kind": "browser.interact", "target": "shop.example", "decision": "allow"}]
+
+    async def test_cache_bypass_is_tab_scoped_and_restored_even_on_failure(self):
+        browser, _ = await self.load_shop()
+        url = "https://shop.example/stock"
+        self.assertTrue((await self.broker.open(url))["ok"])
+        self.assertEqual(browser.sent("Network.setCacheDisabled"), [])
+        with mock.patch.object(self.broker, "_goto", side_effect=BrowserError("Load failed")):
+            self.assertFalse((await self.broker.open(url, fresh=True))["ok"])
+        sid = await self.broker._session(self.broker._active)
+        self.assertEqual([(s, p["cacheDisabled"]) for m, p, s in browser.calls if m == "Network.setCacheDisabled"],
+                         [(sid, True), (sid, False)])
+
+    async def test_no_cached_success_when_the_browser_cannot_refresh(self):
+        browser, _ = await self.load_shop()
+        handle = browser.handle
+
+        def unsupported(method, params, sid):
+            if method == "Network.setCacheDisabled":
+                raise CDPError("Unsupported command")
+            return handle(method, params, sid)
+
+        browser.handle = unsupported
+        before = browser.sent("Page.navigate")
+        result = await self.broker.open("https://shop.example/stock", fresh=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("cache", result["error"])
+        self.assertEqual(browser.sent("Page.navigate"), before)
 
     async def test_a_page_is_read_once_parsed(self):
         browser, _ = await self.load_shop()
@@ -2242,6 +2461,19 @@ class ApprovalContentTests(BrokerTestCase):
 
     def mouse_presses(self, browser):
         return [p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"]
+
+    async def test_payment_with_same_label_but_different_destination_or_amount_is_stopped(self):
+        browser, _ = await self.load_shop()
+        self.judge.WORDS = ()  # a mistaken classification must not remove the approval
+        self.answers["browser.sensitive"] = True
+        for changed in (["/other", "post", "", ["USD 41"]], ["/pay", "post", "", ["USD 49"]]):
+            browser.labels[111]["binding"] = ["/pay", "post", "", ["USD 41"]]
+            self.while_asking = lambda changed=changed: browser.labels[111].update(binding=changed)
+            result = await self.broker.click(4)
+            self.assertFalse(result["ok"])
+            self.assertIn("nothing was clicked", result["error"])
+            self.assertEqual(self.approvals[-1].kind, "browser.sensitive")
+            self.assertEqual(self.mouse_presses(browser), [])
 
     async def test_click_approval_is_bound_to_the_element(self):
         browser, _ = await self.load_shop()
@@ -2788,6 +3020,22 @@ document.getElementById('root').addEventListener('click', (e) => {
 
 class _Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/gauge":
+            self.send_response(302)
+            self.send_header("Location", "/levels")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            return
+        if self.path == "/levels":
+            self.server.reads += 1
+            body = f"<title>River</title><h1>Water level {self.server.level} cm</h1>".encode()
+            self.send_response(200)
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/slow":
             time.sleep(1.2)
             body = b"12 trains found, the first at 06:10" if self.headers.get("X-Where") == "late" else \
@@ -2806,6 +3054,7 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
         port = str(self.server.server_port).encode()
         body = FIXTURE.replace(b"PORT", port) if self.path == "/" else DRAWN if self.path == "/drawn" else \
             CONTROLS if self.path == "/controls" else LISTING if self.path == "/list" else \
+            b"".join(b'<a href="/workshop/%d">Details</a>' % i for i in range(5)) if self.path == "/workshops" else \
             RESULTS if self.path == "/results" else \
             WORDLESS if self.path == "/boxes" else FETCHING if self.path == "/fetching" else \
             SUPPORT if self.path == "/support" else DATES if self.path == "/dates" else \
@@ -2862,6 +3111,236 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         sid = await self.broker._session(self.broker._active)
         found = await self.broker._send(sid, "Runtime.evaluate", {"expression": expression, "returnByValue": True})
         return found["result"].get("value")
+
+    async def test_fresh_open_and_follow_up_revisit_reach_a_cacheable_source(self):
+        from coderunner.agent import RunContext
+        from coderunner.agent.tools import browser_tools
+        from fakes import Svc
+
+        svc = Svc()
+        svc.browser = self.broker
+        opener = next(tool for tool in browser_tools(svc) if tool.name == "browser_open")
+        url = self.base + "/levels"
+        self.server.reads, self.server.level = 0, 38
+        # An earlier task can already have populated Chromium's own HTTP cache.
+        self.assertIn("Water level 38 cm", (await self.broker.open(url))["content"])
+        ctx = RunContext(conversation="river", origin="bench")
+        self.server.level = 57
+        refreshed = await opener.handler({"url": url, "fresh": True}, ctx)
+        self.assertIn("Water level 57 cm", refreshed)
+        self.server.level = 62
+        revisit = await opener.handler({"url": url}, ctx)
+        self.assertIn("Water level 62 cm", revisit)
+        self.assertEqual(self.server.reads, 3)
+
+    async def test_follow_up_via_redirect_reads_new_value_once_after_another_tab(self):
+        from coderunner.agent import Agent, RunContext, build_registry
+        from coderunner.core.llm import LLM
+        from fakes import FakeOpenAI, Svc, tool_call
+
+        self.server.reads, self.server.level = 0, 34
+        shortcut, address = self.base + "/gauge", self.base + "/levels"
+        ctx = RunContext("gauge")
+
+        def change_limit(request):
+            self.server.level = 68
+            ctx.inbox.append({"id": "change", "text": "Reload the levels page via the original link. Is it above 50 cm now?"})
+            return {"role": "assistant", "content": "The level is 34 cm."}
+
+        def report(request):
+            last = next(m["content"] for m in reversed(request["messages"]) if m["role"] == "tool")
+            return {"role": "assistant", "content": "Yes, 68 cm." if "68 cm" in last else "No, 34 cm."}
+
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser = self.broker
+            svc.llm = LLM(fake.base_url, "test")
+            self.addAsyncCleanup(svc.llm.aclose)
+            fake.script = [
+                tool_call("browser_open", {"url": shortcut}, "river"),
+                tool_call("browser_open", {"url": self.base + "/support"}, "support"),
+                change_limit,
+                tool_call("browser_open", {"url": shortcut}, "revisit"),
+                tool_call("browser_open", {"url": address}, "same-reading"),
+                report,
+            ]
+            reply = await Agent(svc, svc.llm, build_registry(svc)).run(ctx, "Check the river level and the support page.")
+            readings = {m["tool_call_id"]: m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"}
+            self.assertIn("34 cm", readings["river"])
+            self.assertIn("68 cm", readings["revisit"])
+            self.assertIn("68 cm", readings["same-reading"])
+            self.assertIn("68 cm", reply)
+            self.assertEqual(self.server.reads, 2)
+            self.assertEqual([e["url"] for e in ctx.trail if e["action"] == "open"],
+                             [address, self.base + "/support", address])
+
+    async def test_named_snapshot_reads_its_own_tab_after_an_intervening_lookup(self):
+        from coderunner.agent import Agent, RunContext, build_registry
+        from coderunner.core.llm import LLM
+        from fakes import FakeOpenAI, Svc, tool_call
+
+        def read_catalog(request):
+            first = next(m["content"] for m in request["messages"] if m["role"] == "tool")
+            catalog = next(line[5:] for line in first.splitlines() if line.startswith("tab: "))
+            return tool_call("browser_snapshot", {"tab": catalog}, "snapshot")
+
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser = self.broker
+            svc.llm = LLM(fake.base_url, "test")
+            self.addAsyncCleanup(svc.llm.aclose)
+            svc.registry = build_registry(svc)
+            fake.script = [
+                tool_call("browser_open", {"url": self.base + "/list"}, "catalog"),
+                tool_call("browser_open", {"url": self.base + "/support"}, "support"),
+                tool_call("browser_find", {"text": "contact"}, "lookup"),
+                read_catalog,
+                {"role": "assistant", "content": "Checked both pages."},
+            ]
+            await Agent(svc, svc.llm, svc.registry).run(RunContext("catalog-tabs"), "Compare the two pages.")
+            result = next(m["content"] for m in fake.requests[-1]["messages"] if m.get("tool_call_id") == "snapshot")
+            self.assertIn("USB-C charger 50W", result)
+            self.assertIn(self.base + "/list", result)
+            self.assertNotIn(self.base + "/support", result)
+
+    async def test_interactive_results_outlive_a_blank_form_but_not_an_edited_one(self):
+        import re
+        for edit in (False, True):
+            form = await self.broker.open(self.base + "/controls")
+            if edit:
+                ref = int(re.search(r'\[(\d+)\] textbox "Name"', form["content"])[1])
+                self.assertTrue((await self.broker.type(ref, "Oak", tab=form["tab"], pick=False))["ok"])
+            results = await self.broker.open(self.base + "/workshops")
+            await self.broker.open(self.base + "/next")
+            last = await self.broker.open(self.base + "/next")
+            kept, removed = (form, results) if edit else (results, form)
+            self.assertIn(removed["tab"] + " ", last.get("closed_tabs", ""))
+            self.assertTrue((await self.broker.snapshot(tab=kept["tab"]))["ok"])
+            self.assertLessEqual(len(self.broker._opened), broker_module.MAX_TABS)
+            await self.broker.tidy(1)
+
+    async def test_lookup_reports_a_displaced_tab_without_exposing_its_url(self):
+        from coderunner.agent.tools import browser_tools
+
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[], _batch_page_chars=5000)
+        form = await self.broker.open(self.base + "/controls")
+        catalog = await self.broker.open(self.base + "/list?private=hide-this-value")
+        first = await tools["browser_open"].handler({"url": self.base + "/next"}, ctx)
+        self.assertNotIn("closed_tabs:", first)
+        result = await tools["browser_open"].handler({"url": self.base + "/next"}, ctx)
+        self.assertIn("closed_tabs: " + catalog["tab"] + " ", result)
+        self.assertNotIn("hide-this-value", result)
+        self.assertIn("No open tab", (await self.broker.snapshot(tab=catalog["tab"]))["error"])
+        self.assertTrue((await self.broker.snapshot(tab=form["tab"]))["ok"])
+
+    async def test_an_unfilled_multi_field_form_survives_passive_lookups_between_replies(self):
+        form = await self.broker.open(self.base + "/controls")
+        for path in ("/list", "/next", "/list", "/next"):
+            await self.broker.open(self.base + path)
+        current = await self.broker.snapshot(tab=form["tab"])
+        self.assertTrue(current["ok"], current)
+        self.assertIn('textbox "Name"', current["content"])
+        self.assertEqual(len(self.broker._opened), broker_module.MAX_TABS)
+
+    async def test_native_dropdown_is_distinct_from_editable_suggestions(self):
+        opened = await self.broker.open(self.base + "/controls")
+        self.assertIn('combobox "Size" value="Small" collapsed (select only to change, never click)', opened["content"])
+        await self.page('document.getElementById("name").setAttribute("role", "combobox")')
+        content = (await self.broker.snapshot())["content"]
+        self.assertIn('combobox "Name"', content)
+        self.assertEqual(content.count("select only to change"), 1)
+        self.assertTrue((await self.broker.select(self.refs()["Size"], "Large"))["ok"])
+        self.assertEqual(await self.page("document.getElementById('pick').value"), "Large")
+
+    async def test_reading_three_other_pages_preserves_the_edited_form_and_its_controls(self):
+        import re
+
+        form = await self.broker.open(self.base + "/controls")
+        field = int(re.search(r'\[(\d+)\] textbox "Name"', form["content"])[1])
+        typed = await self.broker.type(field, "Blue heron", tab=form["tab"], pick=False)
+        self.assertTrue(typed["ok"], typed)
+        for path in ("/list", "/support", "/next"):
+            self.assertTrue((await self.broker.open(self.base + path))["ok"])
+        self.assertLessEqual(len(self.broker._opened), broker_module.MAX_TABS)
+        current = await self.broker.snapshot(tab=form["tab"])
+        self.assertTrue(current["ok"], current)
+        self.assertIn(f'[{field}] textbox "Name" value="Blue heron"', current["content"])
+        self.assertEqual(await self.page("document.getElementById('name').value"), "Blue heron")
+        # Navigation ends the edit. The next three lookups should evict this tab normally.
+        await self.broker.navigate(self.base + "/replaced", tab=form["tab"])
+        for path in ("/list", "/support", "/next"):
+            await self.broker.open(self.base + path)
+        self.assertIn("No open tab", (await self.broker.snapshot(tab=form["tab"]))["error"])
+
+    async def test_open_does_not_evict_a_tab_named_by_a_later_call_in_the_same_reply(self):
+        from coderunner.agent import Agent, RunContext, build_registry
+        from coderunner.core.llm import LLM
+        from fakes import FakeOpenAI, Svc, tool_call
+
+        def read_both(request):
+            first = next(m["content"] for m in request["messages"] if m["role"] == "tool")
+            tab = next(line[5:] for line in first.splitlines() if line.startswith("tab: "))
+            reply = tool_call("browser_open", {"url": self.base + "/next"}, "extra")
+            reply["tool_calls"] += tool_call("browser_list", {"tab": tab}, "read-catalog")["tool_calls"]
+            return reply
+
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser = self.broker
+            svc.llm = LLM(fake.base_url, "test")
+            self.addAsyncCleanup(svc.llm.aclose)
+            svc.registry = build_registry(svc)
+            fake.script = [
+                tool_call("browser_open", {"url": self.base + "/list"}, "catalog"),
+                tool_call("browser_open", {"url": self.base + "/support"}, "support"),
+                tool_call("browser_open", {"url": self.base + "/controls"}, "controls"),
+                read_both,
+                {"role": "assistant", "content": "Checked the catalog."},
+            ]
+            ctx = RunContext("catalog-followup")
+            await Agent(svc, svc.llm, svc.registry).run(ctx, "Compare the catalog with the other pages.")
+            result = next(m["content"] for m in fake.requests[-1]["messages"] if m.get("tool_call_id") == "read-catalog")
+            self.assertIn("USB-C charger 50W", result)
+            self.assertNotIn("No open tab", result)
+            self.assertLessEqual(len(self.broker._opened), broker_module.MAX_TABS)
+            self.assertFalse(getattr(ctx, "_pending_browser_tabs", ()))
+
+    async def test_independent_lookups_preserve_the_named_catalog_tab(self):
+        from coderunner.agent.tools import browser_tools
+
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[], _batch_page_chars=5000)
+        opened = await tools["browser_open"].handler({"url": self.base + "/list"}, ctx)
+        tab = self.broker._tab_id(self.broker._active)
+        self.assertIn(f"tab: {tab}", opened)
+        await tools["browser_open"].handler({"url": self.base + "/controls"}, ctx)
+        await tools["browser_snapshot"].handler({"tab": tab}, ctx)
+        ctx._batch_page_chars = 0
+        await tools["browser_open"].handler({"url": self.base + "/next"}, ctx)
+        await tools["browser_open"].handler({"url": self.base + "/support"}, ctx)
+        catalog = await tools["browser_list"].handler({"tab": tab}, ctx)
+        self.assertIn("USB-C charger 50W", catalog)
+        self.assertIn(self.base + "/list", catalog)
+        self.assertLessEqual(len(self.broker._opened), broker_module.MAX_TABS)
+
+    async def test_key_on_a_named_background_tab_never_falls_back_to_the_active_page(self):
+        from coderunner.agent.tools import browser_tools
+
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
+        catalog = await self.broker.open(self.base + "/list")
+        await self.page("document.addEventListener('keydown', e => window.lastKey = e.key)")
+        details = await self.broker.open(self.base + "/next")
+        await self.page("document.addEventListener('keydown', e => window.lastKey = e.key)")
+        pressed = await tools["browser_press"].handler({"tab": catalog["tab"], "key": "Escape"}, ctx)
+        self.assertIn("tab: " + catalog["tab"], pressed)
+        self.assertEqual(await self.page("window.lastKey"), "Escape")
+        await self.broker.close_tab(catalog["tab"])
+        await self.broker.snapshot(tab=details["tab"])
+        missing = await tools["browser_press"].handler({"tab": catalog["tab"], "key": "Escape"}, ctx)
+        self.assertIn("No open tab", missing)
+        self.assertIsNone(await self.page("window.lastKey"))
 
     async def test_a_pages_main_list_is_read_one_line_per_item(self):
         opened = await self.broker.navigate(self.base + "/list")
@@ -3055,6 +3534,229 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         route = await self.broker.click_at(100, 210)
         self.assertTrue(route["ok"], route)
         self.assertIn("route chosen", (await self.broker.snapshot())["content"])
+
+    async def test_popup_choice_must_close_and_update_the_same_field_and_opener(self):
+        from coderunner.agent.tools import browser_tools
+
+        await self.broker.navigate(self.base + "/")
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))}
+        for mode in ("wrong", "replaced", "open", "unchanged", "confirmed"):
+            with self.subTest(mode=mode):
+                await self.page("""document.body.innerHTML = `
+                  <form><div><button type="button" aria-haspopup="dialog">Choose size</button>
+                  <input type="hidden" name="size" value="private">
+                  <div role="dialog"><button type="button" data-value="L">Large</button></div></div>
+                  <input aria-label="Colour"></form>`;
+                  document.querySelector('[data-value]').onclick = function() {
+                    const field = document.querySelector('[name=size]');
+                    field.value = window.mode === 'wrong' ? 'M' : 'L';
+                    if (window.mode === 'replaced') field.replaceWith(field.cloneNode());
+                    if (window.mode !== 'open') this.parentElement.hidden = true;
+                    if (window.mode !== 'unchanged') document.querySelector('[aria-haspopup]').innerText = 'Size L';
+                  }; true""")
+                await self.page(f"window.mode = '{mode}'")
+                await self.broker.snapshot()
+                steps = [dict(action="click", ref=self.refs()["Large"]),
+                         dict(action="type", ref=self.refs()["Colour"], text="blue", pick=False)]
+                result = await tools["browser_batch"].handler(dict(steps=steps), SimpleNamespace(tainted=False, trail=[]))
+                value = await self.page("document.querySelector('[aria-label=Colour]').value")
+                self.assertEqual(value, "blue" if mode == "confirmed" else "", result)
+                self.assertNotIn("private", result)
+
+    async def test_listbox_requires_the_same_input_to_commit_a_unique_visible_choice(self):
+        from coderunner.agent.tools import browser_tools
+
+        await self.broker.navigate(self.base + "/")
+        tool = next(t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))
+                    if t.name == "browser_batch")
+        for mode in ("wrong", "open", "replaced", "unchanged", "ambiguous", "unlinked", "duplicate", "confirmed", "exact"):
+            with self.subTest(mode=mode):
+                await self.page(f"window.mode = '{mode}';")
+                await self.page("""(() => { document.body.innerHTML = `
+                  <div><input aria-label="Location" role="combobox" aria-controls="choices"
+                        aria-expanded="true" value="West">
+                  <ul id="choices" role="listbox">
+                    <li role="option" aria-selected="true">West End · Station</li>
+                    <li role="option">West Park · Office</li>
+                  </ul></div><input aria-label="Time">`;
+                  const box = document.querySelector('[role=combobox]');
+                  const list = document.getElementById('choices');
+                  if (window.mode === 'unlinked') box.removeAttribute('aria-controls');
+                  if (window.mode === 'duplicate') document.body.append(list.cloneNode(false));
+                  if (window.mode === 'ambiguous') list.lastElementChild.innerText = 'West End · Library';
+                  list.firstElementChild.onclick = () => {
+                    if (window.mode !== 'unchanged')
+                      box.value = window.mode === 'wrong' ? 'West Park' :
+                        window.mode === 'exact' ? 'West End · Station' : 'West End';
+                    if (window.mode !== 'open') {
+                      list.hidden = true;
+                      box.setAttribute('aria-expanded', 'false');
+                    }
+                    if (window.mode === 'replaced') box.replaceWith(box.cloneNode(true));
+                  }; })(); true""")
+                await self.broker.snapshot()
+                steps = [dict(action="click", ref=self.refs()["West End · Station"]),
+                         dict(action="type", ref=self.refs()["Time"], text="noon", pick=False)]
+                result = await tool.handler(dict(steps=steps), SimpleNamespace(tainted=False, trail=[]))
+                value = await self.page("document.querySelector('[aria-label=Time]').value")
+                self.assertEqual(value, "noon" if mode in ("confirmed", "exact") else "", result)
+
+    async def test_batch_can_verify_field_focus_but_never_use_it_to_submit(self):
+        from coderunner.agent.tools import browser_tools
+
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML = `
+          <input id="author" type="search" aria-label="Author">
+          <input id="title" role="combobox" aria-expanded="false" aria-label="Title">
+          <input id="other" aria-label="Other">
+          <button>Publish</button>`;
+          window.clicks = [];
+          document.addEventListener('click', e => window.clicks.push(e.target.id || e.target.tagName));
+          true""")
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
+
+        async def visit(*fields):
+            await self.broker.snapshot()
+            steps = [dict(action="click", ref=self.refs()[name]) for name in fields]
+            return await tools["browser_batch"].handler(dict(steps=steps), ctx)
+
+        result = await visit("Author", "Title")
+        self.assertNotIn("Error:", result)
+        self.assertEqual(result.count("received focus"), 2)
+        self.assertNotIn(broker_module.NO_CHANGE, result)
+        self.assertEqual(await self.page("document.activeElement.id"), "title")
+        self.assertEqual(await self.page("window.clicks"), ["author", "title"])
+        # Already focused, so another click has no fresh evidence.
+        self.assertIn("unconfirmed", await visit("Title", "Other"))
+        self.assertEqual(await self.page("document.activeElement.id"), "title")
+        # Focus on the requested field proves nothing about a consequential next step.
+        self.assertIn("unconfirmed", await visit("Author", "Publish"))
+        self.assertEqual(await self.page("document.activeElement.id"), "author")
+        # A page that moves focus elsewhere must stop the batch.
+        await self.page("document.getElementById('title').onfocus = () => document.getElementById('author').focus(); true")
+        self.assertIn("unconfirmed", await visit("Title", "Other"))
+        self.assertEqual(await self.page("window.clicks"), ["author", "title", "title", "author", "title"])
+
+    async def test_current_radio_is_visible_and_an_unchanged_click_still_stops_the_batch(self):
+        from coderunner.agent.tools import browser_tools
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML = `
+          <input type="radio" name="format" aria-label="Brief" checked>
+          <input type="radio" name="format" aria-label="Full">`; true""")
+        page = await self.broker.snapshot()
+        self.assertIn('radio "Brief" checked (current choice)', page["content"])
+        self.assertNotIn('radio "Full" unchecked (current choice)', page["content"])
+        steps = [dict(action="click", ref=self.refs()[name]) for name in ("Brief", "Full")]
+        tool = next(t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))
+                    if t.name == "browser_batch")
+        result = await tool.handler(dict(steps=steps), SimpleNamespace(tainted=False, trail=[]))
+        self.assertIn("already selected", result)
+        self.assertIn("effect is unconfirmed", result)
+        self.assertIn("not done", result)
+        self.assertTrue(await self.page("document.querySelector('[aria-label=Brief]').checked"))
+
+    async def test_batch_requires_a_change_on_the_clicked_control(self):
+        from coderunner.agent.tools import browser_tools
+
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML = `
+          <button aria-expanded="false">Filters</button>
+          <input type="checkbox" aria-label="Direct only">
+          <input aria-label="Destination"><p id="ticker">Queue 1</p>`;
+          window.presses = 0;
+          document.querySelector('button').onclick = function() {
+            window.presses++;
+            if (window.openFilters) this.setAttribute('aria-expanded', 'true');
+          };
+          true""")
+        tools = {t.name: t for t in browser_tools(SimpleNamespace(browser=self.broker, vision=False, driver=None))}
+        ctx = SimpleNamespace(tainted=False, trail=[])
+        async def fill(control):
+            steps = [dict(action="click", ref=self.refs()[control]),
+                     dict(action="type", ref=self.refs()["Destination"], text="York", pick=False)]
+            return await tools["browser_batch"].handler(dict(steps=steps), ctx)
+
+        await self.broker.snapshot()
+        # This changed after the last snapshot, before the click. It cannot confirm anything.
+        await self.page("document.getElementById('ticker').textContent = 'Queue 2'")
+        result = await fill("Filters")
+        self.assertEqual(await self.page("window.presses"), 1)
+        self.assertIn("Queue 2", result)
+        self.assertEqual(await self.page("document.querySelector('[aria-label=Destination]').value"), "", result)
+        self.assertIn("not done", result)
+        await self.page("window.openFilters = true")
+        for control in ("Filters", "Direct only"):
+            await self.page("document.querySelector('[aria-label=Destination]').value = ''")
+            await self.broker.snapshot()
+            result = await fill(control)
+            self.assertEqual(await self.page("document.querySelector('[aria-label=Destination]').value"), "York", result)
+        self.assertEqual(await self.page("window.presses"), 2)
+        self.assertTrue(await self.page("document.querySelector('[type=checkbox]').checked"))
+
+    async def test_stale_checkbox_is_not_toggled_back_and_a_late_expansion_is_read_once(self):
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML = `
+          <input type="checkbox" aria-label="Accessible">
+          <button aria-expanded="false">Show rooms</button><p id="count">10</p>`;
+          window.presses = 0;
+          document.querySelector('button').onclick = function() {
+            window.presses++;
+            setTimeout(() => this.setAttribute('aria-expanded', 'true'), 880);
+          };
+          true""")
+        await self.broker.snapshot()
+        await self.page("document.querySelector('input').checked = true")
+        stale = await self.broker.click(self.refs()["Accessible"])
+        self.assertTrue(await self.page("document.querySelector('input').checked"), stale)
+        self.assertFalse(stale["ok"])
+        self.assertIn("nothing was clicked", stale["error"])
+        await self.broker.snapshot()
+        await self.page("document.getElementById('count').textContent = '12'")
+        result = await self.broker.click(self.refs()["Show rooms"])
+        self.assertTrue(result.get("control_changed"), result)
+        self.assertIn("expanded", result["changes"])
+        self.assertEqual(await self.page("window.presses"), 1)
+
+    async def test_delayed_control_result_is_observed_without_a_second_click(self):
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.querySelector('button[onclick*="echo"]').onclick = () => {
+          window.presses = (window.presses || 0) + 1;
+          setTimeout(() => document.getElementById('out').textContent = 'new deferred result', 880);
+        }; true""")
+        result = await self.broker.click(self.refs()["Echo"])
+        self.assertIn("new deferred result", result.get("changes", ""))
+        self.assertEqual(await self.page("window.presses"), 1)
+
+    async def test_typing_does_not_pick_an_existing_unrelated_option(self):
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.getElementById('out').innerHTML =
+            '<div role="listbox"><div role="option">Park</div></div>';
+            window.presses = 0;
+            document.addEventListener('click', () => window.presses++);
+            true""")
+        await self.broker.snapshot()
+        self.assertIn("Park", self.refs())
+        result = await self.broker.type(self.refs()["Query"], "Park", pick=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("picked", result)
+        self.assertEqual(await self.page("window.presses"), 0)
+
+    async def test_delayed_ambiguous_suggestions_never_choose_the_first_one(self):
+        await self.broker.navigate(self.base + "/")
+        await self.page("""const field = document.querySelector('[name=q]');
+          field.setAttribute('aria-autocomplete', 'list');
+          field.oninput = () => setTimeout(() => {
+            document.getElementById('out').innerHTML =
+              '<div role="listbox"><div role="option">Park East</div><div role="option">Park West</div></div>';
+          }, 900);
+          window.presses = 0;
+          document.addEventListener('click', () => window.presses++);
+          true""")
+        result = await self.broker.type(self.refs()["Query"], "Park", pick=True)
+        self.assertTrue(result.get("needs_choice"), result)
+        self.assertNotIn("picked", result)
+        self.assertEqual(await self.page("window.presses"), 0)
 
     async def test_end_to_end(self):
         opened = await self.broker.navigate(self.base + "/")

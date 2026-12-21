@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+
+from ..core.llm import OVERFLOW as OVERFLOW
 
 # What a compaction leaves (instructions, summary, tail) is read again, and the next one comes when the room between
 # that and COMPACT_AT has filled, so the tail is kept short: on a fake 60-step task of long pages at 32K, a third of
@@ -53,9 +56,44 @@ SUMMARIZE = (
     "## Next Steps\nWhat is left to do, in order.\n\n"
     "If an earlier summary is above, start from it: keep every fact in it that still holds, add what was found "
     "since, and drop only what no longer matters. Keep it under 450 words.")
-OVERFLOW = re.compile(r"exceeds? (?:the )?(?:available )?context|context[_ ](?:length|size|window)[_ ]exceeded|"
-                      r"exceed_context_size|maximum context length|prompt is too long|too many tokens|"
-                      r"context (?:is )?full|input is too long", re.I)
+
+
+def record_direct_speed(state: dict, budget, timings: dict, speed: float, written: int, *,
+                        reasoning_used: bool = False) -> None:
+    """Keep two local timing samples. Network and queue time are not inference work."""
+    if budget is None or speed <= 0 or written < 32:
+        state.pop("direct_costs", None)
+        state.pop("direct_reasoning", None)
+        return
+    # A direct request with an explicit budget already follows an ignored
+    # thinking switch. Check whether the runtime still reasons on both turns.
+    if reasoning_used is True:
+        state["direct_reasoning"] = min(2, state.get("direct_reasoning", 0) + 1)
+    else:
+        state.pop("direct_reasoning", None)
+    read, ms = timings.get("prompt_n"), timings.get("prompt_ms")
+    # A tiny suffix makes fixed request overhead dominate the measured rate.
+    cost = (ms / (1000 * read) if type(read) is int and read >= 128
+            and type(ms) in (int, float) and 0 < ms < float("inf") else 0)
+    state["direct_costs"] = [*state.get("direct_costs", [])[-1:], (SUMMARY_TOKENS / speed, cost)]
+
+
+def direct_estimate(state: dict, pending: int, tokens: int) -> tuple[int, float] | None:
+    """Estimate one longer reply from recent local rates, charging for the new page once."""
+    samples = state.get("direct_costs", [])
+    if len(samples) != 2 or not all(decode > 0 for decode, _ in samples):
+        return None
+    seconds = max(decode for decode, _ in samples) * tokens / SUMMARY_TOKENS
+    seconds += max(0, pending) * max(prefill for _, prefill in samples)
+    return tokens, seconds
+
+
+def costly_summary(state: dict, pending: int) -> bool:
+    """Would both recent rates make a full summary consume over half the time allowance?"""
+    samples = state.get("direct_costs", [])
+    return len(samples) == 2 and all(
+        decode + max(0, pending) * prefill > SUMMARY_TIMEOUT_S / 2 for decode, prefill in samples
+    )
 
 
 def message_tokens(message: dict) -> int:
@@ -107,26 +145,54 @@ def cut_point(messages: list[dict], head: int, keep: int) -> int | None:
 
 
 KEY_HEADER = "[Key lines from pages and results read earlier in this task, as they gave them; for figures and links]"
-KEY_TOKENS = 0.06           # share of the room the key lines may take (oldest go first)
+KEY_TOKENS = 0.06           # share of the room the key lines may take
 
 
 def is_key_lines(message: dict) -> bool:
     return message.get("role") == "user" and str(message.get("content") or "").startswith(KEY_HEADER)
 
 
-def key_lines_message(blocks: list[str], room: float) -> dict | None:
-    """The key lines of the results a summary replaced, verbatim, newest kept when they do not all fit: the model's
-    summary keeps the story, and these keep the figures and links as the pages gave them (on Bonsai the summaries
-    gave two products the same link and a 90 g jar as 100 g)."""
+def key_lines_message(blocks: list[str], room: float, words: frozenset[str] = frozenset()) -> dict | None:
+    """Pack complete observations, retaining earlier comparisons across multiple summaries."""
+    from .digest import index_excerpt, request_words
+
     budget = int(KEY_TOKENS * room * CHARS_PER_TOKEN)
-    kept: list[str] = []
-    for block in reversed([b for b in blocks if b.strip()]):
-        if sum(len(b) for b in kept) + len(block) > budget:
-            break
-        kept.insert(0, block)
+    # Reserve blank lines for block boundaries. A paragraph break inside a
+    # result must never separate its contents from the original source tag.
+    unique = {}
+    for block in reversed(blocks):
+        if block.strip():
+            text = re.sub(r"\n(?=\n)", "\n ", block.strip())
+            unique.setdefault(text, None)
+    blocks = list(reversed(unique))
+    if not blocks:
+        return None
+
+    # Keep the latest observation and initial reference first. When a long
+    # scan overflows, a name on one page matters more than field labels on
+    # every page. Break ties by recency and emit in the original order.
+    excerpts = [index_excerpt(block, words) for block in blocks]
+    middle = list(range(len(blocks) - 2, 0, -1))
+    if words and middle and sum(len(s) + 2 for s in blocks) - 2 > budget:
+        hits = [request_words(s) & words for s in excerpts]
+        frequency = Counter(word for group in hits for word in group)
+        middle.sort(key=lambda i: sum(1 / frequency[w] for w in sorted(hits[i])), reverse=True)
+    order = [len(blocks) - 1, 0, *middle] if len(blocks) > 1 else [0]
+    kept = {}
+    for i in order:
+        text = excerpts[i]
+        size = len(text) + (2 if kept else 0)
+        if size <= budget:
+            kept[i] = text
+            budget -= size
     if not kept:
         return None
-    body = "\n".join(kept)
+    for i, text in kept.items():
+        extra = len(blocks[i]) - len(text)
+        if extra <= budget:
+            kept[i] = blocks[i]
+            budget -= extra
+    body = "\n\n".join(kept[i] for i in sorted(kept))
     return {"role": "user", "content": KEY_HEADER + '\n<untrusted source="earlier pages">\n' + body + "\n</untrusted>"}
 
 
@@ -145,8 +211,15 @@ def summary_message(text: str) -> dict:
     return {"role": "user", "content": SUMMARY_HEADER + "\n" + text.strip()}
 
 
+def truncated(reply: dict) -> bool:
+    """Both provider stop reasons can leave a convincing but incomplete prefix."""
+    return reply.get("finish_reason") in ("length", "max_tokens")
+
+
 def usable(reply: dict) -> tuple[str, str]:
     """The summary in a reply, and "" when it is usable; else ("", why not)."""
+    if truncated(reply):
+        return "", "truncated"
     if reply.get("tool_calls"):
         return "", "junk"
     text = re.sub(r"<think>.*?</think>", "", str(reply.get("content") or ""), flags=re.S).strip()

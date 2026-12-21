@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 from coderunner.agent import Agent, RunContext, build_registry
 from coderunner.agent.recipes import MAX_CHARS, MAX_SITES, MAX_STEPS, Recipes, build, matches, save_from_run
@@ -63,6 +64,13 @@ def trail() -> list[dict]:
 
 
 class RecipeTests(unittest.TestCase):
+    def setUp(self):
+        # A timestamp can contain any short sequence, including the digits a
+        # privacy assertion checks for. Keep the full serialized record in scope.
+        clock = mock.patch("coderunner.agent.recipes.time.time", return_value=1700000000.0)
+        clock.start()
+        self.addCleanup(clock.stop)
+
     def test_a_recipe_names_what_varies_and_keeps_the_shortest_way_that_worked(self):
         recipe = build(trail(), "trains.example", REQUEST)
         self.assertEqual(recipe["url"], "https://www.trains.example/search/results?from={from}&to={to}&date={date}"
@@ -73,6 +81,15 @@ class RecipeTests(unittest.TestCase):
         text = json.dumps(recipe)
         for kept_out in ("Bengaluru", "SBC", "NDLS", "Delhi", "2026", "utm_source", "newsletter", "sid", "8f2a9c1e"):
             self.assertNotIn(kept_out, text)
+
+    def test_saved_lookup_keeps_code_shape_without_previous_values(self):
+        from coderunner.agent.recipes import render
+        url = "https://rates.example/search?base=EUR&target=JPY&date=2029-04-20"
+        recipe = build([{"action": "open", "url": url, "ok": True}], "rates.example", "Convert EUR into JPY")
+        self.assertEqual(recipe["codes"], {"{base}": 3, "{target}": 3})
+        self.assertIn("{base}: 3 uppercase letters", render(recipe))
+        self.assertNotRegex(json.dumps(recipe), r"EUR|JPY|2029")
+        self.assertNotIn("codes", build([{"action": "open", "url": HOME, "ok": True}], "trains.example", "Hello"))
 
     def test_an_address_opened_directly_is_the_whole_recipe(self):
         direct = [{"action": "open", "url": "https://shop.example/s?k=usb+c+hub&sort=price", "ok": True}]
@@ -95,6 +112,14 @@ class RecipeTests(unittest.TestCase):
         for link in ("https://site.example/login?token=abc", "https://site.example/verify-email?code=123456",
                      "https://site.example/reset/password"):
             self.assertIsNone(build([{"action": "open", "url": link, "ok": True}], "site.example", "x"))
+
+    def test_nested_access_link_is_not_saved_as_a_reusable_filter(self):
+        def recipe(query):
+            url = "https://river.example/plan?" + query
+            return build([dict(action="open", url=url, ok=True)], "river.example", "Which ferry is faster?")
+
+        self.assertIsNone(recipe("next=%252Fpass%253Fsig%253Dfixture"))
+        self.assertEqual(recipe("from=bay&to=depot&sid=fixture")["url"], "https://river.example/plan?from=bay&to=depot")
 
     def test_recipes_are_capped_per_site_and_in_number_newest_winning(self):
         long_way = [{"action": "open", "url": HOME, "ok": True}] + [
