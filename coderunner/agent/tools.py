@@ -158,9 +158,8 @@ def browser_arguments(name, raw):
 
 
 class ToolRegistry:
-    def __init__(self, svc, tools: list[Tool], *, on_rejection: Callable[[str], None] | None = None):
+    def __init__(self, svc, tools: list[Tool]):
         self.svc = svc
-        self.on_rejection = on_rejection
         self.tools = {tool.name: tool for tool in tools}
         for tool in tools:
             tool.replay_safe = tool.replay_safe or tool.name in REPLAY_SAFE
@@ -186,25 +185,19 @@ class ToolRegistry:
         return [{"name": t.name, "description": t.description, "parameters": t.parameters,
                  "untrusted": t.untrusted} for t in self.tools.values()]
 
-    def reject(self, cause: str, message: str) -> str:
-        """Report a fixed cause before dispatch. Arguments and error text stay out of metrics."""
-        if self.on_rejection:
-            self.on_rejection(cause)
-        return "Error: " + message
-
     async def invoke(self, name: str, raw_arguments: Any, ctx: "RunContext") -> str:
         tool = self.tools.get(name)
         if tool is None:
-            return self.reject("unknown_tool", f"unknown tool {name!r}. Available: {', '.join(self.tools)}")
+            return f"Error: unknown tool {name!r}. Available: {', '.join(self.tools)}"
         if isinstance(raw_arguments, str):
             try:
                 arguments = json.loads(raw_arguments or "{}")
             except json.JSONDecodeError as exc:
-                return self.reject("invalid_json", f"arguments were not valid JSON ({exc}). Call {name} again with valid JSON.")
+                return f"Error: arguments were not valid JSON ({exc}). Call {name} again with valid JSON."
         else:
             arguments = {} if raw_arguments is None else raw_arguments
         if not isinstance(arguments, dict):
-            return self.reject("invalid_inputs", "arguments must be a JSON object.")
+            return "Error: arguments must be a JSON object."
         arguments = arguments.copy()
         arguments = browser_arguments(name, arguments)
         if name in _REF_TOOLS and "ref" in arguments and (
@@ -216,13 +209,12 @@ class ToolRegistry:
             ctx.emit({"type": "note", "text": line})
         missing = [key for key in tool.parameters.get("required", []) if key not in arguments]
         if missing:
-            return self.reject("missing_inputs", f"missing required argument(s): {', '.join(missing)}.")
+            return f"Error: missing required argument(s): {', '.join(missing)}."
         fields = tool.parameters.get("properties", {})
         unknown = set(arguments) - set(fields)
         # Discarding a misplaced filter or constraint can broaden an action.
         if unknown and tool.parameters.get("additionalProperties") is False:
-            return self.reject("unexpected_inputs", "unexpected argument. Available parameters: " +
-                               (", ".join(fields) or "none"))
+            return "Error: unexpected argument. Available parameters: " + (", ".join(fields) or "none")
         for key in unknown:
             arguments.pop(key)
         # A later turn can remember a filename without the earlier search result.
