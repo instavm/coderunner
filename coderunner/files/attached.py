@@ -254,3 +254,59 @@ async def for_the_model(ids: list[str], media, vision: bool, sandbox: bool) -> t
     if sandbox:
         note += f"\nCode in the sandbox finds each one under {SANDBOX_DIR}/<its id>/<its name>."
     return note, images, shown
+
+
+def to_downloads(copy: pathlib.Path, folder: pathlib.Path | None = None) -> pathlib.Path:
+    """A file a task made, saved where a browser saves a download: the owner's Downloads folder, under its own
+    name, or "name (2).ext" beside a different file of that name. Clicking the same file again finds the one saved
+    before rather than making another. Never executable, whatever the sandbox made it, and never half-written:
+    the name is taken only once the whole file is there."""
+    folder = folder or pathlib.Path.home() / "Downloads"
+    folder.mkdir(parents=True, exist_ok=True)
+    stem, suffix = copy.stem, copy.suffix
+    tmp = None
+    try:
+        for n in range(1, 1000):
+            target = folder / (copy.name if n == 1 else f"{stem} ({n}){suffix}")
+            if target.is_symlink() or target.exists():
+                if _saved_before(copy, target):
+                    return target
+                continue
+            if tmp is None:
+                tmp = _hidden_copy(copy, folder)
+            try:
+                os.link(tmp, target)        # the name, given only to the whole file and never over another
+            except FileExistsError:
+                if _saved_before(copy, target):     # a click at the same moment saved the same file
+                    return target
+                continue
+            return target
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+    raise OSError("no free name in Downloads")
+
+
+def _hidden_copy(copy: pathlib.Path, folder: pathlib.Path) -> pathlib.Path:
+    """The whole file, copied under a hidden name in the folder it is saved to: owner read-write only."""
+    fd, name = tempfile.mkstemp(dir=folder, prefix=".coderunner-", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as out, open(copy, "rb") as src:
+            shutil.copyfileobj(src, out)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+        raise
+    return pathlib.Path(name)
+
+
+def _saved_before(copy: pathlib.Path, target: pathlib.Path) -> bool:
+    """target is this same file saved before: a plain file, not executable, with the same bytes. One that cannot
+    be read is someone else's."""
+    import filecmp
+    try:
+        return not target.is_symlink() and target.is_file() and not target.stat().st_mode & 0o111 and \
+            filecmp.cmp(copy, target, shallow=False)
+    except OSError:
+        return False
