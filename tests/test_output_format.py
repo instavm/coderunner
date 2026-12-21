@@ -12,6 +12,19 @@ class FormatTests(unittest.TestCase):
             self.assertFalse(fmt.requested(request + " Explain your calculation.", []))
         self.assertFalse(fmt.fields("I just checked the list. What does Height | Width mean?"))
 
+    def test_format_each_as_applies_to_each_requested_row(self):
+        request = ("Compare the cheapest routes. Reply with exactly two lines, no explanation. "
+                   "Format each as Day | Train number | £total.")
+        for phrase in ("Format each as", "Format each as:", "Format as", "Format as:\n"):
+            self.assertEqual(fmt.fields(request.replace("Format each as", phrase)),
+                             ("Day", "Train number", "£total"), phrase)
+        self.assertEqual(fmt.requested(request, []), request)
+        guidance = fmt.guidance(request)
+        self.assertIn("3 values", guidance)
+        self.assertNotIn("Train number", guidance)
+        self.assertFalse(fmt.requested(request + " Include links.", []))
+        self.assertFalse(fmt.requested("Describe the format each as Day | Train number | £total.", []))
+
     def test_delimited_list_with_a_conditional_alternative_has_no_fixed_column_count(self):
         request = "Find expired passes. Return just their numbers separated by |, or EMPTY if all are current."
         tools = [dict(role="tool", content="Pass 717 current")]

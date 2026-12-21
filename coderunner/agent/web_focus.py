@@ -738,6 +738,7 @@ def follow_link_hint(result: str, request: str) -> str:
 def answer_hint(result: str, request: str) -> str:
     if result.startswith("Error:"):
         return result
+    result = form_hints(result, request)
     if _LOOKUP_ONLY.search(request):
         # Keep the visible label, but don't advertise an actionable reference
         # or destination for a transaction that the user ruled out. The
@@ -816,7 +817,7 @@ def answer_hint(result: str, request: str) -> str:
 
 def page_view(result: str, request: str, trail: list[dict]) -> str:
     """Annotate actual links already visited, without guessing addresses or triggering actions."""
-    result = form_hints(compact_cards(calendar_view(result, request), request), request)
+    result = compact_cards(calendar_view(result, request), request)
     result = answer_hint(result, request)
     search = re.findall(r'^\[(\d+)\] (?:textbox|searchbox) "Search\b[^"\n]*"$', result, re.I | re.M)
     if len(search) == 1:

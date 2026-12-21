@@ -407,6 +407,8 @@ class BrowserContext(unittest.TestCase):
         annotated = web.form_hints(page, "Look up one-way flights.")
         self.assertIn("unchecked: [7]", annotated)
         self.assertIn("location [8]", annotated)
+        self.assertEqual(web.answer_hint(page, "Look up one-way flights."), annotated)
+        self.assertEqual(web.page_view(page, "Look up one-way flights.", []), annotated)
         self.assertEqual(web.form_hints(page, "Find a book"), page)
         trip = "Find trains from London to Cardiff on 18 May 2028."
         self.assertIn("outbound search use [7]", web.form_hints(page, trip))
