@@ -960,6 +960,57 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("purchase.txt", after)
         self.assertNotIn("invoice-2026", after)
 
+    async def test_matching_names_keep_status_when_the_hit_omits_the_header(self):
+        for folder, header in (("A", "VOID — obsolete copy"), ("B", "Rate schedule")):
+            path = self.docs / folder / "kayak-club.txt"
+            path.parent.mkdir()
+            path.write_text(header + "\n" + "weekday session " * 15 + "boat rental prices for " + folder)
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        for query in ("kayak club", "boat rental"):
+            with self.subTest(query=query):
+                hits = await svc.files.search(query)
+                matches = [r for r in hits if r["path"].endswith("/kayak-club.txt")]
+                self.assertEqual([pathlib.Path(r["path"]).parent.name for r in matches], ["B", "A"])
+                self.assertNotIn("status_marker", matches[0])
+                self.assertEqual(matches[1]["status_marker"], "VOID")
+                first = await svc.files.search(query, limit=1)
+                self.assertEqual(first[0]["path"], matches[0]["path"])
+        ctx = RunContext(conversation="records")
+        listing = await build_registry(svc).invoke("files_search", {"query": "kayak club"}, ctx)
+        self.assertIn("VOID", listing)
+        self.assertNotIn("obsolete copy", listing)
+        self.assertFalse(ctx.documents_read)
+
+    def test_version_order_preserves_history_queries_and_unrelated_slots(self):
+        old, separate, other = "/a/schedule.txt", "/c/note.txt", "/b/schedule.txt"
+        original = [old, separate, other]
+        files = {path: {"kind": "text"} for path in original}
+        index = self.index().searcher
+        with mock.patch.object(index, "_rows", return_value=[{"path": old, "header": "WITHDRAWN\n"}]):
+            for query, expected in (("schedule", [other, separate, old]), ("archive schedule", original),
+                                    ("withdrawn schedule", original)):
+                paths = original.copy()
+                markers = index._order_versions(paths, files, query, len(paths))
+                self.assertEqual(paths, expected)
+                self.assertEqual(markers, {old: "WITHDRAWN"})
+
+    async def test_status_requires_an_explicit_label_at_the_start(self):
+        for folder, text in (("A", "Void if altered"), ("B", "Schedule\nVOID — other section"),
+                             ("C", "Status: Superseded\nSee later copy"), ("D", "Status: VOID. Replaced by B"),
+                             ("E", "Void.txt is the name of the file")):
+            path = self.docs / folder / "pass.txt"
+            path.parent.mkdir()
+            path.write_text(text)
+        svc = Svc()
+        svc.files = self.index()
+        await svc.files.index_once()
+        hits = await svc.files.search("pass")
+        markers = {pathlib.Path(r["path"]).parent.name: r.get("status_marker") for r in hits
+                   if r["path"].endswith("/pass.txt")}
+        self.assertEqual(markers, {"A": None, "B": None, "C": "SUPERSEDED", "D": "VOID", "E": None})
+
     async def test_search_previews_do_not_supply_competing_figures_from_unverified_versions(self):
         for group, value in (("May", "273"), ("June", "690")):
             folder = self.docs / group
