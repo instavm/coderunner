@@ -683,7 +683,7 @@ class Searcher:
         markers = {}
         for row in headers:
             match = re.match(r"^\s*(?:status:[ \t]*)?(void(?:ed)?|superseded|withdrawn|cancelled|canceled)"
-                             r"(?=[ \t]*(?:[•:–—-]|\r?\n|$))", row["header"] or "", re.I)
+                             r"(?=[ \t]*(?:[•:–—-]|\.(?:\s|$)|\r?\n|$))", row["header"] or "", re.I)
             if match:
                 markers[row["path"]] = match[1].upper()
         if markers and not re.search(r"\b(?:archive[ds]?|history|historical|previous|old|void(?:ed)?|"

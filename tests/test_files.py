@@ -998,7 +998,8 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_requires_an_explicit_label_at_the_start(self):
         for folder, text in (("A", "Void if altered"), ("B", "Schedule\nVOID — other section"),
-                             ("C", "Status: Superseded\nSee later copy")):
+                             ("C", "Status: Superseded\nSee later copy"), ("D", "Status: VOID. Replaced by B"),
+                             ("E", "Void.txt is the name of the file")):
             path = self.docs / folder / "pass.txt"
             path.parent.mkdir()
             path.write_text(text)
@@ -1008,7 +1009,7 @@ class FileIndexTests(unittest.IsolatedAsyncioTestCase):
         hits = await svc.files.search("pass")
         markers = {pathlib.Path(r["path"]).parent.name: r.get("status_marker") for r in hits
                    if r["path"].endswith("/pass.txt")}
-        self.assertEqual(markers, {"A": None, "B": None, "C": "SUPERSEDED"})
+        self.assertEqual(markers, {"A": None, "B": None, "C": "SUPERSEDED", "D": "VOID", "E": None})
 
     async def test_search_previews_do_not_supply_competing_figures_from_unverified_versions(self):
         for group, value in (("May", "273"), ("June", "690")):
