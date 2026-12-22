@@ -670,8 +670,11 @@ def _balance_check(contract: str, draft: str, messages: list[dict]) -> _Balance 
     if len(ids) != 1 or not re.fullmatch(r"(?=.*\d)[A-Za-z0-9][A-Za-z0-9_-]{2,49}", ids[0]) or len(amounts) != 1:
         return None
     code, value = amounts[0]
-    price = rf"{code}\s+(\d{{1,12}}(?:\.\d{{1,2}})?)"
-    stated = re.fullmatch(price, _currency_order(value), re.I)
+    number = r"(\d{1,12}(?:\.\d{1,2})?)"
+    price = rf"{code}\s+{number}"
+    # A bare value inherits the requested column's currency only when
+    # every source entry below explicitly uses that same currency.
+    stated = re.fullmatch(price, _currency_order(value), re.I) or re.fullmatch(number, value)
     if not stated:
         return None
     key = re.compile(r"(?<![\w-])" + re.escape(ids[0]) + r"(?![\w-])", re.I)
@@ -724,11 +727,11 @@ def _balance_check(contract: str, draft: str, messages: list[dict]) -> _Balance 
 
 
 def _day_month(date: str) -> tuple[str, str] | None:
-    match = re.fullmatch(r"([1-9]\d?) ([A-Za-z]+)", date)
+    match = re.fullmatch(r"(0?[1-9]|[1-9]\d) ([A-Za-z]+)", date)
     months = list(calendar.month_name)
     if not match or match[2] not in months or int(match[1]) > calendar.monthrange(2000, months.index(match[2]))[1]:
         return None
-    return match[1], match[2]
+    return match[1].lstrip("0"), match[2]
 
 
 def complete_due_date(contract: str, draft: str, messages: list[dict]) -> str:
@@ -737,15 +740,22 @@ def complete_due_date(contract: str, draft: str, messages: list[dict]) -> str:
             or re.search(r"\b(?:year|paid on|payment date|issue date|posted on)\b", contract, re.I)):
         return draft
     labels = fields(contract)
-    if len(labels) != 3 or not {"D Month", "Month D"}.intersection(labels):
+    dates = [i for i, label in enumerate(labels) if re.fullmatch(r"D{1,2} Month|Month D{1,2}", label)]
+    if len(labels) != 3 or len(dates) != 1:
         return draft
     check = _balance_check(contract, draft, messages)
     if not check or check.due != check.claimed or not (parts := _day_month(check.date)):
         return draft
-    index = next(i for i, name in enumerate(labels) if name in ("D Month", "Month D"))
+    index = dates[0]
     cells = [value.strip() for value in draft.split("|")]
-    ordered = parts if labels[index] == "D Month" else parts[::-1]
-    if cells[index] not in parts and cells[index] != " ".join(ordered[::-1]):
+    day, month = parts
+    template = labels[index].split()
+    values = {"D": day, "DD": day.zfill(2), "Month": month}
+    ordered = [values[slot] for slot in template]
+    # A partially copied template must still contain one matching fact.
+    # A blank template or a conflicting date is left for review.
+    partial = {f"{template[0]} {ordered[1]}", f"{ordered[0]} {template[1]}"}
+    if cells[index] not in {*ordered, " ".join(reversed(ordered)), *partial}:
         return draft
     cells[index] = " ".join(ordered)
     return " | ".join(cells)
