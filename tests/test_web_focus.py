@@ -18,6 +18,12 @@ class BrowserContext(unittest.TestCase):
         self.assertEqual(concise(draft), pick + "\nThe museum opens at noon.")
         more = pick + "\nOther trains were more expensive (Pacific Rail RX 1 at 18:00 £42; Pacific Rail RX 3 at 20:00 £29)."
         self.assertEqual(concise(more), pick + "\nOther trains were more expensive.")
+        detail = " (Pacific Rail RX 1, 18:00, £42)"
+        comparison = pick + " The other direct train" + detail + " is more expensive."
+        self.assertEqual(concise(comparison), comparison.replace(detail, ""))
+        for change in ("£42 plus a fee", "£12"):
+            changed = comparison.replace("£42", change)
+            self.assertEqual(concise(changed), changed)
         for suffix in (" Include alternatives.", " Explain why.", " Compare both."):
             self.assertEqual(concise(draft, request + suffix), draft)
         for change in ("£29", "£22", "£21"):
