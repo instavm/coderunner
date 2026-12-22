@@ -244,8 +244,10 @@ def _comparison_columns(rows: list[dict], common: set[str], labels: list[str], w
     if not words:
         return []
     keys = set().union(*(row.keys() for row in rows))
-    qualifiers = keys & (_OUTCOMES | {"unit", "units", "currency", "currency_code"})
-    if keys & _ALERTS or not qualifiers <= common:
+    # Match labels case-insensitively while preserving the original JSON keys.
+    context = _OUTCOMES | {"unit", "units", "currency", "currency_code", "currencycode"}
+    qualifiers = {key for key in keys if key.lower() in context}
+    if any(key.lower() in _ALERTS for key in keys) or not qualifiers <= common:
         return []
 
     def scalar(value):

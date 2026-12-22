@@ -113,6 +113,15 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(digest_module._record_index(rows, len(basic), words), basic)
         self.assertFalse(digest_module._record_index(rows, len(basic) - 1, words))
 
+    def test_comparison_retains_mixed_case_qualifiers_and_respects_alerts(self):
+        rows = [dict(id=i, name=f"Bill {i}", amount=i, currencyCode="EUR", Status="paid") for i in range(4)]
+        words = digest_module.request_words("Compare amounts")
+        rows[-1].update(currencyCode="GBP", Status="pending")
+        table = digest_module._record_index(rows, 750, words)
+        self.assertEqual(digest_module._index_matches(table, frozenset({"pending"})), [rows[-1]])
+        rows[-1]["Warning"] = "Amount disputed"
+        self.assertEqual(digest_module._record_index(rows, 750, words), digest_module._record_index(rows, 750))
+
     def test_compact_table_never_drops_a_conflicting_status_to_fit_figures(self):
         rows = [dict(id=i, name=f"Bill {i}", amount=i, status="paid") for i in range(6)]
         words = digest_module.request_words("Total the amounts")
