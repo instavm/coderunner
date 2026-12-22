@@ -200,9 +200,18 @@ class ToolRegistry:
 
     async def _search(self, args, ctx):
         query = args["query"].strip().lower()
-        words = set(re.findall(r"[a-z0-9]+", query))
         names = self._deferred()
-        if query != "all":
+        # Exact requests should neither bring in related tools nor lose
+        # requested schemas to the limit on broad keyword searches.
+        # A list may also name tools that are already visible.
+        by_name = {name.lower(): name for name in self.tools}
+        deferred = set(names)
+        requested = dict.fromkeys(part for part in re.split(r"[,\s&]+|\band\b", query) if part)
+        if query != "all" and requested and requested.keys() <= by_name.keys():
+            names = [by_name[part] for part in requested]
+        elif query != "all":
+            words = set(re.findall(r"[a-z0-9]+", query))
+
             def score(name):
                 tool = self.tools[name]
                 return (10 * (name == query) + 3 * len(words.intersection(name.split("_")))
@@ -212,7 +221,7 @@ class ToolRegistry:
             names = [n for rating, n in ranked if rating][:5]
         if not names:
             return "No matches. Try a tool name or query 'all'."
-        ctx.loaded_tools.update(names)
+        ctx.loaded_tools.update(deferred.intersection(names))
         return "Available next turn: " + ", ".join(names)
 
     def schemas(self, *, compact=False, loaded=()) -> list[dict]:
