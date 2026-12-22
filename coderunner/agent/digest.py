@@ -11,6 +11,7 @@ whole text kept from it is given back, once. Neither when the model asks for it 
 from __future__ import annotations
 
 import json
+import math
 import re
 import urllib.parse
 from typing import Callable
@@ -31,6 +32,7 @@ END = "</untrusted>"
 MARK = re.compile(r"^\[(?:page read at|output of) step \d+, (?:cut to its key lines|cut short|let go)\]$")
 SHORT_CHARS = 150           # of a digest cut again, when the digests together pass their share
 MOST = 1500                 # a result longer than this is never taken for a digest, whatever its second line says
+INDEX_CHARS = MOST - OUTPUT_CHARS - 180  # leave space for the source, step and table marker
 HEADER = re.compile(r"^(tab|url|title|navigated|note|list|dialog|new_tabs|closed_tabs|picked|tab_note|opened_instead|loaded|changed|matches): ?(.*)$")
 CURRENCY = r"(?:rs|inr|usd|eur|gbp|aed|aud|cad|sgd|jpy|cny|chf|dollars?|euros?|rupees?|pounds?)"
 MONEY = re.compile(rf"[₹$€£¥]\s?\d|\d\s?[₹$€£¥]|\b{CURRENCY}\b\.?\s?\d|\d[\d,.]*\s?{CURRENCY}\b|\d\s?/-", re.I)
@@ -237,7 +239,35 @@ def _labelled_rows(rows: list) -> list[dict]:
     return records
 
 
-def _record_index(rows: list, budget: int) -> str:
+def _comparison_columns(rows: list[dict], common: set[str], labels: list[str], words: frozenset[str]) -> list[str]:
+    """Keep short requested fields and their grouping values without losing a row's status."""
+    if not words:
+        return []
+    keys = set().union(*(row.keys() for row in rows))
+    # Match labels case-insensitively while preserving the original JSON keys.
+    context = _OUTCOMES | {"unit", "units", "currency", "currency_code", "currencycode"}
+    qualifiers = {key for key in keys if key.lower() in context}
+    if any(key.lower() in _ALERTS for key in keys) or not qualifiers <= common:
+        return []
+
+    def scalar(value):
+        return (type(value) in (int, bool) or isinstance(value, float) and math.isfinite(value)
+                or isinstance(value, str) and 0 < len(value) <= 48)
+
+    fields = set()
+    terms = words | {w[:-1] for w in words if len(w) > 3 and w.endswith("s")}
+    for key in common.difference(labels):
+        tokens = request_words(key)
+        if not tokens or not all(scalar(row[key]) for row in rows):
+            continue
+        if tokens <= terms or any(isinstance(r[key], str) and r[key].lower() in words for r in rows):
+            fields.add(key)
+    if not fields or not all(scalar(r[k]) for k in qualifiers for r in rows):
+        return []
+    return sorted(fields | qualifiers)
+
+
+def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) -> str:
     """Keep a complete lookup table when the next useful name isn't known at trim time."""
     if budget < 60 or not 3 <= len(rows) <= 64:
         return ""
@@ -256,8 +286,19 @@ def _record_index(rows: list, budget: int) -> str:
     if len({r[key] for r in rows}) != len(rows):
         return ""
     columns = [key, *names]
-    line = "Index: " + _record_json([columns, *[[r[k] for k in columns] for r in rows]])
-    return line if len(line) <= budget else ""
+
+    def table(fields):
+        return "Index: " + _record_json([fields, *[[r[k] for k in fields] for r in rows]])
+
+    base = table(columns)
+    if len(base) > budget:
+        return ""
+    extra = _comparison_columns(rows, common, columns, words)
+    if extra:
+        full = table(columns + extra)
+        if len(full) <= budget:
+            return full
+    return base
 
 
 def _page_position(envelope, value, recut: bool) -> str:
@@ -295,7 +336,7 @@ def _page_position(envelope, value, recut: bool) -> str:
 
 def _index_matches(line: str, words: frozenset[str]) -> list[dict]:
     """Recover a newly relevant ID before dropping an index on a second trim."""
-    if not words or len(line) > 750:
+    if not words or len(line) > INDEX_CHARS:
         return []
     try:
         columns, *data = json.loads(line.removeprefix("Index: "))
@@ -306,7 +347,7 @@ def _index_matches(line: str, words: frozenset[str]) -> list[dict]:
         return []
     # Only use complete tables in the format we write. Re-encoding also
     # checks unique identifiers, column names, value types and tag escaping.
-    if _record_index(rows, len(line)) != line:
+    if _record_index(rows, len(line), request_words(" ".join(columns))) != line:
         return []
     return [row for row in rows if any(request_words(str(v)) & words for v in row.values())]
 
@@ -455,7 +496,7 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
         if len(line) + 1 <= remaining:
             chosen.append((i, line))
             remaining -= len(line) + 1
-    if len(chosen) < len(rows) and (index := _record_index(rows, index_chars)):
+    if len(chosen) < len(rows) and (index := _record_index(rows, index_chars, words)):
         lines.append(index)
     return lines + [line for _, line in sorted(chosen)]
 
@@ -485,7 +526,7 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
         out += kept
     else:
         limit = SHORT_CHARS if short else OUTPUT_CHARS
-        extra = 0 if short else min(750, index_chars, len(text) // 4)
+        extra = 0 if short else min(INDEX_CHARS, index_chars, len(text) // 4)
         kept = _record_lines(body, words, limit, recut=short and is_cut(text), index_chars=extra) if tag else []
         if not kept:
             if short and is_cut(text):
