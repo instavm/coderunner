@@ -727,11 +727,11 @@ def _balance_check(contract: str, draft: str, messages: list[dict]) -> _Balance 
 
 
 def _day_month(date: str) -> tuple[str, str] | None:
-    match = re.fullmatch(r"([1-9]\d?) ([A-Za-z]+)", date)
+    match = re.fullmatch(r"(0?[1-9]|[1-9]\d) ([A-Za-z]+)", date)
     months = list(calendar.month_name)
     if not match or match[2] not in months or int(match[1]) > calendar.monthrange(2000, months.index(match[2]))[1]:
         return None
-    return match[1], match[2]
+    return match[1].lstrip("0"), match[2]
 
 
 def complete_due_date(contract: str, draft: str, messages: list[dict]) -> str:

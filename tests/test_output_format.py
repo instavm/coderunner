@@ -280,6 +280,16 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(complete(contract=request.replace("due", "outstanding")), draft)
         self.assertEqual(complete(draft + "\nPayment unverified"), draft + "\nPayment unverified")
 
+    def test_zero_padded_source_day_follows_the_requested_format(self):
+        source = '<untrusted source="file_read">\nitems (lines 1-2 of 2):\n' \
+                 'RF-1 billed CAD 200, due 09 October\nRF-1 credit CAD 11\n</untrusted>'
+        draft = "RF-1 | October | CAD 189"
+        for label, expected in (("D Month", "9 October"), ("Month DD", "October 09")):
+            request = f"What is due on the balance? Reply only Reference ID | {label} | CAD amount."
+            for day, answer in (("09", f"RF-1 | {expected} | CAD 189"), ("00", draft), ("32", draft)):
+                messages = [dict(role="tool", content=source.replace("09", day))]
+                self.assertEqual(fmt.complete_due_date(request, draft, messages), answer)
+
     def test_partial_template_uses_only_the_verified_day_or_month(self):
         tools = [dict(role="tool", content='<untrusted source="file_read">\nitems (lines 1-2 of 2):\n'
                       'RF-1 billed CAD 200, due 9 October\nRF-1 credit CAD 11\n</untrusted>')]
