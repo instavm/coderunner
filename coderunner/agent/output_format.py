@@ -45,7 +45,7 @@ def _value_list(text: str) -> bool:
 def fields(text: str) -> tuple[str, ...]:
     if not verify.strict_rows(text) or _conflict(text) or _value_list(text):
         return ()
-    match = re.search(r"\b(?:(?:this |the )?format|in (?:this|the following) order):\s*"
+    match = re.search(r"\b(?:(?:this |the )?format|in (?:this|the following) order|exactly (?:one|1) (?:line|row)):\s*"
                       r"([\w :/%$£€₹-]+(?:\|[\w :/%$£€₹-]+)+)", text, re.I) or _FIELD_LIST.search(text)
     if not match or match[1].count("|") != text.count("|"):
         return ()
@@ -974,7 +974,8 @@ def check_draft(contract: str, draft: str, sources: int, messages: list[dict] | 
             slots = set(re.findall(r"\b(?:D{1,2}|M{1,2}|Y{2,4}|HH|MM|SS|YYYY)\b", label))
             # A model can omit a component entirely, leaving no placeholder to detect.
             # Restrict this to explicit format templates, never ordinary column names.
-            template = re.search(r"\b(?:D{1,2}\s+Month|Month\s+D{1,2}|(?:YYYY|DD|MM)[./-](?:YYYY|DD|MM)"
+            template = re.search(r"\b(?:(?:D{1,2}\s+Month|Month\s+D{1,2})(?:\s+YYYY)?|"
+                                 r"(?:YYYY|DD|MM)[./-](?:YYYY|DD|MM)"
                                  r"(?:[./-](?:YYYY|DD|MM))?|HH:MM(?::SS)?)\b", label)
             if template:
                 parts = re.findall(r"\b(?:D{1,2}|MM|YYYY|HH|SS)\b", template[0])

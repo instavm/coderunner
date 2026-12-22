@@ -189,6 +189,8 @@ class BrowserContext(unittest.TestCase):
         history = [{"role": "tool", "content": page}]
         other = "RX 4 costs £23. The alternative is RX 2 for £41."
         self.assertIn("single choice", web.single_choice_nudge(request, other, history))
+        note = "RX 4 costs £23. Source: rail schedule (the other option is RX 2 for £41)."
+        self.assertIn("source notes", web.single_choice_nudge(request, note, history))
         for suffix in (" Compare both.", " Explain why.", " Include alternatives."):
             self.assertFalse(web.single_choice_nudge(request + suffix, other, history))
         for kept in ("RX 4 and RX 2 tied.", "RX 4 costs £23. See https://rail.example/RX2", "RX 4. ID 2."):

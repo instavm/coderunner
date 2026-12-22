@@ -338,7 +338,8 @@ def single_choice_nudge(request: str, draft: str, messages: list[dict]) -> str:
         if len(mentioned & codes) >= 2:
             return ("The user requested a single choice. Check the candidates silently against the user's "
                     "criteria. Give the selected item and requested facts once, then the last verified action "
-                    "if relevant. Omit runners-up, checklists and unrelated details. Preserve ties, citations "
+                    "if relevant. Omit other service numbers, times and fares even in source notes or "
+                    "parentheses. Keep all other requested answers, ties, citations "
                     "and any uncertainty affecting the answer. Use existing evidence only. Do not act again.")
     return ""
 

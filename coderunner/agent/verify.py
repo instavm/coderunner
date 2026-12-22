@@ -1685,7 +1685,18 @@ def boundary_review(request: str, answer: str, messages: Iterable[dict]) -> str:
         except ValueError:
             return ""
     messages = list(messages)
-    _, boundaries = _period_dates(messages)
+    periods = verified_periods(messages)
+    boundaries = {date.fromisoformat(p["boundary_date"]) for p in periods}
+    # A component can be the requested date in its own right. Only check
+    # intermediate dates when the user asks for the full period.
+    if re.search(r"\b(?:full|overall|entire|combined) (?:terms?|periods?|coverage)\b", request, re.I):
+        unmatched = {d.isoformat() for d in dates if d not in boundaries}
+        for result in periods:
+            end = result["boundary_date"]
+            if (result["timing"] == "concurrent" and date.fromisoformat(end) not in dates
+                    and unmatched.intersection(result.get("period_end_dates", []))):
+                return (f"A reported date ends a shorter concurrent period. The full term ends on {end}. "
+                        "Check which record this applies to and use its boundary_date. Keep the requested format.")
     if not boundaries or any(d not in boundaries and not any(abs((d - b).days) == 1 for b in boundaries)
                              for d in dates):
         return ""
@@ -1695,7 +1706,7 @@ def boundary_review(request: str, answer: str, messages: Iterable[dict]) -> str:
            and re.search(r"\b(?:concurrent(?:ly)?|overlapping|in parallel)\b", str(m["content"]), re.I)
            for m in messages):
         ends = {}
-        for result in verified_periods(messages):
+        for result in periods:
             ends.setdefault(result["start"], set()).add(date.fromisoformat(result["boundary_date"]))
         if any(len(group) > 1 and max(group) not in dates and group.intersection(dates) for group in ends.values()):
             return ("Two calculated periods start together. A shorter boundary is reported while a later one "

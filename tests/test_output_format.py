@@ -348,10 +348,18 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(compact(row, request.replace("R5", "R55")), row)
 
 
+    def test_exactly_one_line_recognizes_the_whole_date_template(self):
+        request = "Reply with exactly one line: Event | D Month YYYY | Room."
+        self.assertEqual(fmt.fields(request), ("Event", "D Month YYYY", "Room"))
+        self.assertEqual(fmt.requested(request, []), request)
+        self.assertFalse(fmt.requested(request + " Include citations.", []))
+
     def test_missing_date_or_time_components_get_a_recheck_without_guessing(self):
         for label, incomplete, complete in (
             ("D Month", "March", "7 March"),
             ("Month DD", "March", "March 07"),
+            ("D Month YYYY", "March 2028", "7 March 2028"),
+            ("Month DD YYYY", "March 07", "March 07 2028"),
             ("YYYY-MM-DD", "2024-10", "2024-10-25"),
             ("HH:MM", "09", "09:30"),
             ("HH:MM:SS", "08:14", "08:14:12"),
