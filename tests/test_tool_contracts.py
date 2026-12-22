@@ -182,6 +182,13 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(visible.intersection(self.registry._deferred()), set(expected))
         self.assertFalse(self.ctx.loaded_tools)
 
+    async def test_exact_list_can_include_an_already_visible_tool(self):
+        result = await self.registry.invoke("search_tools", {"query": "run_shell, schedule_create"}, self.ctx)
+        self.assertEqual(result, "Available next turn: run_shell, schedule_create")
+        self.assertEqual(self.ctx.loaded_tools, {"schedule_create"})
+        await self.registry.invoke("search_tools", {"query": "browser_open"}, self.ctx)
+        self.assertEqual(self.ctx.loaded_tools, {"schedule_create"})
+
     async def test_discovery_still_accepts_a_purpose_or_all(self):
         await self.registry.invoke("search_tools", {"query": "create a schedule"}, self.ctx)
         self.assertIn("schedule_create", self.ctx.loaded_tools)

@@ -203,7 +203,9 @@ class ToolRegistry:
         names = self._deferred()
         # Exact requests should neither bring in related tools nor lose
         # requested schemas to the limit on broad keyword searches.
-        by_name = {name.lower(): name for name in names}
+        # A list may also name tools that are already visible.
+        by_name = {name.lower(): name for name in self.tools}
+        deferred = set(names)
         requested = dict.fromkeys(part for part in re.split(r"[,\s&]+|\band\b", query) if part)
         if query != "all" and requested and requested.keys() <= by_name.keys():
             names = [by_name[part] for part in requested]
@@ -219,7 +221,7 @@ class ToolRegistry:
             names = [n for rating, n in ranked if rating][:5]
         if not names:
             return "No matches. Try a tool name or query 'all'."
-        ctx.loaded_tools.update(names)
+        ctx.loaded_tools.update(deferred.intersection(names))
         return "Available next turn: " + ", ".join(names)
 
     def schemas(self, *, compact=False, loaded=()) -> list[dict]:
