@@ -153,25 +153,53 @@ SELECT_OPTION_JS = r"""function(choice) {
   // cannot type back: all whitespace counts as one space on both sides.
   const norm = t => String(t || '').replace(/\s+/g, ' ').trim();
   const want = norm(choice).toLowerCase();
-  const options = Array.from(this.options).filter(o => !o.disabled);
+  if (!want) return {ok: false, error: 'specify an option'};
+  if (!this.isConnected || this.matches(':disabled') || this.closest('[aria-disabled="true" i]'))
+    return {ok: false, error: 'dropdown is disabled'};
+  const options = Array.from(this.options).filter(o => !o.matches(':disabled') && !o.closest('[aria-disabled="true" i]'));
   const label = o => norm(o.label || o.text);
   // The exact label or value first, then the text as a whole word or number of a label ("15" is "15 Sat"), and
   // only then as part of one, never for a number: "1" is not "10 Fri".
   const escaped = want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const whole = new RegExp('(^|[^\\p{L}\\p{N}])' + escaped + '($|[^\\p{L}\\p{N}])', 'u');
-  const match = options.find(o => label(o).toLowerCase() === want) || options.find(o => o.value.toLowerCase() === want)
-    || options.find(o => whole.test(label(o).toLowerCase()))
-    || (/^[\d\s.,:/-]+$/.test(want) ? undefined : options.find(o => label(o).toLowerCase().includes(want)));
+  const candidates = [
+    o => label(o).toLowerCase() === want,
+    o => o.value.toLowerCase() === want,
+    o => whole.test(label(o).toLowerCase()),
+    o => !/^[\d\s.,:/-]+$/.test(want) && label(o).toLowerCase().includes(want)
+  ];
+  let match;
+  for (const test of candidates) {
+    const matches = options.filter(test);
+    if (matches.length > 1)
+      return {ok: false, error: 'more than one matching option', options: matches.slice(0, 60).map(label)};
+    if (matches.length) { match = matches[0]; break; }
+  }
   if (!match) return {ok: false, error: 'no such option', options: options.slice(0, 60).map(label)};
-  this.value = match.value;
+  // Two labels can share a form value. Select the actual option and keep
+  // any other selections in a multiple-choice list.
+  const selected = label(match), value = match.value;
+  match.selected = true;
   this.dispatchEvent(new Event('input', {bubbles: true}));
+  if (!this.isConnected || !match.selected || match.closest('select') !== this ||
+      this.matches(':disabled') || match.matches(':disabled') || match.closest('[aria-disabled="true" i]') ||
+      label(match) !== selected || match.value !== value)
+    return {ok: false, dispatched: true, error: 'selection changed during input. Check the page before continuing.'};
   this.dispatchEvent(new Event('change', {bubbles: true}));
-  return {ok: true, selected: label(match)};
+  return {ok: true, selected, value};
+}"""
+
+# A change handler can reset the choice or redraw the form. Check the original
+# control after the page settles, without sending either event a second time.
+SELECTION_KEPT_JS = r"""function(label, value) {
+  return this.isConnected && Array.from(this.selectedOptions).some(o =>
+    o.value === value && (o.label || o.text || '').replace(/\s+/g, ' ').trim() === label);
 }"""
 
 OPTIONS_JS = r"""function() {
   return this && this.tagName === 'SELECT'
-    ? Array.from(this.options).filter(o => !o.disabled).slice(0, 60).map(o => (o.label || o.text || '').replace(/\s+/g, ' ').trim())
+    ? Array.from(this.options).filter(o => !o.matches(':disabled') && !o.closest('[aria-disabled="true" i]'))
+        .slice(0, 60).map(o => (o.label || o.text || '').replace(/\s+/g, ' ').trim())
     : null;
 }"""
 
@@ -218,6 +246,21 @@ FIELD_NOW_JS = r"""function() {
   const root = this.getRootNode ? this.getRootNode() : document;
   return {connected: this.isConnected, value: typeof this.value === 'string' ? this.value : '',
           focused: !!root && root.activeElement === this};
+}"""
+# Keep the original value and selection in the isolated world. Chromium
+# indexes selections in UTF-16, including for text containing emoji.
+INSERTION_JS = r"""function(text) {
+  const start = this.selectionStart, end = this.selectionEnd;
+  if (start == null || end == null) return null;
+  return {text: this.value.slice(0, start) + text + this.value.slice(end)};
+}"""
+# Check the planned edit along with focus. Return only the outcome.
+FIELD_FOCUSED_JS = r"""function(expected) {
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  if (!this.isConnected || !(this === active || this.contains(active))) return false;
+  if (expected && this.value !== expected.text) return 'changed';
+  return true;
 }"""
 # The text of a field and of the focused element, to tell whether typed text went in anywhere.
 FIELD_TEXT_JS = r"""function() {
