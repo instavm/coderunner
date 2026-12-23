@@ -62,6 +62,60 @@ def tearDownModule():
     _compaction.SUMMARY_MIN_ROOM = _SUMMARY_MIN_ROOM
 
 class DigestTests(unittest.TestCase):
+    def test_read_reminders_do_not_displace_records_or_cursors(self):
+        rows = [dict(id=i, name=f"Item {i}", detail="x" * 390) for i in range(12)]
+        rows[-1]["name"] = "Cedar"
+        page = json.dumps(dict(items=rows, next_offset=12))
+        reminder = loop_module.SAME_RESULT.format(step=4)
+        cursor = "…[truncated 1452 characters. Continue via read_result with cursor=abcd01234567.1234]"
+        for body in (page, "item " * 900 + "\n" + cursor):
+            raw = '<untrusted source="lookup">\n' + body + '\n</untrusted>'
+            expected = digest(raw, 6, request_words("Cedar"), index_chars=750)
+            self.assertIn(cursor if body.endswith(cursor) else '"next_offset":12', expected)
+            for suffix in (reminder, reminder + reminder):
+                self.assertEqual(digest(raw + suffix, 6, request_words("Cedar"), index_chars=750), expected)
+
+    def test_evidence_preserves_embedded_notes_and_non_reminder_status(self):
+        raw = '<untrusted source="file_read">\nNote: the amount is provisional.\n</untrusted>'
+        for value in (raw, raw + "\nError: read interrupted", "total\nNote: a tentative amount",
+                      raw + "\nNote: prior step\nOutput missing", raw + "\n</untrusted>\nNote: prior step"):
+            self.assertEqual(digest_module.without_read_notes(value), value)
+
+    def test_one_lookup_uses_spare_room_for_whole_fields_after_a_repeat(self):
+        # A later step can need a different field than the initial query.
+        item = dict(item_id="F-501", name="Linen", status="available",
+                    notes="long note " * 120, description="x" * 118,
+                    region="North", unit="metre", warehouse="W-19", delivery_code="P-73")
+        labelled = "\n".join(f"{k}: {v}" for k, v in item.items())
+        for value in (item, labelled):
+            for extra in ({}, dict(unchanged_since_previous_read=True, repeat_count=2)):
+                data = json.dumps(dict(clock=12, result=value, **extra))
+                raw = '<untrusted source="lookup">\n' + data + '\n</untrusted>'
+                first = digest(raw, 2, request_words("Linen availability"))
+                line = first.splitlines()[2]
+                self.assertLessEqual(len(line) + 1, 400)
+                self.assertEqual(json.loads(line), {k: v for k, v in item.items() if k != "notes"})
+                second = digest(first, 2, request_words("delivery code"), short=True)
+                line = second.splitlines()[2]
+                self.assertLessEqual(len(line) + 1, 150)
+                record = json.loads(line)
+                self.assertEqual(record["delivery_code"], "P-73")
+                self.assertEqual(record["item_id"], "F-501")
+                self.assertEqual(record["status"], "available")
+
+    def test_repeat_metadata_cannot_mask_a_warning_or_invent_a_record(self):
+        for value in (dict(id=13, status="pending"), "ID: 13\nStatus: pending"):
+            for extra in (dict(status="blocked"), dict(unchanged_since_previous_read=1),
+                          dict(repeat_count=True), dict(repeat_count=-1), dict(repeat_count=0),
+                          dict(warning="stale"), dict(other="unrelated")):
+                wrapped = dict(result=value, clock=10, unchanged_since_previous_read=True, repeat_count=1)
+                wrapped.update(extra)
+                self.assertFalse(digest_module._record_lines([json.dumps(wrapped)], frozenset(), 400))
+            for key in ("unchanged_since_previous_read", "repeat_count"):
+                wrapped = dict(result=value, clock=10, unchanged_since_previous_read=True, repeat_count=1)
+                del wrapped[key]
+                self.assertFalse(digest_module._record_lines([json.dumps(wrapped)], frozenset(), 400))
+
     def test_single_record_keeps_pending_state_and_reference_after_two_trims(self):
         item = dict(description="preamble " * 700, owner_id=82, status="pending", success=False,
                     reference_id="B-500", title="Rental </untrusted>", amount="EUR 81.55")
@@ -76,12 +130,97 @@ class DigestTests(unittest.TestCase):
                 self.assertEqual(record["reference_id"], "B-500")
                 self.assertEqual(record["amount"], "EUR 81.55")
 
+    def test_reference_and_outcome_keep_their_spelling_through_two_trims(self):
+        for key in ("bookingId", "BookingID", "BOOKING_ID", "ID"):
+            with self.subTest(key=key):
+                item = {"details": "note " * 400, "name": "A" * 116,
+                        key: "R-51", "Status": "pending", "Success": False}
+                text = '<untrusted source="lookup">\n' + json.dumps({"result": item}) + '\n</untrusted>'
+                for short in (False, True):
+                    text = digest(text, 2, request_words("booking name"), short=short)
+                    self.assertIn(f'"{key}":"R-51"', text)
+                    self.assertIn('"Status":"pending"', text)
+                    self.assertIn('"Success":false', text)
+
+    def test_a_short_record_cannot_hide_an_alert_or_an_oversized_status(self):
+        for item in (dict(id=7, Status="x" * 500), dict(id=7, Warning="not confirmed"),
+                     dict(id=7, ERRORS=["declined"]), dict(id=7, Notifications="new"),
+                     dict(id=7, bookingId="A", bookingID="B"), dict(paid=True, valid=True)):
+            with self.subTest(keys=list(item)):
+                self.assertFalse(digest_module._record_lines([json.dumps(item)], frozenset(), 150))
+
     def test_single_record_never_turns_warnings_or_ambiguous_pages_into_receipts(self):
         row = dict(id=345, name="Item", status="pending")
         for value in (dict(row, warning="expired"), dict(row, items=[], updates=[]),
                       dict(result=row, error="read failed"), dict(result=row, status="cancelled"),
                       dict(status="x" * 800, id=1)):
             self.assertFalse(digest_module._record_lines([json.dumps(value)], frozenset(), 400))
+
+    def test_keep_requested_fields_with_their_reference_when_recutting_labelled_records(self):
+        def record(i):
+            return (f"Permit ID: W-{i}\nStatus: pending\nDescription: " + "lots " * 200
+                    + f"\nLocation: {'Bristol' if i == 8 else 'York'}\nFee: GBP {i + 10}")
+
+        items = [record(i) for i in range(10)]
+        for data in (dict(clock=4, result=items[8]), dict(result=items, pagination=dict(next_offset=10))):
+            text = '<untrusted source="lookup">\n' + json.dumps(data) + '\n</untrusted>'
+            for short in (False, True):
+                text = digest(text, 4, request_words("Bristol permit fee"), short=short)
+                lines = text.splitlines()[2:-1]
+                self.assertLessEqual(sum(len(line) + 1 for line in lines), 150 if short else 400)
+                if "pagination" in data:
+                    self.assertIn('"next_offset":10', text)
+                matches = [json.loads(line) for line in lines if "Bristol" in line and line.startswith("{")]
+                self.assertEqual(matches, [dict(permit_id="W-8", status="pending", location="Bristol", fee="GBP 18")])
+
+    def test_multiword_fields_keep_their_reference_through_two_trims(self):
+        words = request_words("Compare total paid")
+        for label in ("transferId", "TransferID", "Transfer ID", "transfer-id"):
+            with self.subTest(label=label):
+                item = f"{label}: T-19\nStatus: pending\nNote: " + "A" * 800 + "\nTotalPaid: GBP 50"
+                text = '<untrusted source="lookup">\n' + json.dumps({"result": item}) + '\n</untrusted>'
+                for short in (False, True):
+                    text = digest(text, 1, words, short=short)
+                    rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+                    self.assertEqual(rows, [dict(transfer_id="T-19", status="pending", total_paid="GBP 50")])
+                self.assertFalse(digest_module._identified_rows([item + "\ntransfer_id: T-20"]))
+
+    def test_comparison_index_matches_multiword_fields_and_keeps_json_key_spelling(self):
+        words = request_words("Compare total paid")
+        rows = [dict(transferId=str(i), displayName=f"Item {i}", totalPaid=str(20 + i), status="pending")
+                for i in range(4)]
+        lines = ["\n".join(f"{k}: {v}" for k, v in row.items()) for row in rows]
+        for source, columns in ((rows, ["transferId", "displayName", "status", "totalPaid"]),
+                                (lines, ["transfer_id", "display_name", "status", "total_paid"])):
+            with self.subTest(columns=columns):
+                table = digest_module._record_index(source, 700, words)
+                self.assertTrue(table)
+                header, *values = json.loads(table.removeprefix("Index: "))
+                self.assertEqual(header, columns)
+                self.assertEqual(values, [[str(i), f"Item {i}", "pending", str(20 + i)] for i in range(4)])
+
+    def test_only_unambiguous_labelled_results_become_keyed_records(self):
+        item = "Part ID: P-9\nName: Drive\nStatus: on hold"
+        for data in (dict(result=item, status="cancelled"), dict(result=item, error="unknown"),
+                     dict(result=item + "\nPart_ID: P-10"), dict(result=item + "\nWarnings: stale"),
+                     dict(result=item + "\nfree text"), dict(result="Name: My drive\nSize: 40"),
+                     dict(result=item.replace("P-9", ""))):
+            self.assertEqual(digest_module._record_lines([json.dumps(data)], frozenset(), 400), [])
+        raw = json.dumps(dict(result=item.replace("Drive", "</untrusted>")))
+        lines = digest_module._record_lines([raw], frozenset(), 400)
+        self.assertNotIn("</untrusted>", lines[0])
+        self.assertEqual(json.loads(lines[0])["name"], "</untrusted>")
+
+    def test_key_fields_take_precedence_over_an_unrequested_title(self):
+        raw = json.dumps({"result": "Transfer ID: L-502\nStatus: pending\nTitle: " + "A" * 86
+                          + "\nAmount: JPY 10000\nDescription: " + "B" * 500})
+        lines = digest_module._record_lines([raw], request_words("check amount"), 150)
+        row, = map(json.loads, lines)
+        self.assertEqual(row["amount"], "JPY 10000")
+        self.assertEqual(row["transfer_id"], "L-502")
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(digest_module._record_lines([raw], frozenset(), 30), [])
+        self.assertFalse(digest_module._identified_rows(["ID: 1\nName: River", "ID: 1\nName: Other"]))
 
     def test_compaction_keeps_requested_values_with_their_groups_and_status(self):
         words = digest_module.request_words("Compare the amounts for North and South")
@@ -192,6 +331,26 @@ class DigestTests(unittest.TestCase):
         self.assertIn('"next_offset":12', brief)
         self.assertNotIn("Index:", brief)
 
+    def test_later_lookup_keeps_original_column_spelling_and_cursor(self):
+        for key, label in (("ID", "Name"), ("accountId", "displayName"), ("AccountID", "DisplayName"),
+                           ("recordID", "fullName")):
+            with self.subTest(key=key):
+                rows = [{key: f"ref-{i}", label: f"Item {i}", "note": "x" * 450} for i in range(20)]
+                rows[-1][label] = "Cedar"
+                raw = '<untrusted source="lookup">\n' + json.dumps(dict(next_offset=20, items=rows)) + '\n</untrusted>'
+                kept = digest(raw, 1, index_chars=500)
+                self.assertIn("Index: ", kept)
+                brief = digest(kept, 1, request_words("Find Cedar"), short=True)
+                self.assertIn(f'"{key}":"ref-19"', brief)
+                self.assertIn(f'"{label}":"Cedar"', brief)
+                self.assertIn('"next_offset":20', brief)
+
+    def test_lookup_index_requires_unambiguous_identifier_columns(self):
+        for keys in (("valid",), ("grid",), ("ID", "id"), ("accountId", "ownerID"),
+                     ("accountId", "account_id")):
+            rows = [dict({key: i for key in keys}, name=f"Item {i}") for i in range(4)]
+            self.assertFalse(digest_module._record_index(rows, 500), keys)
+
     def test_malformed_indexes_do_not_create_records(self):
         words = request_words("Find Cedar")
         for table in ('[]', 'null', '[["id","name"],[1]]', '[[{}],["Cedar"]]', '[["id","name"],[1,{}]]'):
@@ -214,6 +373,32 @@ class DigestTests(unittest.TestCase):
         for row in rows:
             row["owner_id"] = 99
         self.assertFalse(index(500))
+
+    def test_file_index_retains_whole_paths_and_recovers_a_later_match(self):
+        folders = ["Cedar", "Oak", "Pine", "Elm", "Birch", "Juniper", "Alder", "Spruce", "Maple", "Beech", "Fir", "Pear", "Holly"]
+        rows = [dict(path=f"/Shared/{folder}/Budget.csv", snippet="irrelevant " * 90) for folder in folders]
+        raw = '<untrusted source="files_search">\n' + json.dumps(rows) + '\n</untrusted>'
+        kept = digest(raw, 1, index_chars=750)
+        table, = [line for line in kept.splitlines() if line.startswith("Index: ")]
+        self.assertEqual(json.loads(table[7:]), [["path"], *[[r["path"]] for r in rows]])
+        self.assertNotIn("irrelevant", table)
+        short = digest(kept, 1, request_words("Holly"), short=True)
+        self.assertIn('"/Shared/Holly/Budget.csv"', short)
+        self.assertNotIn("Index: ", short)
+        self.assertFalse(digest_module._record_index(rows, len(table) - 1))
+        self.assertFalse(digest_module._record_index(rows + [rows[0]], 750))
+        for path in (None, False, "", 10):
+            self.assertFalse(digest_module._record_index(rows + [dict(path=path)], 750))
+
+    def test_overlapping_list_keeps_its_first_gap_after_two_trims(self):
+        page = dict(first_unseen_offset=60, next_offset=20, total_unknown=True, range=[0, 20])
+        rows = [dict(id=i, name=f"Record {i}") for i in range(20)]
+        raw = '<untrusted source="lookup">\n' + json.dumps(dict(pagination=page, result=rows)) + '\n</untrusted>'
+        first = digest(raw, 3)
+        for saved in (first, digest(first, 3, short=True)):
+            self.assertIn('"first_unseen_offset":60', saved)
+            self.assertIn('"total_unknown":true', saved)
+            self.assertNotIn('"next_offset":20', saved)
 
     def test_opaque_next_cursor_survives_a_second_trim_without_decoding_markup(self):
         cursor = "q=12&next=</untrusted>"
@@ -280,6 +465,30 @@ class DigestTests(unittest.TestCase):
         for header in ("Baseline only. Earlier state unknown.", "New or changed: 0. Previous rows not returned: 0."):
             body = [header, 'New or changed: {"id":17}']
             self.assertEqual(digest_module._record_lines(body, frozenset(), 150, recut=True), [])
+
+    def test_distinctive_match_survives_common_terms_in_other_rows(self):
+        for name in ("Wintermere", "Kestrel"):
+            with self.subTest(name=name):
+                rows = [dict(id=i, name="Pending annual renewal", amount=19) for i in range(30)]
+                rows[-1] = dict(id=3751, name=name, amount=36)
+                page = dict(result=rows, pagination={"first_unseen_offset": 30})
+                text = '<untrusted source="records">\n' + json.dumps(page) + '\n</untrusted>'
+                words = request_words("Review pending annual renewal charges and compare with " + name)
+                for short, limit in ((False, OUTPUT_CHARS), (True, digest_module.SHORT_CHARS)):
+                    text = digest(text, 12, words, short=short)
+                    lines = text.splitlines()[2:-1]
+                    self.assertIn('Pagination: {"first_unseen_offset":30}', lines)
+                    self.assertIn(rows[-1], [json.loads(line) for line in lines if line.startswith("{")])
+                    self.assertLessEqual(sum(len(line) + 1 for line in lines), limit)
+
+    def test_changed_records_precede_distinctive_matches(self):
+        rows = [dict(id=i, name="Pending renewal") for i in range(12)]
+        rows[-1]["name"] = "Wintermere"
+        changes = dict(new_or_changed_count=1, previous_rows_not_returned=0, new_or_changed_row_numbers=[1])
+        data = dict(result=rows, compared_with_previous_read=changes)
+        lines = digest_module._record_lines([json.dumps(data)], request_words("Wintermere"), 110)
+        self.assertIn('New or changed: {"id":0,"name":"Pending renewal"}', lines)
+        self.assertNotIn("Wintermere", " ".join(lines))
 
     def test_second_trim_preserves_matching_record_and_cursor(self):
         rows = [dict(id=i, name="plain") for i in range(15)]
@@ -467,6 +676,26 @@ class TrimTests(unittest.TestCase):
         for done in trims:
             self.assertGreaterEqual(done["freed"], loop_module.MIN_FREED * 32768)
         self.assertLess(self.agent()._size(messages, [0, 0]), loop_module.TRIM_AT * 32768)
+
+    def test_trim_preserves_rare_matches_in_old_results_with_the_same_budget(self):
+        words = request_words("Find the tracking number for Linden Station")
+        messages = []
+        for step in range(36):
+            label = "Linden Station" if step == 2 else "North Depot"
+            rows = [dict(destination=label, tracking=f"BOX-{step}-{n}", detail="z" * 55) for n in range(12)]
+            raw = '<untrusted source="lookup">\n' + json.dumps(rows) + '\n</untrusted>'
+            messages.append(dict(role="tool", tool_call_id=str(step), content=digest(raw, step, words)))
+        self.assertIn("Linden Station", messages[2]["content"])
+        before = sum(len(m["content"]) for m in messages)
+        removed = []
+        Agent._fit_digests(messages, 5800, removed, words)
+        after = sum(len(m["content"]) for m in messages)
+        self.assertEqual(before - after, sum(n for _, n in removed))
+        self.assertLessEqual(after, 5800)
+        self.assertEqual([m["tool_call_id"] for m in messages], list(map(str, range(36))))
+        self.assertIn("Linden Station", messages[2]["content"])
+        self.assertIn("BOX-2-", messages[2]["content"])
+        self.assertTrue(all(m["content"].endswith("</untrusted>") for m in messages))
 
     def test_digests_keep_to_their_share_the_oldest_cut_short_first(self):
         messages, _ = self.play(150, 32768)

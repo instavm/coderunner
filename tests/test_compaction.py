@@ -325,6 +325,24 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                     lookups.update((r["asset_id"], r["name"]) for r in rows)
             self.assertEqual(lookups, {i: f"Asset {i}" for i in range(130 * (batch + 1))})
 
+    async def test_repeat_notes_do_not_turn_a_short_fact_into_separate_observations(self):
+        from coderunner.agent.loop import SAME_RESULT
+        model = Model(65536, [])
+        agent, _ = agent_for(model)
+        messages = [dict(role="system", content="Instructions"), dict(role="user", content="Compare")]
+        fact = '<untrusted source="file_read">\nTotal 187.42 EUR\n</untrusted>'
+        for n in range(45):
+            messages.append(dict(role="assistant", **opened(n)))
+            result = (fact, fact + SAME_RESULT.format(step=1))[n] if n < 2 else "x" * 5300
+            messages.append(dict(role="tool", tool_call_id=f"c{n}", content=result))
+        await agent._shrink(RunContext(conversation="notes"), messages, [len(messages), 59000],
+                            65536, 65536, frozenset(), 2, 45)
+        evidence = [m["content"] for m in messages if compaction.is_key_lines(m)]
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0].count("Total 187.42 EUR"), 1)
+        self.assertNotIn("Note: this gave back", evidence[0])
+        self.assertTrue(paired(messages))
+
     async def test_short_evidence_survives_an_automatic_compaction_without_duplicate_blocks(self):
         model = Model(65536, [])
         agent, svc = agent_for(model)

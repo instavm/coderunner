@@ -14,6 +14,7 @@ import json
 import math
 import re
 import urllib.parse
+from collections import Counter
 from typing import Callable
 
 from ..browser.page import CELL_GAP, ELEMENT, cut_address
@@ -59,6 +60,13 @@ LONG_VALUE = 40             # as tools._short_address cuts a page's address, so 
 def request_words(text: str) -> frozenset[str]:
     """The words of a request that a line about it would carry: names, models, places, not filler."""
     return frozenset(w for w in re.findall(r"[^\W_]+", (text or "").lower()) if len(w) >= 3 and w not in STOP)
+
+
+def match_weights(blocks: list[str], words: frozenset[str]) -> list[float]:
+    """Give specific matches more weight than field names repeated in most results."""
+    hits = [request_words(block) & words for block in blocks]
+    frequency = Counter(word for group in hits for word in group)
+    return [sum(1 / frequency[word] for word in sorted(group)) for group in hits]
 
 
 def normal_url(url: str) -> str:
@@ -196,13 +204,22 @@ _OUTCOMES = {"status", "state", "success", "ok", "completed", "pending"}
 _ALERTS = {"notifications", "error", "errors", "warning", "warnings"}
 
 
+def _field_role(key: str) -> str:
+    """Compare record fields across naming conventions without renaming the stored keys."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()
+
+
+def _reference(role: str) -> bool:
+    return role == "id" or role.endswith("_id")
+
+
 def indexed_field(value: dict) -> str | None:
     """Recognize an offset page whose records are keyed by consecutive absolute positions."""
     if len(value) != 3 or not {"range", "total"} <= value.keys():
         return None
     key, = value.keys() - {"range", "total"}
     span, total, items = value["range"], value["total"], value[key]
-    if (key in _ALERTS or key == "metadata" or not isinstance(items, dict)
+    if (key.lower() in _ALERTS or key == "metadata" or not isinstance(items, dict)
             or not isinstance(span, list) or len(span) != 2 or not all(type(n) is int for n in (*span, total))
             or not 0 <= span[0] < span[1] <= total or len(items) != span[1] - span[0]
             or any(k != str(span[0] + i) for i, k in enumerate(items))):
@@ -227,7 +244,7 @@ def _labelled_rows(rows: list) -> list[dict]:
             label, sep, value = line.partition(":")
             if not sep or not re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,47}", label.strip()):
                 return []
-            key = re.sub(r"[ _-]+", "_", label.strip().lower())
+            key = _field_role(re.sub(r"[ _-]+", "_", label.strip()))
             if key in fields or key in _ALERTS:
                 return []
             fields[key] = value.strip()
@@ -236,6 +253,21 @@ def _labelled_rows(rows: list) -> list[dict]:
         if len(fields) < 2 or (records and list(fields) != list(records[0])):
             return []
         records.append(fields)
+    return records
+
+
+def _identified_rows(items: list) -> list[dict]:
+    """Keep labelled values together only when each record has an unambiguous reference."""
+    records = _labelled_rows(items)
+    if not records:
+        return []
+    keys = [key for key in records[0] if _reference(key)]
+    if len(keys) != 1:
+        return []
+    key = keys[0]
+    ids = {record[key] for record in records}
+    if len(ids) != len(records) or not all(0 < len(value) <= 64 for value in ids):
+        return []
     return records
 
 
@@ -257,7 +289,7 @@ def _comparison_columns(rows: list[dict], common: set[str], labels: list[str], w
     fields = set()
     terms = words | {w[:-1] for w in words if len(w) > 3 and w.endswith("s")}
     for key in common.difference(labels):
-        tokens = request_words(key)
+        tokens = request_words(_field_role(key))
         if not tokens or not all(scalar(row[key]) for row in rows):
             continue
         if tokens <= terms or any(isinstance(r[key], str) and r[key].lower() in words for r in rows):
@@ -276,12 +308,26 @@ def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) 
     if not rows or not all(isinstance(r, dict) for r in rows):
         return ""
     common = set(rows[0]).intersection(*(r.keys() for r in rows[1:]))
-    ids = sorted(k for k in common if k.endswith("_id"))
-    key = "id" if "id" in common else ids[0] if len(ids) == 1 else None
-    label = next((k for k in ("name", "display_name", "full_name", "title", "label", "subject") if k in common), None)
-    names = [label] if label else [k for k in ("first_name", "last_name") if k in common]
-    if not key or not names or any(type(r[key]) not in (int, str) or r[key] == ""
-                                   or not all(isinstance(r[k], str) for k in names) for r in rows):
+    # Recognize column roles across naming conventions, but keep each
+    # original key for lookup and output. Never merge aliases or mistake
+    # an ordinary word ending in "id" for a reference.
+    fields = {_field_role(k): k for k in common}
+    if len(fields) != len(common):
+        return ""
+    ids = [k for name, k in fields.items() if name.endswith("_id")]
+    key = fields.get("id") or (ids[0] if len(ids) == 1 else None)
+    labels = ("name", "display_name", "full_name", "title", "label", "subject")
+    label = next((fields[k] for k in labels if k in fields), None)
+    names = [label] if label else [fields[k] for k in ("first_name", "last_name") if k in fields]
+    if key and names:
+        if any(type(r[key]) not in (int, str) or r[key] == ""
+               or not all(isinstance(r[k], str) for k in names) for r in rows):
+            return ""
+    elif "path" in common and all(isinstance(r["path"], str) and r["path"].strip() for r in rows):
+        # A basename alone can point to several different files. Keep exact
+        # paths as a complete table or leave the index out altogether.
+        key, names = "path", []
+    else:
         return ""
     if len({r[key] for r in rows}) != len(rows):
         return ""
@@ -312,16 +358,24 @@ def _page_position(envelope, value, recut: bool) -> str:
         if type(page.get(key)) in (int, str) and page[key] != "":
             state[key] = page[key]
             break
+    # The page's own next offset may point into an already read range.
+    # Keep the first gap and its uncertainty even through a second trim.
+    if state and page.get("total_unknown") is True:
+        state["total_unknown"] = True
     cursor = state.copy()
     if cursor and (page if recut else envelope).get("changes_beyond_visible_rows") is True:
         state["changes_beyond_visible_rows"] = True
         if len(_record_json(state)) <= 110:
             cursor = state.copy()
+    if type(page.get("omitted_files")) is int and page["omitted_files"] > 0:
+        state["omitted_files"] = page["omitted_files"]
+    if page.get("snippets_omitted") is True:
+        state["snippets_omitted"] = True
     if not recut or not state:
         for key in ("distinct_pages", "all_offsets_returned", "has_more"):
             if type(page.get(key)) in (int, bool):
                 state[key] = page[key]
-        metadata = page if recut else value.get("metadata") if isinstance(value, dict) else None
+        metadata = page if recut or isinstance(value, list) else value.get("metadata") if isinstance(value, dict) else None
         if isinstance(metadata, dict):
             ranges = [v for k, v in metadata.items() if k == "range" or k.endswith("_range")]
             if len(ranges) == 1 and isinstance(ranges[0], list) and len(ranges[0]) == 2:
@@ -367,6 +421,16 @@ _CHANGED = "New or changed: "
 _COUNTS = re.compile(r"New or changed: ([0-9]{1,3})\. Previous rows not returned: ([0-9]{1,3})\.")
 
 
+def _single_result(envelope: dict) -> bool:
+    """Only ignore transport metadata, never a status or warning beside the result."""
+    extra = envelope.keys() - {"result", "clock"}
+    return not extra or (
+        extra == {"unchanged_since_previous_read", "repeat_count"}
+        and envelope["unchanged_since_previous_read"] is True
+        and type(envelope["repeat_count"]) is int and envelope["repeat_count"] > 0
+    )
+
+
 def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: bool = False,
                   index_chars: int = 0) -> list[str]:
     """Keep a page's cursor and relevant records when a tool returned one long JSON line."""
@@ -407,23 +471,29 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
             return []
     except (ValueError, RecursionError):
         return []
-    if isinstance(envelope, dict) and _ALERTS & envelope.keys():
+    if isinstance(envelope, dict) and any(key.lower() in _ALERTS for key in envelope):
         return []
     value = envelope.get("result", envelope) if isinstance(envelope, dict) else envelope
-    if isinstance(value, dict):
+    if isinstance(value, str):
+        # A detail view may return a single labelled record rather than
+        # a page. Do not discard a warning or a status outside that record.
+        if not _single_result(envelope):
+            return []
+        rows = _identified_rows([value])
+    elif isinstance(value, dict):
         if field := indexed_field(value):
             # The range describes the rows. It isn't the list of records.
             rows = [{key: item} if not isinstance(item, dict) else item for key, item in value[field].items()]
         else:
             lists = [v for v in value.values() if isinstance(v, list)]
-            if _ALERTS & value.keys():
+            if any(key.lower() in _ALERTS for key in value):
                 return []
             if not lists and all(not isinstance(v, dict) for v in value.values()):
                 # A single receipt can put a long description before the ID and
                 # outcome. Never drop a conflicting outer status or warning.
-                if value is not envelope and envelope.keys() - {"result", "clock"}:
+                if value is not envelope and not _single_result(envelope):
                     return []
-                if not any(k in _OUTCOMES or k == "id" or k.endswith("_id") for k in value):
+                if not any(role in _OUTCOMES or _reference(role) for role in map(_field_role, value)):
                     return []
                 rows = [value]
             elif len(lists) == 1:
@@ -434,6 +504,11 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
         rows = value
     if not isinstance(rows, list) or not 0 < len(rows) <= 512:
         return []
+
+    if isinstance(rows[0], str) and any(isinstance(r, str) and len(r) >= limit for r in rows):
+        # An excerpt around a match can lose the identifier at the start
+        # or the outcome at the end. Rank whole fields just as for JSON.
+        rows = _identified_rows(rows) or rows
 
     comparison = envelope.get("compared_with_previous_read") if isinstance(envelope, dict) else None
     if isinstance(comparison, dict):
@@ -456,7 +531,7 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
     remaining = limit - sum(len(s) + 1 for s in lines)
     if remaining < 0:
         return []
-    ranked = []
+    candidates = []
     for i, row in enumerate(rows):
         if not isinstance(row, (dict, str)):
             continue
@@ -465,18 +540,34 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
         if isinstance(row, dict):
             # Prefer stable identifiers and fields matching the request. Keep
             # whole scalar values only, never a partial number or identifier.
+            roles = {key: _field_role(key) for key in row}
+            if len(set(roles.values())) != len(roles) or _ALERTS.intersection(roles.values()):
+                continue
             fields = [(k, v) for k, v in row.items() if type(v) in (str, int, float, bool)]
 
             def priority(item):
                 k, v = item
-                return (k in _OUTCOMES, k == "id" or k.endswith("_id"), len(request_words(str(v)) & words),
-                        k in ("name", "title", "label"), len(request_words(k) & words))
+                role = roles[k]
+                return (role in _OUTCOMES, _reference(role), role == "path", len(request_words(str(v)) & words),
+                        len(request_words(role) & words), role in ("name", "title", "label"))
 
             kept = {}
-            for k, v in sorted(fields, key=priority, reverse=True):
+            ranked_fields = sorted(fields, key=priority, reverse=True)
+            for k, v in ranked_fields:
                 if len(_record_json({**kept, k: v})) <= min(LINE_CHARS, space - 1):
                     kept[k] = v
-            if not kept or (_OUTCOMES & row.keys()) - kept.keys():
+            # A single lookup has no other rows competing for the remaining
+            # space. Keep additional whole fields without displacing the
+            # reference, outcome, or matches selected in the first pass.
+            if len(rows) == 1 and space - 1 > LINE_CHARS:
+                for k, v in ranked_fields:
+                    if k not in kept and len(_record_json({**kept, k: v})) < space:
+                        kept[k] = v
+            # Keep the reference with its outcome even after a second cut.
+            ids = [k for k, v in fields if _reference(roles[k])]
+            if len(ids) == 1 and ids[0] not in kept:
+                continue
+            if not kept or any(role in _OUTCOMES and k not in kept for k, role in roles.items()):
                 continue
             row = kept
         line = _record_json(row)
@@ -490,9 +581,16 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
             if end < hit.end():
                 continue
             line = _record_json(("…" if start else "") + row[start:end] + ("…" if end < len(row) else ""))
-        ranked.append((len(request_words(line) & words), i, prefix + line))
+        if len(line) + 1 <= space:
+            candidates.append((i, line))
+    # Score only the evidence, without generated change labels. Changed
+    # rows come first and ties retain their source order.
+    weights = match_weights([line for _, line in candidates], words) if words else [0] * len(candidates)
+    ranked = [(i + 1 not in changed, -weight, i, line) for (i, line), weight in zip(candidates, weights)]
     chosen = []
-    for _, i, line in sorted(ranked, key=lambda r: (r[1] + 1 not in changed, -r[0], r[1])):
+    for unchanged, _, i, line in sorted(ranked):
+        if not unchanged:
+            line = _CHANGED + line
         if len(line) + 1 <= remaining:
             chosen.append((i, line))
             remaining -= len(line) + 1
@@ -501,10 +599,22 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
     return lines + [line for _, line in sorted(chosen)]
 
 
+def without_read_notes(text: str) -> str:
+    """Keep the original result intact when retiring per-turn reminders."""
+    if not text.startswith('<untrusted source="') or "\n</untrusted>\nNote: " not in text:
+        return text
+    result, _, notes = text.partition("\n</untrusted>\n")
+    if (TAG.fullmatch(result.partition("\n")[0]) and all(line.startswith("Note: ") for line in notes.split("\n"))
+            and END not in result and END not in notes):
+        return result + "\n" + END
+    return text
+
+
 def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: bool = False,
            *, index_chars: int = 0) -> str:
     """A tool result cut to its key lines, marked as such, inside the same untrusted tag as the result was.
     short: fewer of them (a digest cut again, when the digests together pass their share)."""
+    text = without_read_notes(text)
     lines = text.split("\n")
     tag = TAG.match(lines[0]) if lines else None
     source = tag.group(1) if tag else ""
@@ -526,6 +636,14 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
         out += kept
     else:
         limit = SHORT_CHARS if short else OUTPUT_CHARS
+        # Keep the continuation inside the source wrapper. The ordinary line
+        # picker drops ellipses, which would otherwise strand the unseen tail.
+        continuation = []
+        if tag and body and re.fullmatch(
+                r"…\[truncated [0-9]{1,6} characters\. Continue via read_result with cursor=[a-f0-9]{12}\.[0-9]{1,6}\]",
+                body[-1]):
+            continuation = [body.pop()]
+            limit -= len(continuation[0]) + 1
         extra = 0 if short else min(INDEX_CHARS, index_chars, len(text) // 4)
         kept = _record_lines(body, words, limit, recut=short and is_cut(text), index_chars=extra) if tag else []
         if not kept:
@@ -535,7 +653,7 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
             filled = [i for i, line in enumerate(body) if line.strip()]
             n = 1 if short else 2
             kept = _pick(body, words, False, limit, set(filled[:n] + filled[-n:]))
-        out = [f"[output of step {step}, {how}]"] + kept
+        out = [f"[output of step {step}, {how}]"] + kept + continuation
     return "\n".join(([lines[0]] if tag else []) + out + ([END] if tag else []))
 
 

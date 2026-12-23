@@ -25,7 +25,7 @@ from ..safety.guard import WARNING as GUARD_WARNING
 from ..safety.policy import current_run
 from . import compaction, delivery, output_format, profile as owner_profile, recovery, skills, verify, web_focus
 from .digest import (INDEX_CHARS, OUTPUT_CHARS, Readings, browser_headers, cut_level, digest, is_cut, let_go,
-                     normal_url, request_words)
+                     match_weights, normal_url, request_words, without_read_notes)
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
 from .tools import ToolRegistry, browser_arguments, calendar_term_tool, document_ref, progress_line, shown_arguments
@@ -1122,7 +1122,7 @@ class Agent:
     @staticmethod
     def _fit_digests(messages: list[dict], budget: float, removed: list[tuple[int, int]],
                      words: frozenset[str] = frozenset()) -> None:
-        """The key lines kept of let-go results, together within `budget` characters: beyond it the oldest are
+        """The key lines kept of let-go results, together within `budget` characters: beyond it the least relevant are
         cut short (their address, title and a line or two), down to SHORT_FIT of the budget at once, since
         changing the oldest results makes the runtime read nearly everything again. Changed in the same trim as
         the rest, so it still happens in one go."""
@@ -1131,6 +1131,11 @@ class Agent:
         if total <= budget:
             return
         numbers = step_numbers(messages)
+        if words:
+            # Use the same evidence priorities as the summary path. Stable sorting
+            # lets go of older ties first without reordering any calls or results.
+            weights = match_weights([messages[i]["content"] for i in cuts], words)
+            cuts.sort(key=dict(zip(cuts, weights)).__getitem__)
         for level in (1, 2):            # key lines cut short first; only then short ones let go to their address
             for i in cuts:
                 if total <= SHORT_FIT * budget:
@@ -1348,7 +1353,7 @@ class Agent:
         for i in range(head, cut):
             m = messages[i]
             if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("tool_call_id") not in own:
-                content = m["content"]
+                content = without_read_notes(m["content"])
                 # A short ID or total may be smaller than its digest. Keep it
                 # verbatim here, where all the results share a fixed budget.
                 if shrunk(content) or len(content) <= MEDIUM_RESULT:
