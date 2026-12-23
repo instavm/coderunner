@@ -62,6 +62,36 @@ class Tool:
             "name": self.name, "description": self.description, "parameters": self.parameters}}
 
 
+def _field_correction(name: str, error: Any) -> str:
+    """Report both sides of a misspelled field, independent of schema order."""
+    schema = error.schema
+    fields = schema.get("properties", {})
+    missing = [key for key in schema.get("required", ()) if key not in error.instance]
+    extra = (error.validator == "additionalProperties" or
+             (schema.get("additionalProperties") is False and not schema.get("patternProperties")
+              and error.instance.keys() - fields.keys()))
+    # Use only declared paths. A dynamic map key in error.json_path can
+    # contain user data. Do not expose it in an argument correction.
+    path = list(error.absolute_schema_path)[:-1]
+    location = ""
+    if path and len(path) % 2 == 0 and all(k == "properties" for k in path[::2]):
+        location = " at $." + ".".join(path[1::2])
+    parts = []
+    if missing:
+        parts.append(f"missing required argument(s): {', '.join(missing)} for {name}{location}.")
+        types = []
+        for key in missing:
+            spec = fields.get(key)
+            if isinstance(spec, dict) and isinstance(spec.get("type"), str):
+                types.append(f"{key} ({spec['type']})")
+        if types:
+            parts.append("Expected " + ", ".join(types) + ".")
+    if extra:
+        parts.append("Remove unexpected arguments." if missing else f"unexpected argument for {name}{location}.")
+        parts.append(f"Available parameters: {', '.join(fields) or 'none'}.")
+    return " ".join(parts)
+
+
 def _params(properties: dict, required: list[str] | None = None) -> dict:
     return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
 
@@ -277,12 +307,8 @@ class ToolRegistry:
                     return "Error: read the checkbox's current state and click only if needed. No steps were taken."
                 return f"Error: invalid step or field at {error.json_path}. No steps were taken."
             # A validation exception includes the payload, which may contain a password.
-            if error.validator == "required":
-                missing = [k for k in error.validator_value if k not in error.instance]
-                return f"Error: missing required argument(s): {', '.join(missing)}."
-            if error.validator == "additionalProperties":
-                allowed = ", ".join(error.schema.get("properties", {}))
-                return f"Error: unexpected argument at {error.json_path}. Available parameters: {allowed}."
+            if error.validator in ("required", "additionalProperties"):
+                return "Error: " + _field_correction(name, error)
             expected = error.validator_value if error.validator in ("type", "enum") else error.validator
             return f"Error: invalid {name} argument at {error.json_path} ({expected}). Correct the call."
         if name == "browser_batch":

@@ -168,9 +168,42 @@ def call_key(name: str, arguments: Any) -> tuple[str, str]:
     """The same call however its arguments were spaced or ordered."""
     try:
         parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+        # ToolRegistry consumes the top-level progress note before dispatch.
+        # Nested fields belong to the action and must stay in its identity.
+        if isinstance(parsed, dict) and isinstance(parsed.get("say"), str):
+            parsed = {k: v for k, v in parsed.items() if k != "say"}
         return name, json.dumps(parsed, sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
         return name, str(arguments)
+
+
+def _distinct_calls(calls: list[dict]) -> list[dict] | None:
+    """Pair each provider event with one result, within a single reply only."""
+    if not isinstance(calls, list):
+        return None
+    seen = {}
+    distinct = []
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        ref = call.get("id")
+        if ref is not None and not isinstance(ref, str):
+            return None
+        # Some local endpoints omit IDs. Equal arguments alone do not
+        # distinguish an intentional second press from a replay.
+        if isinstance(ref, str) and ref.strip():
+            fn = call.get("function") or {}
+            if ref in seen:
+                prior = seen[ref]
+                if not isinstance(prior, dict) or not isinstance(fn, dict):
+                    return None
+                if call_key(prior.get("name"), prior.get("arguments", "{}")) != call_key(
+                        fn.get("name"), fn.get("arguments", "{}")):
+                    return None
+                continue
+            seen[ref] = fn
+        distinct.append(call)
+    return distinct
 
 
 # A search or page this run already made: said in its result, and a long task that keeps going over the same
@@ -1855,6 +1888,8 @@ class Agent:
         failed = False
         reminded: list[dict] = []
         since = 0
+        repair_group_step = -1
+        unresolved_group = False
         invalid_turns = 0                           # argument corrections do not count as execution retries
         just_failed: dict[tuple[str, str], int] = {}        # calls that failed since the last step that worked
         scrolls = 0
@@ -2193,6 +2228,7 @@ class Agent:
             steered = self._steer(ctx, messages)        # the owner's words last, just before the request
             if steered:
                 new_reading_turn(steering)
+                unresolved_group = False
                 retried_docs = retried_math = retried_order = False
                 reads_before_lookup = None
             think = None if thinking != "auto" or step == 0 or failed or steered or escalate_think else False
@@ -2225,6 +2261,8 @@ class Agent:
                 # A larger direct retry already ran out of room. Keep this
                 # recovery to one step without changing later tool choices.
                 capped.update(max_tokens=limit, parallel_tool_calls=False)
+            if step == repair_group_step and not steered and not review_only:
+                capped["parallel_tool_calls"] = False
             if review_only:
                 # The evidence and candidate are already in the conversation.
                 # A formatting review must not become another tool request.
@@ -2307,7 +2345,7 @@ class Agent:
                 # Never replay a truncated action or turn thinking on.
                 if reply.get("reasoning_used") is True:
                     last_reasoning_cut = step
-                    if len(reply.get("tool_calls") or []) > 1:
+                    if isinstance(reply.get("tool_calls"), list) and len(reply["tool_calls"]) > 1:
                         batch_cut_step = step
                     reasoning_headroom = (written, elapsed)
                 retry = CUT_OFF
@@ -2328,6 +2366,10 @@ class Agent:
                 final, closing = stopped_reply(ctx), recovery.PLAN_STUCK_ANSWER
                 break
             if not reply["tool_calls"]:
+                if unresolved_group:
+                    ctx.incomplete = True
+                    final = "I couldn’t tell which actions to take. I didn’t run the last group."
+                    break
                 if not reply["content"] and not nudged:
                     # Small reasoning models sometimes stop after thinking, without writing an answer.
                     nudged = True
@@ -2662,11 +2704,26 @@ class Agent:
                         commit(step)
                         continue
                 break
-            # What the model writes beside its tool calls is the task's status line while it works ("Looking at
-            # Skyscanner for the 12th"). A line about the machinery stays out ("The browser didn't respond").
+            # Check the entire reply before journaling or dispatching any
+            # part. Malformed calls and ambiguous IDs cannot be paired with tool results.
+            calls = _distinct_calls(reply["tool_calls"])
+            if calls is None:
+                invalid_turns += 1
+                unresolved_group = True
+                self.svc.audit.write("agent.conflicting_actions", step=step)
+                if invalid_turns >= 3:
+                    ctx.incomplete = True
+                    final = "I stopped because the next actions were ambiguous. I didn’t run that group."
+                    break
+                repair_group_step = step + 1
+                messages.append({"role": "user", "content":
+                                 "The last actions were malformed or used conflicting IDs. Nothing ran. "
+                                 "Send just the next action."})
+                continue
+            reply = {**reply, "tool_calls": calls}
             if self.focused_web and not ctx.trail and not ctx.heard and len(reply["tool_calls"]) == 1:
-                fn = reply["tool_calls"][0]["function"]
-                if fn.get("name") == "browser_open":
+                fn = reply["tool_calls"][0].get("function")
+                if isinstance(fn, dict) and fn.get("name") == "browser_open":
                     args = parsed(fn.get("arguments"))
                     url = web_focus.supplied_address(text, args.get("url"))
                     if url and url != args.get("url"):
@@ -2675,9 +2732,13 @@ class Agent:
             acts += 1
             corrections = self.registry.corrections(reply["tool_calls"])
             if corrections:
+                invalid_turns += 1
+                if invalid_turns == 2 and len(corrections) > 1:
+                    repair_group_step = step + 1
+                    corrections[-1]["content"] += (" No calls ran in this group. Retry one call at a time, "
+                                                   "starting with the first prerequisite.")
                 messages.extend(corrections)
                 singles = scrolls = 0
-                invalid_turns += 1
                 failed = True
                 commit(step)
                 if invalid_turns >= 3:
@@ -2686,6 +2747,7 @@ class Agent:
                     break
                 continue
             invalid_turns = 0
+            unresolved_group = False
             ctx.batch_superseded = False
             ctx.batch_reads = {} if len(reply["tool_calls"]) > 1 else None
             commit(step)                    # the reply is kept before any of its calls runs
