@@ -30,6 +30,19 @@ class CalendarMathTests(unittest.TestCase):
         messages[-1]["content"] = "{}"
         self.assertFalse(boundary_review(ask, shifted, messages))
 
+    def test_concurrent_result_uses_the_longest_period_for_the_full_term(self):
+        args = dict(start="2027-06-03", lengths=[15, 9], unit="months", timing="concurrent")
+        call = dict(id="c", function=dict(name="calendar_term", arguments=args))
+        messages = [dict(role="assistant", tool_calls=[call]),
+                    dict(role="tool", tool_call_id="c", content=json.dumps(period(**args)))]
+        ask = "Give the first day without coverage after the full term."
+        self.assertIn("2028-09-03", boundary_review(ask, "Plan | 2028-03-03", messages))
+        self.assertFalse(boundary_review(ask, "Plan | 2028-09-03", messages))
+        self.assertFalse(boundary_review(ask, "Plan | 2028-04-03", messages))
+        self.assertFalse(boundary_review("Give the exclusive end date of the shorter period.", "2028-03-03", messages))
+        messages[-1]["content"] = "{}"
+        self.assertFalse(boundary_review(ask, "2028-03-03", messages))
+
     def test_shorter_boundary_needs_review_only_with_parallel_evidence(self):
         messages = [dict(role="tool", content='<untrusted source="file_read">\nOverlapping terms\n</untrusted>')]
         for months in (9, 15):

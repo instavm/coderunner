@@ -2399,16 +2399,16 @@ class Agent:
                         and "files_search" in monitor.tools_used and not ctx.denied_documents
                         and not ctx.wrap_now and not ctx.inbox and not ctx.heard and step + 2 < turn_limit
                         and not self._requested_documents(text)):
-                    unread = [os.path.splitext(os.path.basename(path))[0] for path in ctx.found_files
+                    unread = [os.path.basename(path) for path in ctx.found_files
                               if path.startswith("/") and document_ref(path) not in ctx.documents_read]
-                    missed = unread and verify.missed_source(text, candidate, unread)
+                    missed = unread and verify.missed_source(text, candidate, unread, messages)
                     if missed or verify.empty_document_search(text, candidate, messages):
                         retried_docs = True
                         reads_before_lookup = len(ctx.documents_read)
                         lookup_draft = candidate
                         messages.append({"role": "assistant", "content": candidate})
-                        review = ("A detail you reported missing may be in an unread file already returned "
-                                  "by files_search. Use file_read on the relevant returned paths only. " if missed else
+                        review = ("A missing detail or a replacement for a void record may be in an unread file "
+                                  "returned by files_search. Use file_read on the relevant returned paths only. " if missed else
                                   "The last detailed file query returned no matches. Try files_search once with "
                                   "just a short name or model identifier from the record, within the same scope. "
                                   "Use file_read on relevant matches only. ")

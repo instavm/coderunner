@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import os
 import re
 from datetime import date, timedelta
 from decimal import Decimal
@@ -1277,7 +1278,7 @@ def dropped_parts(request: str, draft: str, answer: str) -> list[int]:
     return lost
 
 
-def missed_source(request: str, answer: str, unread_names: Iterable[str]) -> bool:
+def missed_source(request: str, answer: str, unread_names: Iterable[str], messages: Iterable[dict] = ()) -> bool:
     """A missing fact points to a search hit the model overlooked while working on other tasks."""
     if (not document_question(request) or _ACCESS_BARRIER.search(request + "\n" + answer)
             or re.search(r"\b(?:only|just|solely|without|except|excluding|exclude|avoid|skip|ignore)\b"
@@ -1289,6 +1290,17 @@ def missed_source(request: str, answer: str, unread_names: Iterable[str]) -> boo
     unread_names = list(unread_names)
     if not unread_names:
         return False
+    # A void copy cannot establish current facts, even if the draft sounds certain.
+    if not re.search(r"\b(?:archived?|historical|previous|old|void|superseded)\b", request, re.I):
+        for message in messages:
+            if message.get("role") != "tool":
+                continue
+            record = re.match(r'<untrusted source="file_read">\n(/[^\n]+) \(lines 1-\d+ of \d+\):\n'
+                              r'(?:status:\s*)?(?:void(?:ed)?|superseded|withdrawn)\b',
+                              str(message.get("content", "")), re.I)
+            if record and os.path.basename(record[1]) in unread_names:
+                return True
+    unread_names = [os.path.splitext(name)[0] for name in unread_names]
     # A claim about the entire shared collection needs more support than
     # checking one kind of record. A related record can have a different
     # filename. Ask for a relevance check, never automatically open all hits.
@@ -1685,7 +1697,18 @@ def boundary_review(request: str, answer: str, messages: Iterable[dict]) -> str:
         except ValueError:
             return ""
     messages = list(messages)
-    _, boundaries = _period_dates(messages)
+    periods = verified_periods(messages)
+    boundaries = {date.fromisoformat(p["boundary_date"]) for p in periods}
+    # A component can be the requested date in its own right. Only check
+    # intermediate dates when the user asks for the full period.
+    if re.search(r"\b(?:full|overall|entire|combined) (?:terms?|periods?|coverage)\b", request, re.I):
+        unmatched = {d.isoformat() for d in dates if d not in boundaries}
+        for result in periods:
+            end = result["boundary_date"]
+            if (result["timing"] == "concurrent" and date.fromisoformat(end) not in dates
+                    and unmatched.intersection(result.get("period_end_dates", []))):
+                return (f"A reported date ends a shorter concurrent period. The full term ends on {end}. "
+                        "Check which record this applies to and use its boundary_date. Keep the requested format.")
     if not boundaries or any(d not in boundaries and not any(abs((d - b).days) == 1 for b in boundaries)
                              for d in dates):
         return ""
@@ -1695,7 +1718,7 @@ def boundary_review(request: str, answer: str, messages: Iterable[dict]) -> str:
            and re.search(r"\b(?:concurrent(?:ly)?|overlapping|in parallel)\b", str(m["content"]), re.I)
            for m in messages):
         ends = {}
-        for result in verified_periods(messages):
+        for result in periods:
             ends.setdefault(result["start"], set()).add(date.fromisoformat(result["boundary_date"]))
         if any(len(group) > 1 and max(group) not in dates and group.intersection(dates) for group in ends.values()):
             return ("Two calculated periods start together. A shorter boundary is reported while a later one "

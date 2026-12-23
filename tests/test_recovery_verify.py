@@ -148,6 +148,18 @@ class RequestedRowsTests(unittest.TestCase):
             self.assertFalse(verify.missed_source(ask + " " + restriction, missing, ["register"]))
         self.assertFalse(verify.missed_source(ask, "Access denied. " + missing, ["register"]))
 
+    def test_void_record_with_unread_duplicate_needs_a_source_check(self):
+        ask = "From my files, what is the current studio deposit?"
+        body = '<untrusted source="file_read">\n/old/lease.txt (lines 1-2 of 2):\nVOID\nDeposit 300\n</untrusted>'
+        def missed(request=ask, name="lease.txt", content=body, role="tool"):
+            return verify.missed_source(request, "The deposit is 300.", [name], [dict(role=role, content=content)])
+        self.assertTrue(missed())
+        self.assertFalse(missed(name="lease.pdf"))
+        self.assertFalse(missed(content=body.replace("VOID", "Do not void")))
+        self.assertFalse(missed(role="assistant"))
+        self.assertFalse(missed(ask + " Only use the signed copy."))
+        self.assertFalse(missed(ask.replace("current", "historical")))
+
     def test_missing_detail_can_point_to_a_specific_record_in_the_next_sentence(self):
         ask = "From my documents, how many people came to the event?"
         gap = "I could not verify the final count. "

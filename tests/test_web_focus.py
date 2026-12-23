@@ -18,6 +18,12 @@ class BrowserContext(unittest.TestCase):
         self.assertEqual(concise(draft), pick + "\nThe museum opens at noon.")
         more = pick + "\nOther trains were more expensive (Pacific Rail RX 1 at 18:00 £42; Pacific Rail RX 3 at 20:00 £29)."
         self.assertEqual(concise(more), pick + "\nOther trains were more expensive.")
+        detail = " (Pacific Rail RX 1, 18:00, £42)"
+        comparison = pick + " The other direct train" + detail + " is more expensive."
+        self.assertEqual(concise(comparison), comparison.replace(detail, ""))
+        for change in ("£42 plus a fee", "£12"):
+            changed = comparison.replace("£42", change)
+            self.assertEqual(concise(changed), changed)
         for suffix in (" Include alternatives.", " Explain why.", " Compare both."):
             self.assertEqual(concise(draft, request + suffix), draft)
         for change in ("£29", "£22", "£21"):
@@ -189,6 +195,8 @@ class BrowserContext(unittest.TestCase):
         history = [{"role": "tool", "content": page}]
         other = "RX 4 costs £23. The alternative is RX 2 for £41."
         self.assertIn("single choice", web.single_choice_nudge(request, other, history))
+        note = "RX 4 costs £23. Source: rail schedule (the other option is RX 2 for £41)."
+        self.assertIn("source notes", web.single_choice_nudge(request, note, history))
         for suffix in (" Compare both.", " Explain why.", " Include alternatives."):
             self.assertFalse(web.single_choice_nudge(request + suffix, other, history))
         for kept in ("RX 4 and RX 2 tied.", "RX 4 costs £23. See https://rail.example/RX2", "RX 4. ID 2."):

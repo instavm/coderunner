@@ -338,7 +338,8 @@ def single_choice_nudge(request: str, draft: str, messages: list[dict]) -> str:
         if len(mentioned & codes) >= 2:
             return ("The user requested a single choice. Check the candidates silently against the user's "
                     "criteria. Give the selected item and requested facts once, then the last verified action "
-                    "if relevant. Omit runners-up, checklists and unrelated details. Preserve ties, citations "
+                    "if relevant. Omit other service numbers, times and fares even in source notes or "
+                    "parentheses. Keep all other requested answers, ties, citations "
                     "and any uncertainty affecting the answer. Use existing evidence only. Do not act again.")
     return ""
 
@@ -401,10 +402,11 @@ def concise_choice(request: str, answer: str, messages: list[dict]) -> str:
             part = part.replace(value, " ", 1)
         return not re.sub(r"\b(?:the|alternative|at|is|for|costs)\b|[\s,.]", "", part, flags=re.I)
 
-    for match in re.finditer(r"[ \t]+\(([^()\n]{1,480})\)(?=[.,;]|[ \t]*$)", answer, re.M):
+    costlier = r"(?:were|are|was|is) (?:all )?more expensive"
+    for match in re.finditer(rf"[ \t]+\(([^()\n]{{1,480}})\)(?=[.,;]|[ \t]*$| ({costlier})\b)", answer, re.M | re.I):
         prefix = answer[:match.start()]
         optional_label = re.search(r"\b(?:alternatives?|runners?-up)\b", match[1], re.I)
-        comparison = re.search(r"\b(?:were|are|was|is) (?:all )?more expensive$", prefix, re.I)
+        comparison = match[2] or re.search(rf"\b{costlier}$", prefix, re.I)
         if ((optional_label or comparison)
                 and any(checked_choice(line) for line in prefix.splitlines())
                 and all(optional(part) for part in match[1].split(";"))):
