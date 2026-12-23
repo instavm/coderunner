@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from ..files.attached import output_stamp as _stamp
+from ..files.attached import IncompleteOutput, output_revision as _stamp
 
 # Only explicit destinations. A path in an example, input file or external
 # location is not a request to create a local file.
@@ -38,9 +38,21 @@ _SKIP = re.compile(
     re.I,
 )
 WRITERS = {"run_python", "run_shell", "write_file", "edit_file"}
+_DENIED = re.compile(r"denied|not approve|not allowed|permission required", re.I)
+FILE_WORK = WRITERS | {"file_read", "file_view", "files_copy", "check_file"}
+
+
+# A separate instruction to leave source material untouched does not
+# cancel an explicit export. Keep the original instruction in the conversation.
+_PRESERVE = re.compile(
+    r"(?<=[.!;])\s+(?:do not|don['’]t)\s+(?:(?:delete|move|rename|modify|change|edit)"
+    r"(?:,\s*|\s+(?:or|and)\s+))*(?:delete|move|rename|modify|change|edit)\s+"
+    r"(?:(?:the|any|my)\s+)?(?:(?:source|original|input)\s+)?(?:files|originals|inputs)(?=[.!](?:\s|$)|\s*$)", re.I,
+)
 
 
 def destinations(text: str) -> tuple[str, ...]:
+    text = _PRESERVE.sub("", text)
     if _SKIP.search(text):
         return ()
     # A named file to create can precede its source. A bare "to X from Y"
@@ -114,35 +126,146 @@ def destinations(text: str) -> tuple[str, ...]:
 @dataclass
 class Delivery:
     before: dict
-    reviewed: bool = False
-    executions: int = 0
+    checked: bool = False
+    acknowledged: bool = False
+    reviews: int = 0
+    last_review: int = -1
+    attempts: set[int] = field(default_factory=set)
+    reported: dict[str, str] = field(default_factory=dict)
+    prior_work: bool = False
+
+    def observe(self, key: tuple[str, str]):
+        """Only a different local action can reopen a missing-file review."""
+        if self.before and key[0] in FILE_WORK:
+            # Keep no script text or output contents in the recovery state.
+            self.attempts.add(hash(key))
 
     @classmethod
     def start(cls, request, tools):
         names = destinations(request) if WRITERS.intersection(tools) else ()
         return cls({name: _stamp(name) for name in names})
 
-    def missing(self):
-        return [
-            name
-            for name, old in self.before.items()
-            if not (current := _stamp(name)) or old == current
-        ]
+    def checkpoint(self):
+        """Only a complete file can be confused with an earlier successful export."""
+        return {
+            "before": {name: list(old) if isinstance(old, tuple) else None for name, old in self.before.items()},
+            "reviews": self.reviews,
+            "worked": self.prior_work or bool(self.attempts),
+        }
 
-    def progress(self, name):
-        """Leave room to produce the file after discovery, before a final-answer retry."""
-        if not self.before or name not in {"run_python", "run_shell"} or self.reviewed:
+    @classmethod
+    def resume(cls, request, saved):
+        # Reading today's file as the baseline would reject a write that
+        # completed just before the restart. Older journals have no baseline.
+        if not saved or not saved.get("before"):
+            return cls({})
+        before = saved["before"]
+        names = destinations(request)
+        if set(before) != set(names):
+            return cls({})
+        # Never ask for a replay on the strength of a restart. A new local
+        # action can reopen a review within the original budget.
+        return cls({name: tuple(old) if old is not None else None for name, old in before.items()},
+                   reviews=saved["reviews"], last_review=0, prior_work=saved["worked"])
+
+    def _pending(self):
+        missing, problems = [], {}
+        for name, old in self.before.items():
+            current = _stamp(name)
+            if current is None or current == old:
+                missing.append(name)
+            elif isinstance(current, IncompleteOutput):
+                missing.append(name)
+                problems[name] = current.problem
+        return missing, problems
+
+    def missing(self):
+        return self._pending()[0]
+
+    def failure_message(self):
+        """Recheck before reporting a result, even after an earlier successful write."""
+        missing, problems = self._pending()
+        if not missing:
             return ""
-        self.executions += 1
-        if self.executions != 2 or not (missing := self.missing()):
+        if len(missing) == 1 and problems:
+            name = missing[0]
+            if problems[name] == "empty file":
+                return f"I found {name} in Outputs, but the file is empty."
+            if problems[name].startswith("unexpected "):
+                return f"I found {name} in Outputs, but its contents don’t match the file type in its name."
+            return f"I found {name} in Outputs, but I couldn’t verify its format. The file may be incomplete."
+        return "I couldn’t verify a new copy of " + ", ".join(missing) + " in Outputs."
+
+    @staticmethod
+    def _repair(problems):
+        details = ", ".join(f"{name} ({reason})" for name, reason in list(problems.items())[:5])
+        return ("\nWorkspace check: " + details + ". Inspect the saved file and its format. "
+                "Repair only unfinished outputs and reopen them to verify. Do not repeat external actions.")
+
+    def progress(self, name, *, error=None):
+        """Tell the model once when it can verify the result instead of creating it again."""
+        if not self.before or name not in WRITERS:
             return ""
+        if error is not None and _DENIED.search(error):
+            return ""
+        missing, problems = self._pending()
+        # An inspection can consume the initial reminder before a broken
+        # export appears. Report each distinct problem once while it persists.
+        changed = {key: reason for key, reason in problems.items() if self.reported.get(key) != reason}
+        self.reported = problems
+        if changed:
+            self.checked = True
+            self.acknowledged = False
+            return self._repair(changed)
+        # A failed writer can leave a partial file behind. Surface that
+        # problem immediately, but never count the error as a successful write.
+        if error is not None or self.acknowledged:
+            return ""
+        if not missing:
+            # A new file is evidence of a write, not of correct contents.
+            self.acknowledged = True
+            return ("\nOutput detected: " + ", ".join(list(self.before)[:5])
+                    + ". If not already checked, verify the saved contents against the request "
+                    "with a read-only check. Do not repeat a successful write.")
+        if self.checked or self.reviews or name not in {"run_python", "run_shell"}:
+            return ""
+        self.checked = True
         return ("\nWorkspace check: no new complete output verified yet for "
                 + ", ".join(missing[:5])
                 + ". Use what you learned to create and reopen the missing files. "
                 "If blocked, report the specific problem. Do not repeat external actions.")
 
+    def needs_check(self, answer, used):
+        if not self.before:
+            return False
+        if FILE_WORK.intersection(used) or self.prior_work:
+            return True
+        # A lookup or plan can precede a false completion claim. A follow-up
+        # offer after a claimed delivery must not hide the missing file.
+        waiting = re.compile(
+            r"\b(?:please|need|not|cannot|unable|couldn['’]t|can['’]t|denied|permission|approval|"
+            r"no (?:matching |shared )?(?:files?|results?|matches)|missing input)\b",
+            re.I,
+        )
+        statement = answer
+        if "?" in answer:
+            # Ignore the question itself, including words like "saved" in
+            # "Which saved file should I use?".
+            parts = re.split(r"(?<=[.!])\s+", answer.partition("?")[0])
+            statement = " ".join(parts[:-1])
+        claimed = re.compile(
+            r"\b(?:done|saved|created|written|exported|generated|completed|attached|is ready|are ready)\b",
+            re.I,
+        )
+        if any(claimed.search(part) and not waiting.search(part) for part in re.split(r"(?<=[.!])\s+", statement)):
+            return True
+        # Finding the source is progress, but never evidence of an export.
+        # Searches alone do not earn further retries.
+        return bool("files_search" in used or self.reviews) and "?" not in answer and not waiting.search(answer)
+
     def review(self, answer, used, messages):
-        if self.reviewed or not self.before or not WRITERS.intersection(used):
+        if (not self.needs_check(answer, used)
+                or self.reviews >= 3 or self.last_review == len(self.attempts)):
             return ""
         if re.search(
             r"\b(?:cannot|can['’]t|unable|denied|didn['’]t|couldn['’]t|failed|not allowed)\b",
@@ -152,18 +275,17 @@ class Delivery:
             return ""
         if any(
             m.get("role") == "tool"
-            and re.search(
-                r"denied|not approve|not allowed|permission required",
-                str(m.get("content", "")),
-                re.I,
-            )
+            and _DENIED.search(str(m.get("content", "")))
             for m in messages
         ):
             return ""
-        missing = self.missing()
+        missing, problems = self._pending()
         if not missing:
             return ""
-        self.reviewed = True
+        self.reviews += 1
+        self.last_review = len(self.attempts)
+        if problems and len(problems) == len(missing):
+            return self._repair(problems).strip()
         return (
             "A new, complete file could not be verified in /app/uploads/outputs for "
             + ", ".join(missing)

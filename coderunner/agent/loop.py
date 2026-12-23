@@ -1911,7 +1911,8 @@ class Agent:
         ran_out = False                             # the steps ran out before an answer
         closing = ""                                # the request for an answer when the steps or the room ran out
         repeats = Repeats()
-        outputs = delivery.Delivery.start(text, self.registry.tools) if not saved else delivery.Delivery({})
+        outputs = (delivery.Delivery.resume(text, saved.get("delivery")) if saved
+                   else delivery.Delivery.start(text, self.registry.tools))
         ctx.request_inventory = bool(outputs.before) and not ctx.workspace_summary
         monitor = recovery.RunMonitor()             # tracks dead pages, host pivots, stale plans & verified URLs
         escalate_think = False                      # soft setback (404, bot wall, repeat, pivot): reason next step
@@ -2111,7 +2112,7 @@ class Agent:
                           "hurry_lead": hurry_lead, "final_lead": final_lead, "ctx": ctx_state(ctx),
                           "nudged": {"extract": nudged_extract, "python": nudged_python, "sources": nudged_sources,
                                      "reference": followed_reference},
-                          "read_before": sorted(read_before),
+                          "read_before": sorted(read_before), "delivery": outputs.checkpoint(),
                           "reload_url": reload_url, "retried_reload": retried_reload,
                           "taken": sorted(getattr(ctx.events, "taken", None) or ()),
                           "clock": {"deadline": max(0.0, ctx.deadline - now) if ctx.deadline else 0.0,
@@ -2126,6 +2127,7 @@ class Agent:
         turn_limit = max_steps * STEP_BUDGETS
         if depth == "quick":
             turn_limit = min(turn_limit, 8)
+        resume_export_at = None
         for step in range(first, turn_limit):
             ctx.steps = acts
             if ctx.wrap_now:
@@ -2178,7 +2180,10 @@ class Agent:
             progress = None
             if not ctx.unchanged_reads:
                 reviewed_reads = False
-            if ctx.unchanged_reads >= 3 and not reviewed_reads and not ctx.inbox:
+            # A missing export has already prompted a review. Give the
+            # next turn access to the tools that can finish the file.
+            resuming_export = step == resume_export_at
+            if not resuming_export and ctx.unchanged_reads >= 3 and not reviewed_reads and not ctx.inbox:
                 reviewed_reads = True
                 ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Checking what’s still missing"})
                 progress = await self._interim(ctx, messages,
@@ -2186,7 +2191,7 @@ class Agent:
                                     "Briefly state what is verified, what is missing, and a different next step. "
                                     "If waiting for a change, use a wait or notification action when available. "
                                     "Do not repeat completed actions.", min(limit or 256, 256), verification_error)
-            elif step and step % max_steps == 0:
+            elif not resuming_export and step and step % max_steps == 0:
                 # The steps ran out again: what it has is posted, and it goes on with another budget.
                 self.svc.audit.write("agent.step_budget", step=step)
                 progress = await self._interim(ctx, messages, STEPS_NUDGE.format(steps=step), limit, verification_error)
@@ -2195,7 +2200,7 @@ class Agent:
                 final = ctx.interim or stopped_reply(ctx)       # if even the closing reply does not come
                 closing = TIME_UP
                 break
-            if not hurried and time.monotonic() >= ctx.deadline - hurry_lead:
+            if not resuming_export and not hurried and time.monotonic() >= ctx.deadline - hurry_lead:
                 # Appended, not written into an earlier message: an edit makes the runtime read it all again.
                 left = max(0, ctx.deadline - time.monotonic())
                 minutes = max(1, round(left / 60))
@@ -2404,6 +2409,7 @@ class Agent:
                     if correction:
                         messages.append({"role": "assistant", "content": candidate})
                         messages.append({"role": "user", "content": correction})
+                        resume_export_at = step + 1
                         ctx.emit({"type": "activity", "event": "agent.verify", "reason": "Checking the output files"})
                         continue
                 if (reload_url and not retried_reload and not ctx.wrap_now and not ctx.inbox
@@ -2924,8 +2930,10 @@ class Agent:
                             if handover and stuck == STUCK_BEFORE_HINT:
                                 result += HANDOVER_HINT.format(count=stuck)
                         result += await self._site_note(ctx, name, arguments, failed or bool(rec["dead_kind"]))
-                        if not failed and not kept and not ctx.heard and not ctx.denied_documents:
-                            result += outputs.progress(name)
+                        if not kept and not ctx.heard and not ctx.denied_documents:
+                            if not failed:
+                                outputs.observe(key)
+                            result += outputs.progress(name, error=result if failed else None)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
                     if journal is not None:
                         journal.result(acts, pos, name, result, ctx_state(ctx))
@@ -3141,12 +3149,12 @@ class Agent:
                              and verify.boundary_review(request, final, messages))
         if boundary_mismatch:
             final = "I couldn’t verify the dates against the calculated end of each period."
-        missing_output = (not ctx.heard and bool(delivery.WRITERS.intersection(monitor.tools_used))
-                          and outputs.missing())
+        missing_output = (not ctx.heard and outputs.needs_check(final, monitor.tools_used)
+                          and outputs.failure_message())
         if missing_output and not error and not re.search(
                 r"\b(?:cannot|unable|can't|can’t|couldn['’]t|could not|failed|denied|did not approve|not allowed)\b",
                 final, re.I):
-            final = "I couldn’t verify a new copy of " + ", ".join(missing_output) + " in Outputs."
+            final = missing_output
         ctx.incomplete = (ctx.incomplete or bool(boundary_mismatch or missing_output)
                           or ran_out or bool(error) or (private_only and asked) or not final.strip() or final == "(no response)"
                           or _unfinished(request, final, verified_pages) or
