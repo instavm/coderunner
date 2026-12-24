@@ -737,6 +737,7 @@ class RunContext:
     # The run's compactions (agent.compaction): how many summaries failed, so a model that cannot write one is not
     # asked again and again.
     compaction: dict = field(default_factory=dict)
+    steady: bool = False                     # every step carries one reasoning setting (core/llm.py, settle_thinking)
     loaded_tools: set[str] = field(default_factory=set)
     # Recent sources for this run only. Keep raw page text out of the restart journal.
     observations: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -1264,7 +1265,8 @@ class Agent:
         summarized = [m for m in messages[head:cut or head] if not compaction.is_summary(m)]
         text, why, usage = "", "", {}
         fast = getattr(self.llm, "remote", False) and getattr(self.llm, "provider", "") != "openai"
-        skip_summary = (ctx.compaction.get("fails", 0) >= compaction.SUMMARY_FAILS
+        always_reasons = ctx.steady and not fast
+        skip_summary = (always_reasons or ctx.compaction.get("fails", 0) >= compaction.SUMMARY_FAILS
                         or ctx.compaction.get("summary_budget_exhausted"))
         # A summary can take most of a minute or spend its allowance reasoning
         # even in direct mode. Try key lines on a copy. If that leaves little
@@ -1312,6 +1314,10 @@ class Agent:
                               **({"results": done["results"]} if done else {}))
                 self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
                 return done
+        elif always_reasons:
+            # A model that reasons on every reply does not fit a summary in its allowance. Inkling's took 31-57 s
+            # at three times the allowance and half were still cut, so the key lines are kept at once instead.
+            why = "always_reasons"
         elif skip_summary:
             why = "summaries_failed_before"
         else:
@@ -1324,7 +1330,7 @@ class Agent:
             done = self._fallback(messages, known, context, room, words, size, bool(force))
             record.update(fallback=why, after=done["after"] if done else size, seconds=round(time.monotonic() - started, 1),
                           **({"results": done["results"]} if done else {}))
-            if done or why not in ("nothing_to_summarize", "summaries_failed_before", "small_room"):
+            if done or why not in ("nothing_to_summarize", "summaries_failed_before", "small_room", "always_reasons"):
                 self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
             return done
         tail = messages[cut:]
@@ -1748,6 +1754,13 @@ class Agent:
         model may take once it has the turn (a summary's), past which asyncio.TimeoutError is raised."""
         def timed(call):
             return asyncio.wait_for(call, timeout) if timeout else call
+        if think is False and ctx.steady and isinstance(self.llm, LLM):
+            # Reasoning is limited, not switched off: on this template the switch changes the start of the prompt,
+            # and a 256-token check-in read 45,000 tokens again first. Twice the limit, as for the task's steps:
+            # its thinking counts against it.
+            extra["_same_prompt"] = True
+            if capped.get("max_tokens"):
+                capped = {**capped, "max_tokens": 2 * capped["max_tokens"]}
         # Wait until the next model turn so a batch cannot guess the destination
         # before seeing the actual name chosen by files_copy.
         if self._pending_input and (ctx.workspace_summary or
@@ -1887,6 +1900,7 @@ class Agent:
             # The one setting every step of the task is sent with (agent.steady_effort, e.g. "low"): the prompt
             # stays the same from step to step, with less long thinking than the model's own default.
             self.llm.think_kwargs = {"reasoning_effort": steady_effort}
+        ctx.steady = steady and thinking != "off"
         final = ""
         answered = False                            # the model wrote its answer itself, not asked to at a limit
         nudged = False
