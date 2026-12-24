@@ -711,6 +711,8 @@ class RunContext:
     partial_lines: dict[str, dict[str, dict]] = field(default_factory=dict, repr=False)
     uncertain_sandbox_actions: set[str] = field(default_factory=set)
     dispatched_writes: set[str] = field(default_factory=set)
+    last_write: dict = field(default_factory=dict)      # by connector, to know what an undo undid; not kept on disk
+    undone: dict = field(default_factory=dict)
     denied_documents: set[str] = field(default_factory=set)
     found_files: list[str] = field(default_factory=list)
     # When a caller's time limit is up (time.monotonic()), 0 for none: before then it writes an interim answer and
@@ -1587,6 +1589,8 @@ class Agent:
         self._remember_turn(ctx, self._asked(ctx, text), answer)
         ctx.heard = []
         ctx.dispatched_writes.clear()  # The owner began another request.
+        ctx.last_write.clear()
+        ctx.undone.clear()
         ctx.denied_documents.clear()  # The owner may have restored access for the next request.
         said = "\n\n".join(str(item.get("text") or "") for item in taken).strip()
         ctx.request = said
