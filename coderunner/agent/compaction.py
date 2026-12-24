@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
 
 from ..core.llm import OVERFLOW as OVERFLOW
 
@@ -154,7 +153,7 @@ def is_key_lines(message: dict) -> bool:
 
 def key_lines_message(blocks: list[str], room: float, words: frozenset[str] = frozenset()) -> dict | None:
     """Pack complete observations, retaining earlier comparisons across multiple summaries."""
-    from .digest import index_excerpt, request_words
+    from .digest import index_excerpt, match_weights
 
     budget = int(KEY_TOKENS * room * CHARS_PER_TOKEN)
     # Reserve blank lines for block boundaries. A paragraph break inside a
@@ -174,9 +173,8 @@ def key_lines_message(blocks: list[str], room: float, words: frozenset[str] = fr
     excerpts = [index_excerpt(block, words) for block in blocks]
     middle = list(range(len(blocks) - 2, 0, -1))
     if words and middle and sum(len(s) + 2 for s in blocks) - 2 > budget:
-        hits = [request_words(s) & words for s in excerpts]
-        frequency = Counter(word for group in hits for word in group)
-        middle.sort(key=lambda i: sum(1 / frequency[w] for w in sorted(hits[i])), reverse=True)
+        weights = match_weights(excerpts, words)
+        middle.sort(key=weights.__getitem__, reverse=True)
     order = [len(blocks) - 1, 0, *middle] if len(blocks) > 1 else [0]
     kept = {}
     for i in order:

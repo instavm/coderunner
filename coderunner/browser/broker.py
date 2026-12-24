@@ -48,9 +48,11 @@ from . import launcher as default_launcher
 from .cdp import CDPError, CDPPipe
 from .errors import HEADLESS_HANDOFF, BrowserError
 from .links import plain_link
-from .page import LINK_CHARS, PAGE_CHARS, ax_value, continuation, cut, fit, page_changes, render_ax, short_url, squash
-from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, FIELD_TEXT_JS, FOCUSED_JS,
-                      LIST_JS, OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SETTLE_JS, SLIDER_JS)
+from .page import INTERACTIVE, LINK_CHARS, PAGE_CHARS, PICKERS, ax_value, continuation, cut, fit, page_changes, render_ax, short_url, squash
+from .scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_FOCUSED_JS, FIELD_NOW_JS,
+                      FIELD_TEXT_JS, FOCUSED_JS, INSERTION_JS,
+                      LIST_JS, OPTIONS_JS, SCROLL_JS, SELECT_ALL_JS, SELECT_OPTION_JS, SELECTION_KEPT_JS,
+                      SETTLE_JS, SLIDER_JS)
 from .urls import is_local_ip, local_problem, page_host, parse_url, same_site
 from .walls import WALL_JS, classify
 
@@ -565,7 +567,7 @@ class BrowserBroker:
         # Numbers a page no longer has, with what they were (role, name, the page's address): an element drawn
         # again gets a new number, and a step that still names the old one is taken to the new one when the
         # same page has exactly one element of that role and name (_rebound).
-        self._retired: dict[str, dict[int, tuple[str, str, str]]] = {}
+        self._retired: dict[str, dict[int, tuple[str, str, str, str | None]]] = {}
         # Numbers of the pages a tab has left, with what they were (role, name, address, a link's address): never
         # acted on, but named when a step uses one. 15 of a day's 20 unknown numbers came from a page the tab had
         # left (a link clicked, another address opened), and "take a new snapshot" did not say so.
@@ -701,14 +703,19 @@ class BrowserBroker:
         if "changes" not in result and "content" not in result:
             return result
         try:
-            matches = await self._suggestions(target, str(text), tainted, existing, wait=not settled)
+            matches, refreshed = await self._suggestions(target, str(text), tainted, existing, wait=not settled)
         except OwnerTook:
-            matches = []
+            matches, refreshed = [], None
         if self._owner_turned():
             self.audit.write("browser.owner_took", action="pick", tab=tab)
             return {**result, "owner_control": True, "note": OWNER_TOOK_PICK}
         if len(matches) != 1:
             if matches:
+                if refreshed:
+                    # Autocomplete can finish after the typing observation. Show
+                    # the actual options with their current control numbers.
+                    url, content = refreshed
+                    self._show_observation(target, url, content, seen, result)
                 result["needs_choice"] = True
                 result["note"] = "Several options match. Nothing selected. Check the choices before continuing."
             return result
@@ -729,12 +736,13 @@ class BrowserBroker:
         return picked
 
     async def _suggestions(self, target: str, text: str, tainted: bool, existing: set,
-                           *, wait: bool) -> list[tuple[int, str]]:
+                           *, wait: bool) -> tuple[list[tuple[int, str]], tuple[str, str] | None]:
         """The suggestion offered for what was just typed: an option whose name contains the text, one that
         starts with it first. Waits a moment for suggestions fetched as you type."""
+        refreshed = None
         wanted = squash(text).lower()
         if not wanted:
-            return []
+            return [], None
         deadline = time.monotonic() + SUGGESTION_WAIT
         while True:
             options = [(ref, element["name"]) for ref, element in self._refs.get(target, {}).items()
@@ -747,19 +755,22 @@ class BrowserBroker:
                 exact = [o for o in options if squash(o[1]).lower() == wanted]
                 prefix = [o for o in options if squash(o[1]).lower().startswith(wanted)]
                 best = exact or prefix or options
-                return best
+                return best, refreshed
             if not wait or time.monotonic() >= deadline:
-                return []
+                return [], None
             await asyncio.sleep(0.5)
             try:
                 url, host = await self._web_page(target)
+                # A different page's options do not belong to the field we typed in.
+                if url != self._read_urls.get(target):
+                    return [], None
                 if self.policy.evaluate(Action("browser.read", host, f"Read {url}", tainted=tainted)) is not Decision.ALLOW:
-                    return []
+                    return [], None
                 sid = await self._session(target)
                 async with self._acting(target, sid, tainted):
-                    await self._render(target, sid, url)        # new refs; the model's view stays as it was
+                    refreshed = url, await self._render(target, sid, url)
             except (BrowserError, CDPError):
-                return []
+                return [], None
 
     async def click_at(self, x: float, y: float, tab: str | None = None, tainted: bool = False,
                        clicks: int = 1) -> dict:
@@ -2072,9 +2083,14 @@ class BrowserBroker:
         they were."""
         before, was = self._refs.get(target) or {}, self._ref_urls.get(target, "")
         retired = self._retired.setdefault(target, {})
+        counts = collections.Counter((node.get("role", ""), node.get("name")) for node in before.values())
         for number, node in before.items():
             if number not in refs and node.get("name"):
-                retired[number] = (node.get("role", ""), node.get("name", ""), was)
+                role, name = node.get("role", ""), node["name"]
+                # A remaining sibling does not inherit a removed control's number.
+                # None marks an ambiguous original, "" a unique control without a link.
+                link = str(node.get("url") or "") if counts[role, name] == 1 else None
+                retired[number] = (role, name, was, link)
         for number in list(retired)[:-RETIRED_KEPT]:
             del retired[number]
         self._refs[target] = refs
@@ -2190,16 +2206,21 @@ class BrowserBroker:
         if not content.strip():
             result["note"] = "The page shows no text yet; it may still be loading. Take a snapshot in a moment."
             return result
+        self._show_observation(target, url, content, before, result)
+        return result
+
+    def _show_observation(self, target: str, url: str, content: str, before: list[str] | None, result: dict) -> None:
         self._seen(target, url, content)
         lines = content.split("\n")
         changes = page_changes(before, lines) if before is not None else None
         if changes is not None and len(changes) > self.page_chars and len(content) > self.page_chars:
             changes = None                  # more changes than fit: the page itself, its main part first, reads better
+        result.pop("content", None)
+        result.pop("changes", None)
         if changes is None:
             result["content"] = self._fitted(target, url, lines, self.page_chars)
         else:
             result["changes"] = cut(changes, self.page_chars, changes=True) if changes else NO_CHANGE
-        return result
 
     async def _wall(self, target: str, sid: str) -> str | None:
         """Which bot wall the page is (walls.py), or None for the site's own page or a page that cannot be read."""
@@ -2295,15 +2316,26 @@ class BrowserBroker:
                           url=url, ref=ref, label=label, option=option)
         async with self._acting(target, sid, tainted):
             context = await self._world(sid, target)
-            outcome = await self._call(sid, await self._object(sid, element["backend"], context),
-                                       SELECT_OPTION_JS, {"value": option}) or {}
+            await self._confirm_control(sid, element)
+            control = await self._object(sid, element["backend"], context)
+            outcome = await self._call(sid, control, SELECT_OPTION_JS, {"value": option}) or {}
+            if outcome.get("ok") or outcome.get("dispatched"):
+                self._edited.add(target)
             if not outcome.get("ok"):
                 choices = ", ".join(json.dumps(o, ensure_ascii=False) for o in outcome.get("options", [])[:30])
                 raise BrowserError(f"[{ref}]: {outcome.get('error', 'could not choose')}"
                                    + (f"; options are {choices}" if choices else ""))
-            self._edited.add(target)
             result = await self._observe(target, sid, await self._result(target), tainted)
-            result["selected"] = outcome["selected"]
+            try:
+                kept = await self._call(sid, control, SELECTION_KEPT_JS,
+                                        {"value": outcome["selected"]}, {"value": outcome["value"]})
+            except (BrowserError, CDPError):
+                kept = False
+            if kept:
+                result["selected"] = outcome["selected"]
+            else:
+                result.update(ok=False, error=f"[{ref}] could not confirm the selection after the page changed. "
+                              "Check the page before continuing.")
             return result
 
     async def _secret_fields(self, sid: str, nodes: list[dict]) -> set[int]:
@@ -2384,11 +2416,14 @@ class BrowserBroker:
         gone = (self._retired.get(target) or {}).get(number)
         earlier = (self._earlier.get(target) or {}).get(number)
         if gone and gone[2] != here:            # the page moved to another address since (a site's own route)
-            earlier, gone = (*gone, ""), None
+            earlier, gone = (*gone[:3], gone[3] or ""), None
         if gone:
-            role, name, _ = gone
+            role, name, _, _ = gone
             label = f"{role} {json.dumps(name, ensure_ascii=False)}"
             same = twins(role, name)
+            if len(same) == 1:
+                return (f"Unknown element [{number}]: {label} changed or was not unique. "
+                        "Take a fresh snapshot to check the target.")
             if same:
                 return (f"Unknown element [{number}]: {label} was drawn again, and more than one element has that "
                         f"name now: {', '.join(f'[{n}]' for n in same[:6])}; pick by what is around it")
@@ -2414,8 +2449,8 @@ class BrowserBroker:
         """The numbers of a page the tab leaves, kept to name them if a step still uses one (_unknown)."""
         address = self._ref_urls.get(target, "")
         earlier = self._earlier.setdefault(target, {})
-        for number, (role, name, url) in (self._retired.get(target) or {}).items():
-            earlier[number] = (role, name, url, "")
+        for number, (role, name, url, link) in (self._retired.get(target) or {}).items():
+            earlier[number] = (role, name, url, link or "")
         for number, info in (self._refs.get(target) or {}).items():
             if info.get("name"):
                 earlier[number] = (info.get("role", ""), info["name"], address,
@@ -2430,17 +2465,39 @@ class BrowserBroker:
         element" (8 of 13 failed browser steps in a day's local runs). The click that follows is checked as
         every click is (the step judge, approvals, the label under the pointer): this only finds the element."""
         try:
-            role, name, url = self._retired[target][int(ref)]
+            role, name, url, link = self._retired[target][int(ref)]
         except (KeyError, ValueError, TypeError):
             return None
-        if not name or url != self._ref_urls.get(target):
+        if not name or link is None or url != self._ref_urls.get(target):
             return None
         same = [node for node in (self._refs.get(target) or {}).values()
                 if node.get("role", "") == role and node.get("name", "") == name]
-        if len(same) != 1:
+        if len(same) != 1 or (same[0].get("url") or "") != link:
             return None
         self.audit.write("browser.rebound", ref=ref, label=squash(f"{role} {name}")[:100])
         return same[0]
+
+    async def _confirm_control(self, sid: str, element: dict) -> None:
+        """Recheck the single numbered control against the snapshot before dispatch."""
+        role = element.get("role")
+        if element.get("drawn") or element.get("point") or (role not in INTERACTIVE and role not in PICKERS.values()):
+            return
+        backend = element["backend"]
+        found = await self._send(sid, "Accessibility.getPartialAXTree",
+                                 {"backendNodeId": backend, "fetchRelatives": False})
+        for node in found.get("nodes", []):
+            if node.get("backendDOMNodeId") != backend or node.get("ignored"):
+                continue
+            role = str(ax_value(node.get("role")) or "")
+            name = squash(str(ax_value(node.get("name")) or ""))
+            if PICKERS.get(role, role) != element["role"] or name != element.get("name", ""):
+                break
+            if role == "link":
+                url = next((ax_value(p.get("value")) for p in node.get("properties", []) if p.get("name") == "url"), "")
+                if (url or "") != (element.get("url") or ""):
+                    break
+            return
+        raise BrowserError("The control changed since the last snapshot. Check the page again before continuing.")
 
     async def _click(self, ref: int | None, tab: str | None, tainted: bool, element: dict | None = None,
                      clicks: int = 1) -> dict:
@@ -2515,6 +2572,7 @@ class BrowserBroker:
                     await self._send(sid, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                     moved = _fingerprint(await self._probe(sid, target, element, x, y)) != _fingerprint(plan)
                 if not moved:
+                    await self._confirm_control(sid, element)
                     if self._owner_turned():        # taken while the pointer was checked: not under their hands
                         raise OwnerTook
                     watch = self._watch_navigation(sid, target)
@@ -2852,6 +2910,7 @@ class BrowserBroker:
                 typed=text, nearby=f"field text: {own.get('text', '')}; submit button: {own.get('submit', '')}")
             await self._allow("browser.sensitive" if risky else "browser.interact", host, summary, tainted, **detail)
         async with self._acting(target, sid, tainted):
+            await self._confirm_control(sid, element)
             # Neither is followed by a suggestion picked for the text (type): an option that only holds the date
             # or the number (a premium fare on that day) is another choice. A field focused from a screenshot
             # (by_number False) gets no Enter in either: the visual drivers ask for Enter by default (Fara's
@@ -2879,38 +2938,80 @@ class BrowserBroker:
                 raise BrowserError(PASSWORD_HINT)
             if field is None and any(token.startswith("cc-") for token in tokens):
                 raise BrowserError("Focus moved to a payment card field; take a new snapshot")
+            field_obj = await self._object(sid, backend, await self._world(sid, target))
+
+            # Native text areas normalize line endings. For a partial edit
+            # keep the expected result in the same short-lived object group
+            # as the field, so its original contents never leave the page.
+            expected = None
+            if field is None and own.get("tag") in {"input", "textarea"}:
+                inserted = text.replace("\r\n", "\n").replace("\r", "\n")
+                if clear:
+                    expected = {"value": {"text": inserted}}
+                elif text:
+                    edit = await self._send(sid, "Runtime.callFunctionOn", {
+                        "objectId": field_obj, "functionDeclaration": INSERTION_JS,
+                        "arguments": [{"value": inserted}], "returnByValue": False, "objectGroup": "coderunner"})
+                    if edit.get("exceptionDetails"):
+                        raise BrowserError("Could not check the field selection. Check the page before typing.")
+                    planned = (edit.get("result") or {}).get("objectId")
+                    if planned:
+                        expected = {"objectId": planned}
+
+            async def confirm_focus(*, check_value=False):
+                # Focus and input handlers can reuse the same DOM node for
+                # a different field without ever moving keyboard focus.
+                await self._confirm_control(sid, element)
+                args = (expected,) if check_value and expected is not None else ()
+                state = await self._call(sid, field_obj, FIELD_FOCUSED_JS, *args)
+                if state == "changed":
+                    note = " Enter was not pressed." if submit else ""
+                    raise BrowserError(f"The text did not go into the field as requested.{note} "
+                                       "Check the field before retrying.")
+                if state is not True:
+                    raise BrowserError("Focus moved to another field. Check the page before continuing.")
+                if self._owner_turned():
+                    raise OwnerTook
+
             if clear:
-                context = await self._world(sid, target)
-                await self._call(sid, await self._object(sid, backend, context), SELECT_ALL_JS)
+                await confirm_focus()
+                await self._call(sid, field_obj, SELECT_ALL_JS)
                 if not text:
+                    await confirm_focus()
                     await self._key(sid, "Backspace")
-            field_obj = await self._object(sid, backend, await self._world(sid, target)) if text else None
-            before = await self._call(sid, field_obj, FIELD_TEXT_JS) if field_obj else None
+            # Fall back to a change check for editors without a native selection.
+            before = await self._call(sid, field_obj, FIELD_TEXT_JS) if text and expected is None else None
             if text and keystrokes and len(text) <= KEYSTROKE_CHARS and text.isascii():
-                for char in text:               # key events too, for fields that act on keys (suggestions)
+                for char in text:               # a key handler can move focus to another control
+                    await confirm_focus()
                     await self._char(sid, char)
             elif text:
+                await confirm_focus()
                 await self._send(sid, "Input.insertText", {"text": text})
+            self._edited.add(target)
             verified = False
-            if field_obj and isinstance(before, str):
+            if expected is not None and not submit:
+                await confirm_focus(check_value=True)
+                verified = True
+            elif field_obj and isinstance(before, str):
                 after = await self._call(sid, field_obj, FIELD_TEXT_JS)
                 verified = clear and after == text + "\0"
                 if after == before and not (clear and before.split("\0")[0] == text):   # retyped as it was
                     # Reported as typed, the model sent the same text again and again (a chat's box).
                     raise BrowserError(f"The text did not go into [{ref}] {label}; nothing on the page changed. "
                                        + self._not_a_field(target, ref, label, lead=False))
-            self._edited.add(target)
             navigated = False
             if submit:
                 current = await self._describe(sid, target) or {}
                 if any(current.get(k) != own.get(k) for k in ("binding", "submit")):
                     raise BrowserError("The form changed after typing. Enter was not pressed. Check the page again.")
+                await confirm_focus(check_value=True)
                 watch = self._watch_navigation(sid, target)
                 await self._key(sid, "Enter")
                 navigated = await self._settle(sid, watch)
             plain = (verified and not submit and not keystrokes and field is None
                      and not risky and element["role"] == "textbox" and own.get("tag") in {"input", "textarea"}
-                     and not own.get("suggests") and tokens <= {"off"})
+                     and own.get("suggests") is False and tokens <= {"off"})
             # On an ordinary input, typing is already verified above. When
             # auto-pick is on, allow a debounce cycle for dynamic forms. A
             # declared autocomplete still gets the full suggestion timeout.

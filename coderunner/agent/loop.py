@@ -25,7 +25,7 @@ from ..safety.guard import WARNING as GUARD_WARNING
 from ..safety.policy import current_run
 from . import compaction, delivery, output_format, profile as owner_profile, recovery, skills, verify, web_focus
 from .digest import (INDEX_CHARS, OUTPUT_CHARS, Readings, browser_headers, cut_level, digest, is_cut, let_go,
-                     normal_url, request_words)
+                     match_weights, normal_url, request_words, without_read_notes)
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
 from .tools import ToolRegistry, browser_arguments, calendar_term_tool, document_ref, progress_line, shown_arguments
@@ -168,9 +168,42 @@ def call_key(name: str, arguments: Any) -> tuple[str, str]:
     """The same call however its arguments were spaced or ordered."""
     try:
         parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+        # ToolRegistry consumes the top-level progress note before dispatch.
+        # Nested fields belong to the action and must stay in its identity.
+        if isinstance(parsed, dict) and isinstance(parsed.get("say"), str):
+            parsed = {k: v for k, v in parsed.items() if k != "say"}
         return name, json.dumps(parsed, sort_keys=True, ensure_ascii=False)
     except (TypeError, ValueError):
         return name, str(arguments)
+
+
+def _distinct_calls(calls: list[dict]) -> list[dict] | None:
+    """Pair each provider event with one result, within a single reply only."""
+    if not isinstance(calls, list):
+        return None
+    seen = {}
+    distinct = []
+    for call in calls:
+        if not isinstance(call, dict):
+            return None
+        ref = call.get("id")
+        if ref is not None and not isinstance(ref, str):
+            return None
+        # Some local endpoints omit IDs. Equal arguments alone do not
+        # distinguish an intentional second press from a replay.
+        if isinstance(ref, str) and ref.strip():
+            fn = call.get("function") or {}
+            if ref in seen:
+                prior = seen[ref]
+                if not isinstance(prior, dict) or not isinstance(fn, dict):
+                    return None
+                if call_key(prior.get("name"), prior.get("arguments", "{}")) != call_key(
+                        fn.get("name"), fn.get("arguments", "{}")):
+                    return None
+                continue
+            seen[ref] = fn
+        distinct.append(call)
+    return distinct
 
 
 # A search or page this run already made: said in its result, and a long task that keeps going over the same
@@ -1089,7 +1122,7 @@ class Agent:
     @staticmethod
     def _fit_digests(messages: list[dict], budget: float, removed: list[tuple[int, int]],
                      words: frozenset[str] = frozenset()) -> None:
-        """The key lines kept of let-go results, together within `budget` characters: beyond it the oldest are
+        """The key lines kept of let-go results, together within `budget` characters: beyond it the least relevant are
         cut short (their address, title and a line or two), down to SHORT_FIT of the budget at once, since
         changing the oldest results makes the runtime read nearly everything again. Changed in the same trim as
         the rest, so it still happens in one go."""
@@ -1098,6 +1131,11 @@ class Agent:
         if total <= budget:
             return
         numbers = step_numbers(messages)
+        if words:
+            # Use the same evidence priorities as the summary path. Stable sorting
+            # lets go of older ties first without reordering any calls or results.
+            weights = match_weights([messages[i]["content"] for i in cuts], words)
+            cuts.sort(key=dict(zip(cuts, weights)).__getitem__)
         for level in (1, 2):            # key lines cut short first; only then short ones let go to their address
             for i in cuts:
                 if total <= SHORT_FIT * budget:
@@ -1315,7 +1353,7 @@ class Agent:
         for i in range(head, cut):
             m = messages[i]
             if m.get("role") == "tool" and isinstance(m.get("content"), str) and m.get("tool_call_id") not in own:
-                content = m["content"]
+                content = without_read_notes(m["content"])
                 # A short ID or total may be smaller than its digest. Keep it
                 # verbatim here, where all the results share a fixed budget.
                 if shrunk(content) or len(content) <= MEDIUM_RESULT:
@@ -1855,6 +1893,8 @@ class Agent:
         failed = False
         reminded: list[dict] = []
         since = 0
+        repair_group_step = -1
+        unresolved_group = False
         invalid_turns = 0                           # argument corrections do not count as execution retries
         just_failed: dict[tuple[str, str], int] = {}        # calls that failed since the last step that worked
         scrolls = 0
@@ -1876,7 +1916,8 @@ class Agent:
         ran_out = False                             # the steps ran out before an answer
         closing = ""                                # the request for an answer when the steps or the room ran out
         repeats = Repeats()
-        outputs = delivery.Delivery.start(text, self.registry.tools) if not saved else delivery.Delivery({})
+        outputs = (delivery.Delivery.resume(text, saved.get("delivery")) if saved
+                   else delivery.Delivery.start(text, self.registry.tools))
         ctx.request_inventory = bool(outputs.before) and not ctx.workspace_summary
         monitor = recovery.RunMonitor()             # tracks dead pages, host pivots, stale plans & verified URLs
         escalate_think = False                      # soft setback (404, bot wall, repeat, pivot): reason next step
@@ -2076,7 +2117,7 @@ class Agent:
                           "hurry_lead": hurry_lead, "final_lead": final_lead, "ctx": ctx_state(ctx),
                           "nudged": {"extract": nudged_extract, "python": nudged_python, "sources": nudged_sources,
                                      "reference": followed_reference},
-                          "read_before": sorted(read_before),
+                          "read_before": sorted(read_before), "delivery": outputs.checkpoint(),
                           "reload_url": reload_url, "retried_reload": retried_reload,
                           "taken": sorted(getattr(ctx.events, "taken", None) or ()),
                           "clock": {"deadline": max(0.0, ctx.deadline - now) if ctx.deadline else 0.0,
@@ -2091,6 +2132,7 @@ class Agent:
         turn_limit = max_steps * STEP_BUDGETS
         if depth == "quick":
             turn_limit = min(turn_limit, 8)
+        resume_export_at = None
         for step in range(first, turn_limit):
             ctx.steps = acts
             if ctx.wrap_now:
@@ -2143,7 +2185,10 @@ class Agent:
             progress = None
             if not ctx.unchanged_reads:
                 reviewed_reads = False
-            if ctx.unchanged_reads >= 3 and not reviewed_reads and not ctx.inbox:
+            # A missing export has already prompted a review. Give the
+            # next turn access to the tools that can finish the file.
+            resuming_export = step == resume_export_at
+            if not resuming_export and ctx.unchanged_reads >= 3 and not reviewed_reads and not ctx.inbox:
                 reviewed_reads = True
                 ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Checking what’s still missing"})
                 progress = await self._interim(ctx, messages,
@@ -2151,7 +2196,7 @@ class Agent:
                                     "Briefly state what is verified, what is missing, and a different next step. "
                                     "If waiting for a change, use a wait or notification action when available. "
                                     "Do not repeat completed actions.", min(limit or 256, 256), verification_error)
-            elif step and step % max_steps == 0:
+            elif not resuming_export and step and step % max_steps == 0:
                 # The steps ran out again: what it has is posted, and it goes on with another budget.
                 self.svc.audit.write("agent.step_budget", step=step)
                 progress = await self._interim(ctx, messages, STEPS_NUDGE.format(steps=step), limit, verification_error)
@@ -2160,7 +2205,7 @@ class Agent:
                 final = ctx.interim or stopped_reply(ctx)       # if even the closing reply does not come
                 closing = TIME_UP
                 break
-            if not hurried and time.monotonic() >= ctx.deadline - hurry_lead:
+            if not resuming_export and not hurried and time.monotonic() >= ctx.deadline - hurry_lead:
                 # Appended, not written into an earlier message: an edit makes the runtime read it all again.
                 left = max(0, ctx.deadline - time.monotonic())
                 minutes = max(1, round(left / 60))
@@ -2193,6 +2238,7 @@ class Agent:
             steered = self._steer(ctx, messages)        # the owner's words last, just before the request
             if steered:
                 new_reading_turn(steering)
+                unresolved_group = False
                 retried_docs = retried_math = retried_order = False
                 reads_before_lookup = None
             think = None if thinking != "auto" or step == 0 or failed or steered or escalate_think else False
@@ -2225,6 +2271,8 @@ class Agent:
                 # A larger direct retry already ran out of room. Keep this
                 # recovery to one step without changing later tool choices.
                 capped.update(max_tokens=limit, parallel_tool_calls=False)
+            if step == repair_group_step and not steered and not review_only:
+                capped["parallel_tool_calls"] = False
             if review_only:
                 # The evidence and candidate are already in the conversation.
                 # A formatting review must not become another tool request.
@@ -2307,7 +2355,7 @@ class Agent:
                 # Never replay a truncated action or turn thinking on.
                 if reply.get("reasoning_used") is True:
                     last_reasoning_cut = step
-                    if len(reply.get("tool_calls") or []) > 1:
+                    if isinstance(reply.get("tool_calls"), list) and len(reply["tool_calls"]) > 1:
                         batch_cut_step = step
                     reasoning_headroom = (written, elapsed)
                 retry = CUT_OFF
@@ -2328,6 +2376,10 @@ class Agent:
                 final, closing = stopped_reply(ctx), recovery.PLAN_STUCK_ANSWER
                 break
             if not reply["tool_calls"]:
+                if unresolved_group:
+                    ctx.incomplete = True
+                    final = "I couldn’t tell which actions to take. I didn’t run the last group."
+                    break
                 if not reply["content"] and not nudged:
                     # Small reasoning models sometimes stop after thinking, without writing an answer.
                     nudged = True
@@ -2362,6 +2414,7 @@ class Agent:
                     if correction:
                         messages.append({"role": "assistant", "content": candidate})
                         messages.append({"role": "user", "content": correction})
+                        resume_export_at = step + 1
                         ctx.emit({"type": "activity", "event": "agent.verify", "reason": "Checking the output files"})
                         continue
                 if (reload_url and not retried_reload and not ctx.wrap_now and not ctx.inbox
@@ -2662,11 +2715,26 @@ class Agent:
                         commit(step)
                         continue
                 break
-            # What the model writes beside its tool calls is the task's status line while it works ("Looking at
-            # Skyscanner for the 12th"). A line about the machinery stays out ("The browser didn't respond").
+            # Check the entire reply before journaling or dispatching any
+            # part. Malformed calls and ambiguous IDs cannot be paired with tool results.
+            calls = _distinct_calls(reply["tool_calls"])
+            if calls is None:
+                invalid_turns += 1
+                unresolved_group = True
+                self.svc.audit.write("agent.conflicting_actions", step=step)
+                if invalid_turns >= 3:
+                    ctx.incomplete = True
+                    final = "I stopped because the next actions were ambiguous. I didn’t run that group."
+                    break
+                repair_group_step = step + 1
+                messages.append({"role": "user", "content":
+                                 "The last actions were malformed or used conflicting IDs. Nothing ran. "
+                                 "Send just the next action."})
+                continue
+            reply = {**reply, "tool_calls": calls}
             if self.focused_web and not ctx.trail and not ctx.heard and len(reply["tool_calls"]) == 1:
-                fn = reply["tool_calls"][0]["function"]
-                if fn.get("name") == "browser_open":
+                fn = reply["tool_calls"][0].get("function")
+                if isinstance(fn, dict) and fn.get("name") == "browser_open":
                     args = parsed(fn.get("arguments"))
                     url = web_focus.supplied_address(text, args.get("url"))
                     if url and url != args.get("url"):
@@ -2675,9 +2743,13 @@ class Agent:
             acts += 1
             corrections = self.registry.corrections(reply["tool_calls"])
             if corrections:
+                invalid_turns += 1
+                if invalid_turns == 2 and len(corrections) > 1:
+                    repair_group_step = step + 1
+                    corrections[-1]["content"] += (" No calls ran in this group. Retry one call at a time, "
+                                                   "starting with the first prerequisite.")
                 messages.extend(corrections)
                 singles = scrolls = 0
-                invalid_turns += 1
                 failed = True
                 commit(step)
                 if invalid_turns >= 3:
@@ -2686,6 +2758,7 @@ class Agent:
                     break
                 continue
             invalid_turns = 0
+            unresolved_group = False
             ctx.batch_superseded = False
             ctx.batch_reads = {} if len(reply["tool_calls"]) > 1 else None
             commit(step)                    # the reply is kept before any of its calls runs
@@ -2862,8 +2935,10 @@ class Agent:
                             if handover and stuck == STUCK_BEFORE_HINT:
                                 result += HANDOVER_HINT.format(count=stuck)
                         result += await self._site_note(ctx, name, arguments, failed or bool(rec["dead_kind"]))
-                        if not failed and not kept and not ctx.heard and not ctx.denied_documents:
-                            result += outputs.progress(name)
+                        if not kept and not ctx.heard and not ctx.denied_documents:
+                            if not failed:
+                                outputs.observe(key)
+                            result += outputs.progress(name, error=result if failed else None)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
                     if journal is not None:
                         journal.result(acts, pos, name, result, ctx_state(ctx))
@@ -3079,12 +3154,12 @@ class Agent:
                              and verify.boundary_review(request, final, messages))
         if boundary_mismatch:
             final = "I couldn’t verify the dates against the calculated end of each period."
-        missing_output = (not ctx.heard and bool(delivery.WRITERS.intersection(monitor.tools_used))
-                          and outputs.missing())
+        missing_output = (not ctx.heard and outputs.needs_check(final, monitor.tools_used)
+                          and outputs.failure_message())
         if missing_output and not error and not re.search(
                 r"\b(?:cannot|unable|can't|can’t|couldn['’]t|could not|failed|denied|did not approve|not allowed)\b",
                 final, re.I):
-            final = "I couldn’t verify a new copy of " + ", ".join(missing_output) + " in Outputs."
+            final = missing_output
         ctx.incomplete = (ctx.incomplete or bool(boundary_mismatch or missing_output)
                           or ran_out or bool(error) or (private_only and asked) or not final.strip() or final == "(no response)"
                           or _unfinished(request, final, verified_pages) or

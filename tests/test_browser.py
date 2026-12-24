@@ -19,8 +19,8 @@ from coderunner.browser import broker as broker_module
 from coderunner.browser import launcher
 from coderunner.browser.broker import CHALLENGE_JS, date_value
 from coderunner.browser.page import cut_address, fit, link_target, page_changes, render_ax, short_url
-from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_NOW_JS, OPTIONS_JS,
-                                        SCROLL_JS, SELECT_OPTION_JS, SETTLE_JS)
+from coderunner.browser.scripts import (ANCESTORS_JS, CONTAINS_JS, DATE_FIELD_JS, DESCRIBE_JS, FIELD_FOCUSED_JS, FIELD_NOW_JS, OPTIONS_JS,
+                                        SCROLL_JS, SELECT_OPTION_JS, SELECTION_KEPT_JS, SETTLE_JS)
 from coderunner.browser.urls import parse_url
 from coderunner.browser.cdp import CDPError, CDPPipe
 from coderunner.core.config import Config
@@ -111,6 +111,8 @@ class FakeBrowser:
             for name in self.lifecycle:
                 self.emit("Page.lifecycleEvent", {"frameId": target, "loaderId": loader, "name": name}, sid)
             return {"frameId": target, "loaderId": loader}
+        if method == "Accessibility.getPartialAXTree":
+            return {"nodes": [n for n in self.ax if n.get("backendDOMNodeId") == params["backendNodeId"]]}
         if method == "Accessibility.getFullAXTree":
             return {"nodes": self.ax}
         if method == "DOM.describeNode":
@@ -147,6 +149,8 @@ class FakeBrowser:
             return {"result": {"value": {"moved": True, "percent": 20}}}
         if method == "Runtime.callFunctionOn":
             backend = int(params["objectId"].split(":")[1])
+            if params["functionDeclaration"] == FIELD_FOCUSED_JS:
+                return {"result": {"value": self.focused == backend}}
             if params["functionDeclaration"] == ANCESTORS_JS:
                 return {"result": {"objectId": f"chain:{backend}"}}
             if params["functionDeclaration"] == CONTAINS_JS:
@@ -165,7 +169,9 @@ class FakeBrowser:
                 if match is None:
                     return {"result": {"value": {"ok": False, "error": "no such option", "options": options}}}
                 self.selected[backend] = match
-                return {"result": {"value": {"ok": True, "selected": match}}}
+                return {"result": {"value": {"ok": True, "selected": match, "value": match}}}
+            if params["functionDeclaration"] == SELECTION_KEPT_JS:
+                return {"result": {"value": self.selected.get(backend) == params["arguments"][0]["value"]}}
             if params["functionDeclaration"] == DESCRIBE_JS:
                 default = {"tag": "button", "type": "", "autocomplete": "", "text": "", "submit": ""}
                 return {"result": {"value": self.labels.get(backend, default)}}
@@ -362,8 +368,13 @@ def run_page_script(function: str, setup: str, calls: str) -> list:
 class PageScriptTests(unittest.TestCase):
     def test_a_dropdown_option_is_the_exact_one_then_a_whole_number(self):
         # "1" chose "10 Fri", the first option holding it, on a day list that had "1 Mon".
-        setup = """const sel = labels => ({tagName: 'SELECT', value: '', dispatchEvent() {},
-          options: labels.map((l, i) => ({label: l, text: l, value: 'v' + i}))});"""
+        setup = """const sel = labels => {
+          const attrs = {matches: () => false, closest: () => null};
+          const el = {...attrs, tagName: 'SELECT', isConnected: true, value: '', dispatchEvent() {}};
+          el.options = labels.map((l, i) => ({...attrs, label: l, value: 'v' + i, closest: selector => selector === 'select' ? el : null,
+            set selected(on) { if (on) el.value = this.value; }, get selected() { return el.value === this.value; }}));
+          return el;
+        };"""
         calls = """[[sel(['10 Fri', '1 Mon', '15 Sat']), '1'], [sel(['10 Fri', '11 Sat']), '1'],
                     [sel(['14 Fri', '15 Sat', '16 Sun']), '15'], [sel(['Economy class', 'Business']), 'econ'],
                     [sel(['Any', '2 adults']), 'v1'], [sel(['1 \u00a0 (\u20b91,242)', '10 (\u20b99,999)']), '1']]"""
@@ -866,6 +877,13 @@ class RenumberedTests(BrokerTestCase):
         self.page((31, "button", "Next month"), (32, "button", "Search"), (13, "textbox", "From"))   # and again
         self.assertEqual(self.broker._ref("T", 11)["backend"], 131)                # still the same button
 
+    def test_removed_twin_never_resolves_to_its_remaining_sibling(self):
+        self.page((11, "button", "Choose"), (12, "button", "Choose"))
+        self.page((12, "button", "Choose"))
+        with self.assertRaisesRegex(BrowserError, "not unique"):
+            self.broker._ref("T", 11)
+        self.assertEqual(self.broker._ref("T", 12)["backend"], 112)
+
     def test_it_is_not_guessed_where_two_would_do_none_is_left_or_the_page_is_another(self):
         self.page((11, "button", "Select"), (12, "button", "Search"), (14, "link", ""))
         self.page((21, "button", "Select"), (23, "button", "Select"), (24, "link", ""))
@@ -1362,6 +1380,41 @@ class InteractionPolicyTests(BrokerTestCase):
         self.assertEqual((hit["x"], hit["y"]), (60, 30 + 5550))     # page coordinates for Chrome's hit test
         press = [p for p in browser.sent("Input.dispatchMouseEvent") if p["type"] == "mousePressed"][-1]
         self.assertEqual((press["x"], press["y"]), (60, 30))        # window coordinates for the mouse
+
+    async def test_delayed_ambiguous_options_are_returned_without_a_second_snapshot(self):
+        browser, _ = await self.load_shop()
+        render = self.broker._render
+        observed = 0
+
+        async def delayed(target, sid, url, **kwargs):
+            nonlocal observed
+            observed += 1
+            if observed == 2:
+                browser.ax = SHOP_AX[:1] + [dict(SHOP_AX[1], childIds=SHOP_AX[1]["childIds"] + ["40"])] + SHOP_AX[2:] + [
+                    ax(40, "listbox", "Suggestions", parent=2, children=[41, 42], backend=140),
+                    ax(41, "option", "Park East", parent=40, backend=141),
+                    ax(42, "option", "Park West", parent=40, backend=142)]
+            return await render(target, sid, url, **kwargs)
+
+        with mock.patch.object(self.broker, "_render", delayed):
+            result = await self.broker.type(2, "Park", pick=True)
+        self.assertTrue(result.get("needs_choice"), result)
+        self.assertNotIn("picked", result)
+        self.assertEqual(observed, 2)
+        self.assertFalse(any(e["event"] == "browser.click" for e in self.audit.tail()))
+        shown = result.get("changes", "") + result.get("content", "")
+        for label in ("Park East", "Park West"):
+            self.assertIn(label, shown)
+            self.assertIn(f"[{self.ref(label)}]", shown)
+
+    async def test_autocomplete_stops_if_the_page_changes_while_waiting(self):
+        await self.load_shop()
+        with mock.patch.object(self.broker, "_web_page", return_value=("https://shop.example/other", "shop.example")), \
+                mock.patch.object(self.broker, "_render") as render:
+            matches, refreshed = await self.broker._suggestions(self.broker._active, "Park", False, set(), wait=True)
+        render.assert_not_awaited()
+        self.assertEqual(matches, [])
+        self.assertIsNone(refreshed)
 
     async def test_typing_picks_the_suggestion_that_matches(self):
         browser, _ = await self.load_shop()
@@ -3112,6 +3165,106 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         found = await self.broker._send(sid, "Runtime.evaluate", {"expression": expression, "returnByValue": True})
         return found["result"].get("value")
 
+    async def test_control_change_between_observation_and_dispatch_stops_input(self):
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML = '<button id="act">Preview</button><a id="go" href="/one">Open</a>'
+            + '<input id="entry" aria-label="Item">';
+            window.touches = 0; document.body.onclick = e => {e.preventDefault(); touches++};
+            document.body.oninput = () => touches++; true""")
+        await self.broker.snapshot()
+        before = self.refs()
+        await self.page("""act.textContent = 'Remove'; go.href = '/two';
+            entry.setAttribute('aria-label', 'Other item'); true""")
+        for label in ("Preview", "Open", "Item"):
+            with self.subTest(label=label):
+                if label == "Item":
+                    result = await self.broker.type(before[label], "sample")
+                else:
+                    result = await self.broker.click(before[label])
+                self.assertFalse(result["ok"])
+                self.assertIn("control changed", result["error"])
+        self.assertEqual(await self.page("touches"), 0)
+        await self.broker.snapshot()
+        await self.broker.click(self.refs()["Open"])
+        self.assertEqual(await self.page("touches"), 1)
+
+    async def test_a_replacement_must_stick_before_enter_or_a_success_report(self):
+        await self.broker.navigate(self.base + "/")
+        for change, text, submit, kept in (
+            ("entry.maxLength = 3", "sample", True, "sam"),
+            ("entry.maxLength = 3", "sample", False, "sam"),
+            ("entry.oninput = () => entry.value = ''", "sample", True, ""),
+            ("entry.oninput = () => entry.value = 'other'", "sample", True, "other"),
+            ("entry.onbeforeinput = e => e.preventDefault()", "", True, "old"),
+            ("entry.onbeforeinput = e => e.preventDefault()", "", False, "old"),
+        ):
+            with self.subTest(change=change, submit=submit):
+                self.assertTrue(await self.page("""document.body.innerHTML =
+                    '<input id="entry" aria-label="Item" value="old">';
+                    window.enters = 0;
+                    entry.onkeydown = e => {if (e.key === 'Enter') enters++};
+                    """ + change + "; true"))
+                await self.broker.snapshot()
+                result = await self.broker.type(self.refs()["Item"], text, submit=submit)
+                self.assertFalse(result["ok"])
+                self.assertIn("did not go into", result["error"])
+                self.assertNotIn("sample", result["error"])
+                self.assertEqual(await self.page("[entry.value, enters]"), [kept, 0])
+
+    async def test_a_partial_edit_must_match_the_selection_before_enter_or_success(self):
+        await self.broker.navigate(self.base + "/")
+        for change, text, submit, keys, expected, ok in (
+            ("", "a", True, False, "oad", True),
+            ("", "l", False, False, "old", True),
+            ("entry.maxLength = 4", "test", True, False, "oted", False),
+            ("entry.maxLength = 4", "test", False, True, "oted", False),
+            ("entry.oninput = () => entry.value = 'other'", "a", True, False, "other", False),
+        ):
+            with self.subTest(change=change, submit=submit, text=text):
+                self.assertTrue(await self.page("""document.body.innerHTML =
+                    '<input id="entry" aria-label="Item" value="old">';
+                    window.enters = 0;
+                    entry.onkeydown = e => {if (e.key === 'Enter') {enters++; e.preventDefault()}};
+                    entry.focus(); entry.setSelectionRange(1, 2);
+                    """ + change + "; true"))
+                await self.broker.snapshot()
+                result = await self.broker.type_focused(text, submit=submit, keystrokes=keys)
+                self.assertEqual(result.get("ok", True), ok)
+                self.assertEqual(await self.page("[entry.value, enters]"), [expected, int(submit and ok)])
+                if not ok:
+                    self.assertIn("did not go into", result["error"])
+                    self.assertNotIn("old", result["error"])
+
+    async def test_same_field_relabelled_on_focus_or_input_stops_before_the_next_effect(self):
+        await self.broker.navigate(self.base + "/")
+        for event, expected in (("focus", ""), ("input", "sample")):
+            with self.subTest(event=event):
+                self.assertTrue(await self.page("""document.body.innerHTML = '<input id="entry" aria-label="Item">';
+                    window.enters = 0;
+                    entry.onkeydown = e => {if (e.key === 'Enter') enters++};
+                    entry.on""" + event + """ = () => entry.setAttribute('aria-label', 'Other item'); true"""))
+                await self.broker.snapshot()
+                result = await self.broker.type(self.refs()["Item"], "sample", submit=True)
+                self.assertFalse(result["ok"])
+                self.assertIn("control changed", result["error"])
+                self.assertEqual(await self.page("[entry.value,enters]"), [expected, 0])
+
+    async def test_typing_stops_if_focus_moves_before_or_during_input(self):
+        await self.broker.navigate(self.base + "/")
+        await self.page("""document.body.innerHTML =
+            '<input id="entry" aria-label="Item"><input id="other" aria-label="Another item">';
+            entry.onfocus = () => other.focus(); true""")
+        await self.broker.snapshot()
+        result = await self.broker.type(self.refs()["Item"], "sample")
+        self.assertFalse(result["ok"])
+        self.assertIn("Focus moved", result["error"])
+        self.assertEqual(await self.page("other.value"), "")
+        await self.page("entry.onfocus=null; entry.focus(); entry.oninput=()=>other.focus(); true")
+        result = await self.broker.type_focused("sample", keystrokes=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("Focus moved", result["error"])
+        self.assertEqual(await self.page("[entry.value,other.value]"), ["s", ""])
+
     async def test_fresh_open_and_follow_up_revisit_reach_a_cacheable_source(self):
         from coderunner.agent import RunContext
         from coderunner.agent.tools import browser_tools
@@ -3252,6 +3405,38 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(content.count("select only to change"), 1)
         self.assertTrue((await self.broker.select(self.refs()["Size"], "Large"))["ok"])
         self.assertEqual(await self.page("document.getElementById('pick').value"), "Large")
+
+    async def test_dropdown_selects_by_label_even_when_values_match(self):
+        await self.broker.open(self.base + "/controls")
+        await self.page("pick.options[2].value = pick.options[0].value")
+        result = await self.broker.select(self.refs()["Size"], "Large")
+        self.assertEqual(result.get("selected"), "Large")
+        self.assertEqual(await self.page("pick.selectedIndex"), 2)
+
+    async def test_dropdown_rejects_disabled_and_ambiguous_choices_before_input(self):
+        await self.broker.open(self.base + "/controls")
+        await self.page("""pick.innerHTML = '<option>Small</option><optgroup disabled><option>Medium</option></optgroup>'
+                            + '<option>Large blue</option><option>Large green</option>';
+                           window.inputs = 0; pick.oninput = () => inputs++; true""")
+        await self.broker.snapshot()
+        for choice in ("Medium", "Large"):
+            self.assertFalse((await self.broker.select(self.refs()["Size"], choice))["ok"])
+        self.assertEqual(await self.page("[pick.selectedIndex, inputs]"), [0, 0])
+
+    async def test_dropdown_checks_the_effect_of_each_event_without_replaying_it(self):
+        for event, expected in (("input", 1), ("change", 2)):
+            with self.subTest(event=event):
+                await self.broker.open(self.base + "/controls")
+                reset = "pick.selectedIndex = 0"
+                handler = reset if event == "input" else f"setTimeout(() => {reset}, 10)"
+                await self.page(f"""window.events = 0;
+                    for (const type of ['input', 'change']) pick.addEventListener(type, () => events++);
+                    pick.on{event} = () => {handler};
+                    true""")
+                result = await self.broker.select(self.refs()["Size"], "Large")
+                self.assertFalse(result["ok"])
+                self.assertNotIn("selected", result)
+                self.assertEqual(await self.page("[pick.selectedIndex, events]"), [0, expected])
 
     async def test_reading_three_other_pages_preserves_the_edited_form_and_its_controls(self):
         import re
@@ -3755,6 +3940,9 @@ class RealBrowserTests(unittest.IsolatedAsyncioTestCase):
           true""")
         result = await self.broker.type(self.refs()["Query"], "Park", pick=True)
         self.assertTrue(result.get("needs_choice"), result)
+        shown = result.get("changes", "") + result.get("content", "")
+        self.assertIn("Park East", shown)
+        self.assertIn("Park West", shown)
         self.assertNotIn("picked", result)
         self.assertEqual(await self.page("window.presses"), 0)
 

@@ -22,6 +22,7 @@ import tempfile
 import time
 import unicodedata
 import urllib.parse
+from dataclasses import dataclass
 
 from ..core import paths
 from .kinds import kind_of
@@ -216,14 +217,48 @@ def _pdf_envelope(stream, size):
     return bool(re.match(rb"\s*(?:xref\b|\d+\s+\d+\s+obj\b)", stream.read(80)))
 
 
+def _png_envelope(stream, header, start, length):
+    if length < 57 or not header.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
+        return False
+    stream.seek(start + length - 12)
+    return stream.read(12) == b"\0\0\0\0IEND\xaeB\x60\x82"
+
+
+def _icon_envelope(stream, size, header):
+    """Validate the chunk boundaries and pixel sizes without decoding any image."""
+    if header[:4] != b"icns" or int.from_bytes(header[4:8], "big") != size:
+        return False
+    # Retina representations use twice their nominal width and height.
+    pixels = {b"icp4": 16, b"icp5": 32, b"icp6": 64, b"ic07": 128, b"ic08": 256,
+              b"ic09": 512, b"ic10": 1024, b"ic11": 32, b"ic12": 64, b"ic13": 256, b"ic14": 512}
+    offset = 8
+    for _ in range(128):
+        stream.seek(offset)
+        entry = stream.read(8)
+        length = int.from_bytes(entry[4:8], "big")
+        if len(entry) != 8 or length < 8 or offset + length > size:
+            return False
+        offset += length
+        expected = pixels.get(entry[:4])
+        if expected:
+            # Legacy and JPEG 2000 data can also appear in an icon.
+            if length <= 8:
+                return False
+            image = stream.read(min(24, length - 8))
+            if image.startswith(b"\x89PNG"):
+                if (image[16:24] != expected.to_bytes(4, "big") * 2
+                        or not _png_envelope(stream, image, offset - length + 8, length - 8)):
+                    return False
+        if offset == size:
+            return offset > 16
+    return False
+
+
 def _image_envelope(stream, size, suffix):
-    """Check fixed boundaries without loading pixels or following offsets supplied by the file."""
+    """Check image boundaries without decoding pixels on the host."""
     header = stream.read(32)
     if suffix == ".png":
-        if size < 57 or not header.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"):
-            return False
-        stream.seek(size - 12)
-        return stream.read(12) == b"\0\0\0\0IEND\xaeB\x60\x82"
+        return _png_envelope(stream, header, 0, size)
     if suffix in (".jpg", ".jpeg"):
         if size < 16 or not header.startswith(b"\xff\xd8\xff"):
             return False
@@ -239,19 +274,53 @@ def _image_envelope(stream, size, suffix):
                 and int.from_bytes(header[4:8], "little") + 8 == size
                 and header[12:16] in (b"VP8 ", b"VP8L", b"VP8X"))
     if suffix == ".icns":
-        # The first chunk includes its type and length. A declared total
-        # alone does not distinguish an icon from a broken export.
-        return (size > 16 and header[:4] == b"icns" and int.from_bytes(header[4:8], "big") == size
-                and 8 < int.from_bytes(header[12:16], "big") <= size - 8)
+        return _icon_envelope(stream, size, header)
     return False
 
 
 def _complete_envelope(stream, size, suffix):
-    """Use bounded signature and trailer checks only. Unpacking belongs in the VM."""
+    """Check file boundaries and small reports. Unpacking and media decoding belong in the VM."""
     if suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".icns"}:
         return _image_envelope(stream, size, suffix)
     if suffix == ".pdf":
         return _pdf_envelope(stream, size)
+    if suffix == ".json" and size <= 1024 * 1024:
+        import json
+
+        def invalid_constant(value):
+            raise ValueError(value)
+
+        try:
+            json.loads(stream.read(size), parse_constant=invalid_constant)
+        except (ValueError, RecursionError):
+            return False
+        return True
+    if suffix in {".mp4", ".m4a"}:
+        # Walk top-level box boundaries, never decode media on the host.
+        # Either order is valid, including movies optimized for streaming.
+        offset = 0
+        movie = media = False
+        for _ in range(4096):
+            stream.seek(offset)
+            header = stream.read(8)
+            if len(header) != 8:
+                return False
+            length = int.from_bytes(header[:4], "big")
+            prefix = 8
+            if length == 1:
+                length = int.from_bytes(stream.read(8), "big")
+                prefix = 16
+            elif length == 0:
+                length = size - offset
+            if length < prefix or length > size - offset:
+                return False
+            movie |= header[4:] == b"moov" and length >= prefix + 8
+            media |= header[4:] == b"mdat" and length > prefix
+            offset += length
+            if offset == size:
+                return movie and media
+        # Large fragmented streams need a decoder to check beyond the limit.
+        return movie and media
     if suffix in (".zip", ".docx", ".xlsx", ".pptx"):
         import zipfile
 
@@ -262,8 +331,39 @@ def _complete_envelope(stream, size, suffix):
     return True
 
 
-def output_stamp(name: str) -> tuple[int, int, int] | None:
-    """Identify a nonempty output with intact file boundaries, using a single open handle."""
+def _unexpected_header(stream, suffix):
+    """Describe a conflicting signature only after the file fails its normal checks."""
+    stream.seek(0)
+    header = stream.read(12)
+    for magic, label, extensions in (
+        (b"\x89PNG\r\n\x1a\n", "PNG", (".png",)),
+        (b"\xff\xd8\xff", "JPEG", (".jpg", ".jpeg")),
+        ((b"GIF87a", b"GIF89a"), "GIF", (".gif",)),
+        (b"icns", "ICNS", (".icns",)),
+        (b"%PDF-", "PDF", (".pdf",)),
+        (b"PK\x03\x04", "ZIP", (".zip", ".docx", ".xlsx", ".pptx")),
+    ):
+        if header.startswith(magic):
+            return "" if suffix in extensions else label
+    if header[:4] == b"RIFF" and header[8:12] == b"WEBP" and suffix != ".webp":
+        return "WebP"
+    return ""
+
+
+@dataclass(frozen=True)
+class IncompleteOutput:
+    stamp: tuple[int, int, int]
+    unexpected_header: str = ""
+
+    @property
+    def problem(self):
+        if self.unexpected_header:
+            return f"unexpected {self.unexpected_header} header for this file type"
+        return "empty file" if self.stamp[2] == 0 else "file structure could not be verified"
+
+
+def output_revision(name: str) -> tuple[int, int, int] | IncompleteOutput | None:
+    """Distinguish absent files from unverified writes without reading a path twice."""
     try:
         path = output_path(name)
         if path is None:
@@ -273,14 +373,24 @@ def output_stamp(name: str) -> tuple[int, int, int] | None:
             return None
         with stream:
             info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            if not stat.S_ISREG(info.st_mode):
                 return None
-            if not _complete_envelope(stream, info.st_size, path.suffix.lower()):
-                return None
-            return info.st_ino, info.st_mtime_ns, info.st_size
+            stamp = info.st_ino, info.st_mtime_ns, info.st_size
+            if not info.st_size:
+                return IncompleteOutput(stamp)
+            suffix = path.suffix.lower()
+            if not _complete_envelope(stream, info.st_size, suffix):
+                return IncompleteOutput(stamp, _unexpected_header(stream, suffix))
+            return stamp
     except (OSError, RuntimeError):
         pass
     return None
+
+
+def output_stamp(name: str) -> tuple[int, int, int] | None:
+    """Only complete files can be offered as outputs."""
+    revision = output_revision(name)
+    return revision if isinstance(revision, tuple) else None
 
 
 def produced(before: dict[str, float]) -> list[dict]:

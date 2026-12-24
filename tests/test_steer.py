@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import pathlib
+import shutil
 import tempfile
 import types
 import unittest
@@ -1620,3 +1621,66 @@ class SteerTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeliveryIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.svc = Svc()
+        self.llm = FakeLLM()
+        self.actions = []
+
+        async def execute(args, ctx):
+            self.actions.append(args["value"])
+            return "OK"
+
+        schema = {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}
+        tools = ToolRegistry(self.svc, [Tool("press", "Press a button", schema, execute)])
+        self.agent = Agent(self.svc, self.llm, tools)
+
+    async def asyncTearDown(self):
+        self.svc.store.close()
+        shutil.rmtree(self.svc.tmp, ignore_errors=True)
+
+    @staticmethod
+    def batch(*items):
+        return {"content": "", "tool_calls": [
+            call("press", {"value": v}, key)["tool_calls"][0] for key, v in items
+        ]}
+
+    async def test_replayed_id_is_delivered_once_and_paired_with_one_result(self):
+        group = self.batch(("a", 1), ("b", 2), ("a", 1))
+        group["tool_calls"][-1]["function"]["arguments"] = '{"value":1}'
+        self.llm.script = [group, answer("Done.")]
+        await self.agent.run(RunContext("buttons"), "Press both buttons.")
+        self.assertEqual(self.actions, [1, 2])
+        sent = self.llm.requests[-1]
+        self.assertEqual([m["tool_call_id"] for m in sent if m["role"] == "tool"], ["a", "b"])
+        self.assertEqual([c["id"] for m in sent for c in m.get("tool_calls", [])], ["a", "b"])
+
+    async def test_conflicting_id_blocks_even_the_prefix_then_allows_one_corrected_call(self):
+        self.llm.script = [self.batch(("start", 1), ("x", 2), ("x", 3)),
+                           self.batch(("x", 3)), answer("Done.")]
+        await self.agent.run(RunContext("buttons"), "Use the requested button.")
+        self.assertEqual(self.actions, [3])
+        self.assertFalse(any(m.get("tool_calls") or m["role"] == "tool" for m in self.llm.requests[1]))
+
+    async def test_intentional_repeat_and_reused_id_in_new_turn_are_independent(self):
+        self.llm.script = [self.batch(("a", 1), ("b", 1)), self.batch(("a", 1)), answer("Done.")]
+        await self.agent.run(RunContext("buttons"), "Press the same button three times.")
+        self.assertEqual(self.actions, [1, 1, 1])
+
+    async def test_success_claim_after_rejected_group_is_incomplete(self):
+        self.llm.script = [self.batch(("a", 1), ("a", 2)), answer("Both buttons pressed.")]
+        ctx = RunContext("buttons")
+        result = await self.agent.run(ctx, "Press both buttons.")
+        self.assertFalse(self.actions)
+        self.assertTrue(ctx.incomplete)
+        self.assertNotIn("Both buttons pressed.", str(result))
+
+    async def test_repeated_conflicts_stop_without_executing(self):
+        self.llm.script = [self.batch(("a", 1), ("a", 2)) for _ in range(6)]
+        ctx = RunContext("buttons")
+        await self.agent.run(ctx, "Use the requested control.")
+        self.assertTrue(ctx.incomplete)
+        self.assertFalse(self.actions)
+        self.assertLessEqual(len(self.llm.requests), 3)

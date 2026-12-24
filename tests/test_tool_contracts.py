@@ -31,8 +31,62 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_fields_give_guidance_without_echoing_content(self):
         result = await self.registry.invoke("shell_job", {"job": "ab12cd34", "wrong": "secret"}, self.ctx)
+        self.assertTrue(result.startswith("Error: unexpected argument"))
         self.assertIn("Available parameters: job, stop", result)
         self.assertNotIn("secret", result)
+
+    def test_misspelled_field_reports_the_whole_contract_without_echoing_values(self):
+        error = self.registry.arguments("shell_job", {"private_key": "private_value"})
+        self.assertIn("missing required argument(s): job", error)
+        self.assertIn("unexpected argument", error)
+        self.assertIn("Available parameters: job, stop", error)
+        self.assertNotIn("private", error)
+
+    def test_nested_input_correction_is_independent_of_schema_order(self):
+        from coderunner.agent.tools import Tool, ToolRegistry
+
+        for ordered in (True, False):
+            nested = {"additionalProperties": False, "required": ["count", "unit"],
+                      "properties": {"count": {"type": "integer"}, "unit": {"type": "string"},
+                                     "confirm": {"type": "boolean"}}}
+            if ordered:
+                nested = dict(reversed(list(nested.items())))
+            handler = AsyncMock()
+            tools = ToolRegistry(self.svc, [Tool("measure", "", {"properties": {"amount": nested}}, handler)])
+            result = tools.arguments("measure", {"amount": {"private_field": "private_value"}})
+            self.assertTrue(result.startswith("Error: missing required"))
+            self.assertIn("measure", result)
+            self.assertIn("$.amount", result)
+            self.assertIn("missing required argument(s): count, unit", result)
+            self.assertIn("unexpected argument", result)
+            self.assertIn("count (integer)", result)
+            self.assertIn("unit (string)", result)
+            self.assertNotIn("private", result)
+            handler.assert_not_awaited()
+
+    def test_nested_correction_does_not_copy_a_dynamic_map_key(self):
+        from coderunner.agent.tools import Tool, ToolRegistry
+
+        schema = {"additionalProperties": {"required": ["amount"], "properties": {"amount": {"type": "number"}}}}
+        tools = ToolRegistry(self.svc, [Tool("report", "", schema, AsyncMock())])
+        error = tools.arguments("report", {"private_name": {}})
+        self.assertIn("amount (number)", error)
+        self.assertNotIn("private", error)
+
+    async def test_repeated_invalid_group_gets_a_single_call_recovery_hint(self):
+        def group():
+            reply = tool_call("run_python", {"code": 3}, "bad")
+            reply["tool_calls"] += tool_call("run_python", {"code": "print(2)"}, "sibling")["tool_calls"]
+            return reply
+
+        model = Model(32768, [group(), group(), tool_call("run_python", {"code": "print(4)"}),
+                              {"content": "4", "tool_calls": []}])
+        await Agent(self.svc, model, self.registry).run(self.ctx, "Run the calculation")
+        shown = [m["content"] for m in model.steps()[2] if m["role"] == "tool"]
+        self.assertEqual(sum("one call at a time" in text for text in shown), 1)
+        self.assertIs(model.requests[2].get("parallel_tool_calls"), False)
+        self.assertNotIn("parallel_tool_calls", model.requests[3])
+        self.assertEqual(len(self.svc.sandbox.calls), 1)
 
     async def test_bad_routine_flag_never_reaches_policy(self):
         check = self.svc.policy.check = AsyncMock(return_value=False)
@@ -97,6 +151,27 @@ class ToolContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No calls ran", results["first"])
         self.assertIn("tool name", results["second"])
         self.assertFalse(self.svc.sandbox.calls)
+
+    async def test_malformed_action_lists_never_dispatch_a_valid_prefix(self):
+        first = tool_call("run_python", {"code": "print(444)"}, "first")["tool_calls"][0]
+        for calls in ([first, None], [first, {"id": "first", "function": "broken"}],
+                      [dict(first, id=["first"])], "invalid", first, 1):
+            with self.subTest(calls=calls):
+                retry = tool_call("run_python", {"code": "print(5)"}, "next")
+                model = Model(32768, [dict(content="", tool_calls=calls), retry, dict(content="5", tool_calls=[])])
+                self.svc.sandbox.calls.clear()
+                await Agent(self.svc, model, self.registry).run(RunContext("retry"), "Calculate two plus three.")
+                self.assertEqual(len(self.svc.sandbox.calls), 1)
+                self.assertNotIn("print(444)", str(model.steps()[1]))
+
+    async def test_focused_web_checks_malformed_first_action_before_address_correction(self):
+        for call in ({"id": "a"}, {"id": "b", "function": "broken"}):
+            with self.subTest(call=call):
+                model = Model(32768, [dict(content="", tool_calls=[call]), dict(content="Unable to open it.", tool_calls=[])])
+                agent = Agent(self.svc, model, self.registry, focused_web=True)
+                await agent.run(RunContext("lookup"), "Check https://example.org")
+                self.assertIn("tool name", str(model.steps()[1]))
+                self.assertFalse(self.svc.sandbox.calls)
 
     async def test_unfixable_arguments_stop_without_executing(self):
         bad = tool_call("run_python", {"code": 99})
