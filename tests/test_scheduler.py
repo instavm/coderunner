@@ -90,13 +90,36 @@ class ParseSpecTests(unittest.TestCase):
         self.assertEqual(parse_spec("daily 09:00,09:00", FRI), ny(2026, 10, 10, 9, 0))
 
     def test_canonical_spec(self):
-        self.assertEqual(canonical("Daily at 20:00,9:00 and 14:00"), "daily 09:00, 14:00, 20:00")
-        self.assertEqual(canonical("weekdays  9:00"), "weekdays 09:00")
-        self.assertEqual(canonical("Weekly Monday 17:00, 09:00"), "weekly mon 09:00, 17:00")
-        self.assertEqual(canonical("every  2h"), "every 2h")
-        self.assertEqual(canonical("daily 09:00, 14:00, 20:00"), "daily 09:00, 14:00, 20:00")
+        self.assertEqual(canonical("Daily at 20:00,9:00 and 14:00", FRI), "daily 09:00, 14:00, 20:00")
+        self.assertEqual(canonical("weekdays  9:00", FRI), "weekdays 09:00")
+        self.assertEqual(canonical("Weekly Monday 17:00, 09:00", FRI), "weekly mon 09:00, 17:00")
+        self.assertEqual(canonical("every  2h", FRI), "every 2h")
+        self.assertEqual(canonical("daily 09:00, 14:00, 20:00", FRI), "daily 09:00, 14:00, 20:00")
         with self.assertRaises(ValueError):
-            canonical("twice a day")
+            canonical("twice a day", FRI)
+
+    def test_a_repeating_spec_can_end(self):
+        """FRI is 10:00. The end is stored as a date and time, so a restart doesn't move it."""
+        for said, stored in (
+                ("every 10m for 1h", "every 10m until 2026-10-09 11:00"),
+                ("Every 10 minutes, for 1 hour", "every 10 minutes until 2026-10-09 11:00"),
+                ("every 1h until 22:00", "every 1h until 2026-10-09 22:00"),
+                ("every 1h until 09:00", "every 1h until 2026-10-10 09:00"),      # the next 9 o'clock
+                ("daily 8:00 until 2026-10-12", "daily 08:00 until 2026-10-12 23:59"),
+                ("Weekdays 9:00 and 17:00 for 5 days", "weekdays 09:00, 17:00 until 2026-10-14 10:00"),
+                ("weekly mon 09:00 until 2026-11-02T12:00", "weekly mon 09:00 until 2026-11-02 12:00")):
+            with self.subTest(said=said):
+                self.assertEqual(canonical(said, FRI), stored)
+                self.assertEqual(canonical(stored, FRI + timedelta(minutes=30)), stored)
+        # Set up at 10:00:45, the last of six runs is at 11:00:45: the stored minute must not cut it.
+        self.assertEqual(canonical("every 10m for 1h", FRI + timedelta(seconds=45)), "every 10m until 2026-10-09 11:01")
+        self.assertEqual(parse_spec("daily 08:00 until 2026-10-10", FRI), ny(2026, 10, 10, 8, 0))
+        self.assertIsNone(parse_spec("daily 08:00 until 2026-10-10", ny(2026, 10, 10, 8, 0)))
+        for bad in ("every 10m for", "every 10m for ever", "every 10m for 0m", "every 10m until", "every 10m until late",
+                    "every 10m until 25:00", "daily 08:00 until 2026-02-30", "in 10m for 1h", "at 2026-12-24 18:00 until 20:00",
+                    "for 1h", "until 22:00", "every 1m for 1h"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                canonical(bad, FRI)
 
     def test_invalid_time_lists(self):
         for spec in ("daily 09:00,", "daily ,09:00", "daily 09:00,,10:00", "daily 09:00 14:00", "daily 09:00,25:00",
@@ -147,6 +170,12 @@ class DstTests(unittest.TestCase):
         result = parse_spec("every 1h", now)
         self.assertEqual(result.timestamp() - now.timestamp(), 3600)
         self.assertEqual((result.hour, result.fold, result.utcoffset()), (1, 1, timedelta(hours=-5)))
+
+    def test_an_end_in_the_repeated_hour_is_the_second_one(self):
+        start = datetime.fromtimestamp(ny(2026, 11, 1, 0, 50).timestamp() + 30 * 60, NY)         # 01:20, first pass
+        stored = canonical("every 10m for 1h", start)
+        self.assertEqual(stored, "every 10m until 2026-11-01 01:20")
+        self.assertIsNotNone(parse_spec(stored, datetime.fromtimestamp(start.timestamp() + 50 * 60, NY)))
 
     def test_skipped_time_shifts_forward_on_spring_forward(self):
         result = parse_spec("daily 02:30", ny(2026, 3, 8, 0, 0))
@@ -235,6 +264,8 @@ class ManageTests(SchedulerTestCase):
             self.s.add("", "daily 08:00", "p", now=FRI)
         with self.assertRaises(ValueError):
             self.s.add("x", "daily 08:00", "  ", now=FRI)
+        with self.assertRaisesRegex(ValueError, "ends before its first run"):
+            self.s.add("x", "every 2h for 1h", "p", now=FRI)
         self.assertEqual(self.s.list(), [])
 
     def test_bad_timezone(self):
@@ -379,6 +410,30 @@ class TickTests(SchedulerTestCase):
             self.assertEqual((stored["enabled"], stored["next_run"], stored["last_status"]), (False, None, "ok"))
         self.assertEqual(await self.s.tick(FRI + timedelta(days=2)), 0)
         self.assertEqual(self.h.runs, ["rel", "abs"])
+
+    async def test_a_repeating_schedule_with_an_end_runs_up_to_it_and_is_then_off(self):
+        row = self.s.add("watch", "every 10m for 1h", "p", now=FRI)
+        daily = self.s.add("brief", "daily 08:00 until 2026-10-11", "p", now=FRI)
+        for minute in range(0, 181, 5):
+            await self.s.tick(FRI + timedelta(minutes=minute))
+        self.assertEqual(self.h.runs, ["watch"] * 6)
+        stored = self.s.get(row["id"])
+        self.assertEqual((stored["enabled"], stored["next_run"], stored["last_status"]), (False, None, "ok"))
+        with self.assertRaises(ValueError):
+            self.s.set_enabled(row["id"], True, now=FRI + timedelta(hours=3))
+        for day in range(10, 15):
+            await self.s.tick(ny(2026, 10, day, 8, 0))
+        self.assertEqual(self.h.runs, ["watch"] * 6 + ["brief"] * 2)
+        self.assertFalse(self.s.get(daily["id"])["enabled"])
+        again = self.s.update(row["id"], spec="every 1h", now=FRI + timedelta(days=6))      # a new spec has no old end
+        self.assertEqual((again["enabled"], again["spec"]), (True, "every 1h"))
+
+    async def test_missed_runs_of_a_schedule_that_has_ended_collapse_into_one(self):
+        row = self.s.add("watch", "every 10m for 1h", "p", now=FRI)
+        for hours in (9, 10):                                                               # off all day
+            await self.s.tick(FRI + timedelta(hours=hours))
+        self.assertEqual(self.h.runs, ["watch"])
+        self.assertFalse(self.s.get(row["id"])["enabled"])
 
     async def test_failed_one_shot_still_disabled(self):
         self.h.fail.add("once")
@@ -622,6 +677,11 @@ class RoutineToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lines(), [("created", "Deal hunt", "daily 09:00"),
                                         ("updated", "Deal hunt", "daily 09:00, 14:00, 20:00"),
                                         ("removed", "Deal hunt", "daily 09:00, 14:00, 20:00")])
+
+    async def test_a_watch_for_an_hour_ends(self):
+        made = await self.call("schedule_create", {"name": "Inbox", "spec": "every 10m for 1h", "prompt": "New mail?"},
+                               self.ctx())
+        self.assertRegex(made, r"^Created routine 1 'Inbox' \(every 10m until \d{4}-\d\d-\d\d \d\d:\d\d\); first run")
 
     async def test_after_untrusted_content_or_for_someone_else_the_owner_is_asked(self):
         args = {"name": "Deal hunt", "spec": "daily 09:00", "prompt": "Find deals"}

@@ -10,6 +10,9 @@ Specs are small and human-readable (case-insensitive):
     at 2026-12-24 18:00       once, at a local date and time
     in 2h                     once, after a delay
 
+A repeating one can end: "every 10m for 1h", "every 1h until 22:00", "daily 08:00 until 2026-12-30". It is stored
+with the date and time it ends, and after its last run it is off, as a one-shot is.
+
 Wall-clock times are resolved in the owner's timezone so they stay put across
 DST changes; with several times a day, the next run is the earliest one still
 to come. Intervals and delays are elapsed time. Runs are at-most-once: a
@@ -37,15 +40,20 @@ MIN_INTERVAL = 5 * 60
 MAX_DURATION = 3650 * 86400
 MAX_TIMES = 24              # times in one day's list
 USAGE = ("use one of: every 30m | daily 08:00 | daily 09:00,14:00,20:00 | weekdays 09:00 | weekly mon 09:00 | "
-         "at 2026-12-24 18:00 | in 2h")
+         "at 2026-12-24 18:00 | in 2h; a repeating one can end: every 10m for 1h | every 1h until 22:00 | "
+         "daily 08:00 until 2026-12-30")
 
 _UNITS = {"m": 60, "h": 3600, "d": 86400}
 _DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _CLOCK = re.compile(r"(?:at )?(\d{1,2}):(\d{2})")
-_DURATION = re.compile(r"(every|in) (\d{1,9}) ?(m|mins?|minutes?|h|hrs?|hours?|d|days?)")
+_LENGTH = r"(\d{1,9}) ?(m|mins?|minutes?|h|hrs?|hours?|d|days?)"
+_DURATION = re.compile(rf"(every|in) {_LENGTH}")
 _DAILY = re.compile(r"(daily|weekdays) (.+)")
 _WEEKLY = re.compile(r"weekly ([a-z]+) (.+)")
 _AT = re.compile(r"at (\d{4})-(\d{1,2})-(\d{1,2})[ t](\d{1,2}):(\d{2})")
+_ENDING = re.compile(r"(.+?),? (for|until) (.+)")
+_FOR = re.compile(_LENGTH)
+_UNTIL = re.compile(r"(?:(\d{4})-(\d{1,2})-(\d{1,2}))?(?:(?:^|[ t])(\d{1,2}):(\d{2}))?")
 
 
 def _clock(hour: str, minute: str) -> tuple[int, int]:
@@ -75,8 +83,43 @@ def _weekday(word: str) -> int:
     raise ValueError(f"unknown weekday {word!r}; use mon, tue, wed, thu, fri, sat or sun")
 
 
-def _parse(spec: str) -> tuple:
+def _split(spec: str) -> tuple[str, str, str]:
+    """The rule, and how it ends: 'every 10m for 1h' is ('every 10m', 'for', '1h'), 'every 10m' has no end."""
     text = " ".join(str(spec or "").lower().split())
+    m = _ENDING.fullmatch(text)
+    return (m[1], m[2], m[3]) if m else (text, "", "")
+
+
+def _ends(spec: str, now: datetime) -> datetime | None:
+    """When a repeating spec ends, in now's timezone; None if it has no end. A length counts from now, a time of
+    day is the next one, and a date without a time is that whole day."""
+    rule, word, end = _split(spec)
+    if not word:
+        return None
+    if rule.startswith(("in ", "at ")):
+        raise ValueError(f"{spec!r} runs once, so it cannot end later; {USAGE}")
+    if word == "for" and (m := _FOR.fullmatch(end)):
+        seconds = int(m[1]) * _UNITS[m[2][0]]
+        if not 0 < seconds <= MAX_DURATION:
+            raise ValueError(f"{spec!r} needs a length from 1m to 3650d")
+        # Up to the next whole minute, as it is stored: rounding down would lose the last run.
+        return datetime.fromtimestamp(-(-(now.timestamp() + seconds) // 60) * 60, now.tzinfo)
+    if word == "until" and (m := _UNTIL.fullmatch(end)):
+        clock = _clock(m[4], m[5]) if m[4] else (23, 59)
+        try:
+            day = datetime(int(m[1]), int(m[2]), int(m[3])) if m[1] else datetime(now.year, now.month, now.day)
+        except ValueError as exc:
+            raise ValueError(f"invalid date in {spec!r}: {exc}") from None
+        # fold=1 is the second of a repeated time: an hour's checks begun before the clocks go back are all made.
+        at = day.replace(hour=clock[0], minute=clock[1], tzinfo=now.tzinfo, fold=1)
+        if not m[1] and at.timestamp() <= now.timestamp():
+            at += timedelta(days=1)
+        return at
+    raise ValueError(f"unrecognised end in {spec!r}; {USAGE}")
+
+
+def _parse(spec: str) -> tuple:
+    text = _split(spec)[0]
     if m := _DURATION.fullmatch(text):
         seconds = int(m[2]) * _UNITS[m[3][0]]
         if m[1] == "every" and seconds < MIN_INTERVAL:
@@ -99,10 +142,16 @@ def _parse(spec: str) -> tuple:
 
 
 def parse_spec(spec: str, now: datetime) -> datetime | None:
-    """Next run strictly after now, in now's timezone; None for a one-shot in the past."""
+    """Next run strictly after now, in now's timezone; None for a one-shot in the past or a repeating one that
+    has ended."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
-    rule = _parse(spec)
+    rule, end = _parse(spec), _ends(spec, now)
+    upcoming = _upcoming(rule, now)
+    return None if upcoming and end and upcoming.timestamp() > end.timestamp() else upcoming
+
+
+def _upcoming(rule: tuple, now: datetime) -> datetime | None:
     tz, after = now.tzinfo, now.timestamp()
     # Compare epoch seconds, never aware datetimes: same-tz comparison ignores
     # fold, which would misorder the repeated hour when DST ends.
@@ -126,15 +175,22 @@ def parse_spec(spec: str, now: datetime) -> datetime | None:
     raise AssertionError("unreachable: every weekly rule matches within 8 days")
 
 
-def canonical(spec: str) -> str:
-    """The spec as stored and shown: 'Daily at 9:00,20:00 and 14:00' is 'daily 09:00, 14:00, 20:00'. Raises
-    ValueError for a spec that is not understood."""
-    rule = _parse(spec)
-    text = " ".join(str(spec or "").split())
-    if rule[0] not in ("daily", "weekdays", "weekly"):
-        return text
-    times = ", ".join(f"{hour:02d}:{minute:02d}" for hour, minute in rule[1])
-    return f"weekly {_DAYS[rule[2]][:3]} {times}" if rule[0] == "weekly" else f"{rule[0]} {times}"
+def canonical(spec: str, now: datetime) -> str:
+    """The spec as stored and shown: 'Daily at 9:00,20:00 and 14:00' is 'daily 09:00, 14:00, 20:00', and 'every 10m
+    for 1h' names the date and time it ends. Raises ValueError for a spec that is not understood."""
+    rule, end = _parse(spec), _ends(spec, now)
+    text = _split(spec)[0] if end else " ".join(str(spec or "").split())
+    if rule[0] in ("daily", "weekdays", "weekly"):
+        times = ", ".join(f"{hour:02d}:{minute:02d}" for hour, minute in rule[1])
+        text = f"weekly {_DAYS[rule[2]][:3]} {times}" if rule[0] == "weekly" else f"{rule[0]} {times}"
+    return f"{text} until {end:%Y-%m-%d %H:%M}" if end else text
+
+
+def first_run(spec: str, now: datetime) -> datetime:
+    """The first run of a spec set up now. Raises ValueError when there would be none."""
+    if upcoming := parse_spec(spec, now):
+        return upcoming
+    raise ValueError(f"{spec!r} ends before its first run" if _split(spec)[1] else f"{spec!r} is in the past")
 
 
 def is_one_shot(spec: str) -> bool:
@@ -191,18 +247,20 @@ class Scheduler:
             raise ValueError("now must be timezone-aware")
         return now.astimezone(self.tz)
 
+    def canonical(self, spec: str) -> str:
+        """The spec as it would be stored if set up now."""
+        return canonical(spec, self._now())
+
     def add(self, name: str, spec: str, prompt: str, channel: str = "", chat_id: str = "", *,
             on_change: bool = False, now: datetime | None = None) -> dict:
         name, prompt = (name or "").strip(), (prompt or "").strip()
-        spec = canonical(spec)
+        current = self._now(now)
+        spec = canonical(spec, current)
         if not name:
             raise ValueError("a schedule needs a name")
         if not prompt:
             raise ValueError("a schedule needs a prompt")
-        current = self._now(now)
-        next_run = parse_spec(spec, current)
-        if next_run is None:
-            raise ValueError(f"{spec!r} is in the past")
+        next_run = first_run(spec, current)
         cursor = self.store.execute(
             "INSERT INTO schedules(name, spec, prompt, channel, chat_id, next_run, last_status, enabled, "
             "on_change, created, run_key) "
@@ -242,10 +300,9 @@ class Scheduler:
         if on_change is not None:
             changes["on_change"] = 1 if on_change else 0
         if spec is not None:
-            spec = canonical(spec)
-            next_run = parse_spec(spec, self._now(now))
-            if next_run is None:
-                raise ValueError(f"{spec!r} is in the past")
+            current = self._now(now)
+            spec = canonical(spec, current)
+            next_run = first_run(spec, current)
             changes.update(spec=spec, next_run=next_run.timestamp(), enabled=1)
         if not changes:
             return row
@@ -332,19 +389,22 @@ class Scheduler:
             elif step:
                 # Keep the interval's phase; skip (don't replay) missed slots.
                 next_run = row["next_run"] + step * (int((now_ts - row["next_run"]) // step) + 1)
+                if (end := _ends(row["spec"], current)) and next_run > end.timestamp():
+                    next_run = None
             else:
-                next_run = parse_spec(row["spec"], current).timestamp()
+                upcoming = parse_spec(row["spec"], current)
+                next_run = upcoming.timestamp() if upcoming else None
         except ValueError as exc:
             self.store.execute("UPDATE schedules SET enabled = 0, last_status = ? WHERE id = ?", (f"error: {exc}", id))
             self.audit.write("schedule.invalid", id=id, spec=row["spec"], error=str(exc))
             return None
         claimed = self.store.execute(
             "UPDATE schedules SET next_run = ?, enabled = ? WHERE id = ? AND enabled = 1 AND next_run = ?",
-            (next_run, 0 if one_shot else 1, id, row["next_run"]),
+            (next_run, 0 if next_run is None else 1, id, row["next_run"]),
         ).rowcount
         if not claimed:
             return None
-        return {**row, "scheduled_for": row["next_run"], "next_run": next_run, "enabled": not one_shot}
+        return {**row, "scheduled_for": row["next_run"], "next_run": next_run, "enabled": next_run is not None}
 
     @staticmethod
     def _reply_digest(text: str) -> str:
