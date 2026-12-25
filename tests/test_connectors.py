@@ -80,7 +80,16 @@ class ArgvTests(unittest.IsolatedAsyncioTestCase):
                     {"start": "2026-01-01", "end": "2027-06-01"}):
             with self.assertRaises(ValueError):
                 await events.call(bad)
+        with self.assertRaises(ValueError):
+            await events.call({})                                       # no dates and nothing to look for
         self.assertEqual(len(runner.calls), 1)
+        await events.call({"query": "Dr Rao"})
+        start, end, _, query = runner.calls[-1][0][6:]
+        self.assertEqual(query, "Dr Rao")
+        self.assertEqual(datetime.fromtimestamp(int(start) / 1000).strftime("%H:%M"), "00:00")
+        self.assertAlmostEqual((int(end) - int(start)) / 86_400_000, 365, delta=0.1)
+        await events.call({"query": "dentist", "start": "2026-01-01"})
+        self.assertEqual(runner.calls[-1][0][6], str(int(datetime(2026, 1, 1).astimezone().timestamp() * 1000)))
 
     async def test_limits_and_flags(self):
         runner = FakeRunner({"messages": []})
@@ -325,6 +334,29 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual(set(indexed), {"series@100000", "series@300000"})
         self.assertEqual(indexed["series@300000"]["start"], 400000)
         self.assertEqual(indexed["series@300000"]["notes"], "Private")
+
+    def test_events_are_found_by_the_words_that_match_best(self):
+        fixture = """
+        function authorizedStore() { return {}; }
+        function occurrences() {
+          return [['Checkup with Dr. Rao', 400000], ['Hydration talk', 200000], ['Rao family dinner', 300000],
+                  ['Dr Ráo, results', 150000], ['Yoga', 100000]].map(([title, start]) => ({title, start, end: start + 60000,
+                  location: title === 'Yoga' ? 'Mill Street' : ''}));
+        }
+        """
+        script = fixture + macos.CALENDAR_EVENTS[macos.CALENDAR_EVENTS.index("function calendarRead("):]
+
+        def find(query):
+            return asyncio.run(macos.run_jxa(macos.PRELUDE + script, ["100000", "500000", "10", query], app="Test"))
+
+        self.assertEqual([e["title"] for e in find("dr rao")["events"]], ["Dr Ráo, results", "Checkup with Dr. Rao"])
+        self.assertEqual([e["title"] for e in find("yoga mill street")["events"]], ["Yoga"])
+        missing = find("dentist")
+        self.assertEqual((missing["total"], missing["events"]), (0, []))
+        self.assertEqual(missing["searched"]["from"], datetime.fromtimestamp(100).astimezone().isoformat())
+        everything = find("")
+        self.assertEqual(everything["total"], 5)
+        self.assertNotIn("searched", everything)
 
     def test_calendar_automation_reports_partial_coverage(self):
         fixture = """

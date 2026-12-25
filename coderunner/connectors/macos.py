@@ -125,6 +125,7 @@ function iso(d) {
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' +
     p(d.getMinutes()) + ':' + p(d.getSeconds()) + (off >= 0 ? '+' : '-') + p(Math.floor(a / 60)) + ':' + p(a % 60);
 }
+function plain(text) { return (text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
 function fatal(e) { return e && [-1743, -1744, -1712].indexOf(e.errorNumber) >= 0; }
 function one(collection, name, what) {
   const found = collection.whose({name: name})();
@@ -214,6 +215,13 @@ function calendarRead(argv, indexing) {
     }
   }
   if (indexing) return JSON.stringify(out);
+  // Only the events that match the most words: "Dr Rao" should not bring every title with "dr" in it.
+  const words = plain(argv[3]).split(/\s+/).filter(Boolean);
+  const score = event => { const text = plain(event.title + ' ' + event.location); return words.filter(w => text.includes(w)).length; };
+  if (words.length) {
+    const best = Math.max(Math.ceil(words.length / 2), ...out.map(score));
+    out = out.filter(event => score(event) === best);
+  }
   out.sort((a, b) => a.start - b.start);
   const events = out.slice(0, max);
   for (const event of events) {
@@ -222,6 +230,7 @@ function calendarRead(argv, indexing) {
   }
   // Put coverage before the list so a long agenda cannot hide it when clipped.
   const result = {total: out.length, skipped_calendars: skipped};
+  if (words.length) result.searched = {from: iso(start), until: iso(end)};
   if (!store) result.warning = 'Calendar Automation may miss recurring events. Availability is unconfirmed.';
   result.events = events;
   return JSON.stringify(result);
@@ -336,7 +345,6 @@ function run(argv) {
 # With search words the whole mailbox is looked through, not only its newest messages. Half of the words are enough:
 # "train ticket Pune" should find "Your e-ticket: Mumbai to Pune". Best match first, then newest.
 MAIL_RECENT = PRELUDE + r"""
-function plain(text) { return (text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
 function otherMailboxes(Mail, name) {
   const names = new Set();
   for (const account of Mail.accounts()) {
@@ -616,12 +624,19 @@ class ConnectorTool:
 
 
 def _calendar_events(args: dict) -> list[str]:
+    query = _text(args, "query").strip()
+    if query:       # "When do I see Dr Rao?" gives no dates: look a year ahead from today
+        args = dict(args)
+        if not args.get("start"):
+            args["start"] = datetime.now().strftime("%Y-%m-%d")
+        if not args.get("end"):
+            args["end"] = (parse_time(args["start"], "start") + timedelta(days=365)).isoformat()
     start, end = parse_time(args.get("start"), "start"), parse_time(args.get("end"), "end")
     if end <= start:
         raise ValueError("end must be after start")
     if end - start > timedelta(days=MAX_RANGE_DAYS):
         raise ValueError(f"the range can be at most {MAX_RANGE_DAYS} days")
-    return [_ms(start), _ms(end), str(_int(args, "max", 100, 1, 200))]
+    return [_ms(start), _ms(end), str(_int(args, "max", 100, 1, 200)), query]
 
 
 def _calendar_create(args: dict) -> list[str]:
@@ -777,8 +792,9 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
     return [
         tool("calendar_events", "calendar",
              "List Calendar events overlapping a time range. start/end are ISO 8601 (local time unless an offset "
-             "is given; end is exclusive). Check warnings, skipped calendars and total before reporting availability.",
-             _params({"start": STR, "end": STR, "max": INT}, ["start", "end"]), CALENDAR_EVENTS, _calendar_events,
+             "is given; end is exclusive). To find an event, give query, words from its title or place; without start "
+             "and end it looks a year ahead. Check warnings, skipped calendars and total before reporting availability.",
+             _params({"query": STR, "start": STR, "end": STR, "max": INT}), CALENDAR_EVENTS, _calendar_events,
              untrusted=True, timeout=CALENDAR_TIMEOUT),
         tool("calendar_create", "calendar",
              "Create a Calendar event. start/end are ISO 8601 local times.",
