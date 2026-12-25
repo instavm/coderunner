@@ -333,18 +333,37 @@ function run(argv) {
 }
 """
 
+# With search words the whole mailbox is looked through, not only its newest messages. Half of the words are enough:
+# "train ticket Pune" should find "Your e-ticket: Mumbai to Pune". Best match first, then newest.
 MAIL_RECENT = PRELUDE + r"""
+function plain(text) { return (text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+function otherMailboxes(Mail, name) {
+  const names = new Set();
+  for (const account of Mail.accounts()) {
+    try { account.mailboxes.name().forEach(n => names.add(n)); } catch (e) { if (fatal(e)) throw e; }
+  }
+  return [...names].filter(n => plain(n) !== plain(name)).slice(0, 30);
+}
 function run(argv) {
-  const [boxName, limitStr, unreadOnly] = argv;
+  const [boxName, limitStr, unreadOnly, query] = argv;
   const Mail = Application('Mail');
   const box = mailbox(Mail, boxName);
   const msgs = unreadOnly === '1' ? box.messages.whose({readStatus: false}) : box.messages;
-  const ids = msgs.id();
-  if (!ids.length) return JSON.stringify({messages: [], total: 0});
-  const dates = msgs.dateReceived(), subjects = msgs.subject(), senders = msgs.sender(), read = msgs.readStatus();
-  const order = ids.map((_, i) => i).sort((a, b) => (dates[b] || 0) - (dates[a] || 0)).slice(0, Number(limitStr));
-  return JSON.stringify({total: ids.length, messages: order.map(i => ({id: ids[i], subject: subjects[i] || '',
-    sender: senders[i] || '', date: iso(dates[i]), read: read[i]}))});
+  const ids = msgs.id(), words = plain(query).split(/\s+/).filter(Boolean);
+  let order = ids.map((_, i) => i), subjects = [], senders = [], dates = [], read = [];
+  if (ids.length) {
+    dates = msgs.dateReceived(); subjects = msgs.subject(); senders = msgs.sender(); read = msgs.readStatus();
+  }
+  const score = order.map(i => {
+    const text = words.length ? plain(subjects[i] + ' ' + senders[i]) : '';
+    return words.filter(word => text.includes(word)).length;
+  });
+  order = order.filter(i => score[i] >= Math.ceil(words.length / 2))
+    .sort((a, b) => score[b] - score[a] || (dates[b] || 0) - (dates[a] || 0));
+  const out = {total: order.length, messages: order.slice(0, Number(limitStr)).map(i => ({id: ids[i],
+    subject: subjects[i] || '', sender: senders[i] || '', date: iso(dates[i]), read: read[i]}))};
+  if (words.length && !order.length) out.other_mailboxes = otherMailboxes(Mail, boxName);
+  return JSON.stringify(out);
 }
 """
 
@@ -783,13 +802,15 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              _params({"title": STR, "body": STR}, ["title", "body"]), NOTES_CREATE, _notes_create, write=True,
              summary=_describe_notes_create),
         tool("mail_recent", "mail",
-             "List recent Mail messages (id, subject, sender, date, read). mailbox: inbox (default), sent, drafts, "
-             "junk, trash or a mailbox name. Codes and sign-in links are redacted.",
-             _params({"limit": INT, "mailbox": STR, "unread_only": BOOL}), MAIL_RECENT,
-             lambda a: [_text(a, "mailbox") or "inbox", str(_int(a, "limit", 20, 1, 50)), _flag(a, "unread_only")],
+             "List recent Mail messages (id, subject, sender, date, read), or find older ones: query looks for words "
+             "in the subject and sender of the whole mailbox. mailbox: inbox (default), sent, drafts, junk, trash or a "
+             "mailbox name. Codes and sign-in links are redacted.",
+             _params({"query": STR, "limit": INT, "mailbox": STR, "unread_only": BOOL}), MAIL_RECENT,
+             lambda a: [_text(a, "mailbox") or "inbox", str(_int(a, "limit", 20, 1, 50)), _flag(a, "unread_only"),
+                        _text(a, "query")],
              untrusted=True, post=_redact_recent),
-        tool("mail_read", "mail", "Read one Mail message by id (from mail_recent). Codes and sign-in links are "
-             "redacted.", _params({"id": INT, "mailbox": STR}, ["id"]), MAIL_READ,
+        tool("mail_read", "mail", "Read one Mail message by id (from mail_recent; give the same mailbox). Codes and "
+             "sign-in links are redacted.", _params({"id": INT, "mailbox": STR}, ["id"]), MAIL_READ,
              lambda a: [_message_id(a), _text(a, "mailbox") or "inbox"],
              untrusted=True, post=_redact_message),
         tool("mail_draft", "mail",
