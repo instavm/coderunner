@@ -16,6 +16,7 @@ _FIELD = re.compile(
     r"""(?P<name>(?<![A-Za-z0-9_])[A-Za-z_]*(?:time|date|created|updated|modified|sent|received|expir(?:es|y)|due|start|end"""
     r"""|_at|_on|_utc|ts)[A-Za-z_]*)(?P<close>\\?["'])?(?P<gap>\s{0,3}[=:]\s{0,3})(?P<quote>\\?["'])?"""
     r"""(?P<value>[1-4]\d{9}(?:\d{3})?(?:\.\d{1,9})?)(?![\d.]|\w)(?!\s*\()""", re.I)
+_WORD_END = re.compile(r"""[\s"'<>()\[\]{}]""")
 _NOT_TIME = re.compile(r"(?:id|ids|count|size|bytes|number|no|total|phone|code|zone)$", re.I)
 
 
@@ -27,6 +28,9 @@ def add(text: str) -> str:
         whole = m["value"].split(".")[0]
         seconds = int(whole) / (1000 if len(whole) == 13 else 1)
         if not left[0] or _NOT_TIME.search(m["name"]) or not 1e9 <= seconds < 4.2e9:
+            return m[0]
+        before = _WORD_END.split(m.string[max(0, m.start() - 2000):m.start()])[-1]
+        if "?" in before or "/" in before:      # part of a link, which must stay as it is
             return m[0]
         left[0] -= 1
         value = f"{m['value']} ({datetime.fromtimestamp(seconds).astimezone().strftime('%a %Y-%m-%d %H:%M %Z')})"

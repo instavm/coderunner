@@ -40,6 +40,14 @@ class ReadableTimesTests(unittest.TestCase):
                      "starting 1726692643", "date=9999999999", "https://x.example/?time=1726692643abc"):
             self.assertEqual(readable_times.add(text), text)
 
+    def test_links_are_left_alone(self):
+        for link in ("https://x.example/list?start=1726692643&page=2", "https://x.example/a?b=1&amp;end=1726692643",
+                     "/list?updated=1726692643", "https://x.example/date=1726692643/more", "[more](https://x.example/?ts=1726692643)"):
+            self.assertEqual(readable_times.add(f"See {link} now"), f"See {link} now")
+            self.assertEqual(json.loads(readable_times.add(json.dumps({"url": link})))["url"], link)
+        row = json.loads(readable_times.add(json.dumps({"url": "https://x.example/?a=1", "sent": 1726692643})))
+        self.assertIn("2024-09-18", row["sent"])
+
     def test_a_tool_result_carries_the_date_but_a_file_does_not(self):
         async def rows(args, ctx):
             return [{"subject": "Hello", "date": 1726692643}]
