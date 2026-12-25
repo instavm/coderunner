@@ -158,7 +158,7 @@ class CutPointTests(unittest.TestCase):
         kept = compaction.key_blocks(keys)
         self.assertLess(len(kept), len(blocks))
         self.assertIn("Juniper Hollow", keys["content"])
-        self.assertIn('"asset_id":46', keys["content"])
+        self.assertIn('[46,"Juniper Hollow","open"]', keys["content"])
         self.assertIn('"first_unseen_offset":10}', kept[0])
         self.assertIn('"first_unseen_offset":250}', kept[-1])
         self.assertLessEqual(len("\n\n".join(kept)), compaction.KEY_TOKENS * 16384 * compaction.CHARS_PER_TOKEN)
