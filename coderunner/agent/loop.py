@@ -496,6 +496,12 @@ INTERIM = ("[Reminder, not a new request] {why} Without calling any tools, write
 TIME_NUDGE = INTERIM.replace("{why}", "About {minutes} of the time for this task left.")
 STEPS_NUDGE = INTERIM.replace("{why}", "That is {steps} steps so far.")
 # Said after an interim answer, so the run goes on in the same conversation (appended, so nothing is read again).
+# An answer that leaves something out goes back once or twice while there is time. On the web another site may have it,
+# and in the sandbox another way may work. A calendar or mailbox that is unavailable has no second source.
+SANDBOX_WORK = frozenset({"run_shell", "run_python", "shell_job", "write_file", "edit_file"})
+KEEP_TRYING = ("[Not a new request] I shared that partial update with the owner. If another of your tools can still do "
+               "the missing part, use it now. Do not repeat a step that is unavailable or was refused, and do not do "
+               "something else in its place. Then write the whole final answer.")
 CARRY_ON = ("[Not a new request] Now carry on, with tools again, with only what is still missing. When you have it, "
             "write the whole answer again, complete on its own, not only what changed. If nothing is missing, reply "
             "with only the word DONE.")
@@ -2661,8 +2667,10 @@ class Agent:
                         continue
                     # Do not stop prematurely on a partial/incomplete answer while we still have budget & time:
                     # post the partial findings as a live interim update and push to pivot via alternative sources.
+                    on_web = any(name.startswith(("browser_", "web_", "site_check", "split_work"))
+                                 for name in monitor.tools_used)
                     premature_giveup = bool(
-                        not self.focused_web and auto_continues < 2
+                        (on_web or monitor.tools_used & SANDBOX_WORK) and not self.focused_web and auto_continues < 2
                         and "browser_search" in self.registry.tools and "web_read" in self.registry.tools
                         and acts >= 4 and not gap and not conflict and not waiting
                         and not ctx.wrap_now
@@ -2679,7 +2687,7 @@ class Agent:
                         ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Checking other sources"})
                         self.svc.audit.write("agent.auto_continue", conversation=ctx.conversation, step=step, attempt=auto_continues)
                         messages.append({"role": "assistant", "content": candidate})
-                        messages.append({"role": "user", "content": (
+                        messages.append({"role": "user", "content": KEEP_TRYING if not on_web else (
                             "[Not a new request] I shared that partial update with the owner. Do not stop yet while "
                             "parts are still missing: if the primary site is down, blocked, or in maintenance, use "
                             "browser_search or web_read to find an authoritative alternative source (e.g. an official "
