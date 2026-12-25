@@ -26,6 +26,7 @@ import httpx
 from ..browser.broker import KEYS, NO_CHANGE
 from ..browser.page import link_target
 from ..connectors.redact import mask_card_suffixes, redact_browser_links
+from . import readable_times
 from .driver import SEARCH
 from .research import observe
 from ..safety.policy import Action, asks_owner_to_type
@@ -414,6 +415,9 @@ class ToolRegistry:
             text = text[:limit] + f"\n…[truncated {len(text) - limit} characters]"
         if name == "file_read" and arguments.get("path") and not text.startswith("Error:"):
             observe(ctx, "File: " + arguments["path"], text)
+        if tool.untrusted and not name.startswith(("file", "browser_")):
+            # Files are read back word for word, and a page already shows its dates to people.
+            text = readable_times.add(text)
         if tool.untrusted or tool.sandbox_output:
             ctx.taint(content=tool.untrusted)
             text, score = await self.svc.guard.wrap(name, text)
