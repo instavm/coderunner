@@ -80,7 +80,7 @@ class SkillTests(unittest.IsolatedAsyncioTestCase):
         for name, handler in (("mail_draft", draft), ("mail_recent", recent)):
             self.agent.registry.tools[name] = Tool(name, name, {"type": "object"}, handler)
         scoped = self.agent._for_request("Write an email draft to Pat <pat@example.org> thanking them.")
-        self.assertEqual(set(scoped.registry.tools), {"mail_draft"})
+        self.assertEqual(set(scoped.registry.tools), {"mail_draft", "schedule_create"})
         ctx = RunContext("draft")
         messages = [{"role": "system", "content": scoped._system()}]
         for name in ("load_tools", "mail_recent"):

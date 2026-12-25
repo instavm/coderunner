@@ -98,6 +98,52 @@ class ScopeTests(unittest.TestCase):
                         "Draft an email to Alex."):
             self.assertNotEqual(skills.select(request, self.tools), "compose")
 
+    def test_a_short_tool_list_can_still_set_up_a_later_step(self):
+        from coderunner.agent import Agent, build_registry
+        from coderunner.connectors.macos import all_tools
+        from fakes import Svc
+        import shutil
+        from types import SimpleNamespace
+
+        svc = Svc()
+        self.addCleanup(shutil.rmtree, svc.tmp)
+        self.addCleanup(svc.store.close)
+        svc.browser = svc.files = svc.sandbox = svc.scheduler = SimpleNamespace()
+        svc.connectors = all_tools()
+        agent = Agent(svc, svc.llm, build_registry(svc))
+        for request, skill in (
+            ("Mute my Mac for the next 30 minutes.", "settings"),
+            ("Check my inbox now and check again in 15 minutes.", "mail"),
+            ("Draft an email to user@example.org that I'm late. If they are silent for an hour, draft a second one.",
+             "compose"),
+            ("Show my notes on houseplants, and once more at 6 pm.", "notes"),
+            ("Read /Data/log.txt now and again in an hour.", "reader"),
+            ("Read https://example.org/status now and tell me if it changes in the next hour.", "web"),
+        ):
+            scoped = agent._for_request(request)
+            self.assertEqual(scoped.skill, skill, request)
+            self.assertIn("schedule_create", scoped.registry.tools, request)
+            self.assertLess(len(scoped.registry.tools), len(agent.registry.tools), request)
+        # Writing and sums have no later step, and a missing scheduler is not made up.
+        for request in ("Write a short speech on curiosity.", "Calculate 7 times 15"):
+            self.assertNotIn("schedule_create", agent._for_request(request).registry.tools, request)
+        svc.scheduler = None
+        without = Agent(svc, svc.llm, build_registry(svc))._for_request("Mute my Mac for the next 30 minutes.")
+        self.assertEqual(set(without.registry.tools), {"settings_get", "settings_set", "load_tools"})
+
+    def test_a_scheduler_does_not_stand_in_for_a_missing_connection(self):
+        from coderunner.agent import Agent, build_registry
+        from fakes import Svc
+        import shutil
+        from types import SimpleNamespace
+
+        svc = Svc({"connectors": {"enabled": []}})
+        self.addCleanup(shutil.rmtree, svc.tmp)
+        self.addCleanup(svc.store.close)
+        svc.sandbox = svc.scheduler = SimpleNamespace()
+        agent = Agent(svc, svc.llm, build_registry(svc))._for_request("Check this computer's sound volume.")
+        self.assertEqual((agent.skill, set(agent.registry.tools)), ("unavailable", set()))
+
     def test_disabled_settings_cannot_fall_back_to_sandbox(self):
         from coderunner.agent import Agent, build_registry
         from fakes import Svc

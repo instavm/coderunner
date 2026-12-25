@@ -55,6 +55,13 @@ TOOLS = {
     "code": _COMMON | {"write_file", "edit_file", "run_shell", "shell_job", "check_file"},
     "web": _COMMON | {"show_items", "site_check", "web_read", "browser_search", "browser_batch"} | web_focus.TOOLS,
 }
+# These also get the scheduler. "Mute my Mac for 30 minutes" has a second step, and a model that sees no scheduler
+# tells the owner that it cannot do anything later.
+FOLLOW_UP = {"settings", "compose", "mail", "notes", "reminders", "reader", "web"}
+
+
+def tools_for(skill: str) -> set[str]:
+    return TOOLS[skill] | ({"schedule_create"} if skill in FOLLOW_UP else set())
 
 
 # Limit initial discovery to one device capability for a direct request.
