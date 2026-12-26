@@ -359,14 +359,38 @@ function run(argv) {
   if (ids.length) {
     dates = msgs.dateReceived(); subjects = msgs.subject(); senders = msgs.sender(); read = msgs.readStatus();
   }
+  const newest = (a, b) => (dates[b] || 0) - (dates[a] || 0);
+  const written = /(^|\/)(sent|drafts?|outbox)\b/i.test(boxName), to = {};   // also "Sent Items", "[Gmail]/Sent Mail"
+  const readTo = i => {                                   // one message at a time: Mail has no list of all recipients
+    to[i] = [];
+    try {
+      const people = msgs[i].toRecipients, names = people.name();
+      to[i] = people.address().map((address, n) => names[n] ? names[n] + ' <' + address + '>' : address);
+    } catch (e) {
+      if (fatal(e)) throw e;
+    }
+  };
+  if (written && words.length) {
+    const until = Date.now() + 12000;
+    for (const i of [...order].sort(newest).slice(0, 500)) { if (Date.now() > until) break; readTo(i); }
+  }
   const score = order.map(i => {
-    const text = words.length ? plain(subjects[i] + ' ' + senders[i]) : '';
+    const text = words.length ? plain([subjects[i], written ? (to[i] || []).join(' ') : senders[i]].join(' ')) : '';
     return words.filter(word => text.includes(word)).length;
   });
+  const checked = Object.keys(to).length;
   order = order.filter(i => score[i] >= Math.ceil(words.length / 2))
-    .sort((a, b) => score[b] - score[a] || (dates[b] || 0) - (dates[a] || 0));
-  const out = {total: order.length, messages: order.slice(0, Number(limitStr)).map(i => ({id: ids[i],
-    subject: subjects[i] || '', sender: senders[i] || '', date: iso(dates[i]), read: read[i]}))};
+    .sort((a, b) => score[b] - score[a] || newest(a, b));
+  const shown = order.slice(0, Number(limitStr));
+  if (written) shown.forEach(i => to[i] || readTo(i));
+  if (written && String(msgs.id()) !== String(ids)) {
+    throw new Error('The mailbox changed while it was read. Try again.');
+  }
+  const out = {total: order.length, messages: shown.map(i => ({id: ids[i], subject: subjects[i] || '',
+    ...(written ? {to: to[i]} : {sender: senders[i] || ''}), date: iso(dates[i]), read: read[i]}))};
+  if (written && words.length && checked < ids.length) {
+    out.recipients_searched = 'the newest ' + checked + ' of ' + ids.length;
+  }
   if (words.length && !order.length) out.other_mailboxes = otherMailboxes(Mail, boxName);
   return JSON.stringify(out);
 }
@@ -811,8 +835,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              summary=_describe_notes_create, done=lambda a: f"Created the note “{a['title']}”"),
         tool("mail_recent", "mail",
              "List recent Mail messages (id, subject, sender, date, read), or find older ones: query looks for words "
-             "in the subject and sender of the whole mailbox. mailbox: inbox (default), sent, drafts, junk, trash or a "
-             "mailbox name. Codes and sign-in links are redacted.",
+             "in the subject and sender of the whole mailbox, or in the subject and recipients of sent mail and drafts. "
+             "mailbox: inbox (default), sent, drafts, junk, trash or a mailbox name. Codes and sign-in links are redacted.",
              _params({"query": STR, "limit": INT, "mailbox": STR, "unread_only": BOOL}), MAIL_RECENT,
              lambda a: [_text(a, "mailbox") or "inbox", str(_int(a, "limit", 20, 1, 50)), _flag(a, "unread_only"),
                         _text(a, "query")],
