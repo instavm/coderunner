@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from coderunner.core.config import Config
 from coderunner.connectors import ConnectorError, all_tools, check, load_connectors, redact
@@ -344,7 +344,7 @@ class ScriptSyntaxTests(unittest.TestCase):
                   location: title === 'Yoga' ? 'Mill Street' : ''}));
         }
         """
-        script = fixture + macos.CALENDAR_EVENTS[macos.CALENDAR_EVENTS.index("function calendarRead("):]
+        script = fixture + macos.CALENDAR_EVENTS[macos.CALENDAR_EVENTS.index("function eventsBetween("):]
 
         def find(query):
             return asyncio.run(macos.run_jxa(macos.PRELUDE + script, ["100000", "500000", "10", query], app="Test"))
@@ -352,11 +352,49 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual([e["title"] for e in find("dr rao")["events"]], ["Dr Ráo, results", "Checkup with Dr. Rao"])
         self.assertEqual([e["title"] for e in find("yoga mill street")["events"]], ["Yoga"])
         missing = find("dentist")
-        self.assertEqual((missing["total"], missing["events"]), (0, []))
+        self.assertEqual((missing["total"], missing["events"], missing["later_events"]), (0, [], []))
         self.assertEqual(missing["searched"]["from"], datetime.fromtimestamp(100).astimezone().isoformat())
         everything = find("")
         self.assertEqual(everything["total"], 5)
         self.assertNotIn("searched", everything)
+        self.assertNotIn("later_events", everything)
+
+    def test_a_search_that_finds_nothing_in_the_range_looks_further_and_days_are_named(self):
+        fixture = """
+        function authorizedStore() { return {}; }
+        function occurrences(store, from, to) {
+          return [['Team call', 2], ['Dentist, cleaning', 40], ['Dentist', 400]].map(([title, day]) => {
+            const start = new Date(2027, 0, day, 8, 45).getTime();
+            return {title, start, end: start + 60000, location: ''};
+          }).filter(event => event.start < to && event.end > from);
+        }
+        """
+        script = fixture + macos.CALENDAR_EVENTS[macos.CALENDAR_EVENTS.index("function eventsBetween("):]
+        first = datetime(2027, 1, 1).astimezone()
+
+        def find(query, days):
+            span = [str(int((first + timedelta(days=n)).timestamp() * 1000)) for n in (0, days)]
+            return asyncio.run(macos.run_jxa(macos.PRELUDE + script, [*span, "10", query], app="Test"))
+
+        near = find("dentist", 14)
+        self.assertEqual((near["total"], near["events"]), (0, []))
+        self.assertEqual([(e["title"], e["weekday"], e["start"][:16]) for e in near["later_events"]],
+                         [("Dentist, cleaning", "Tuesday", "2027-02-09T08:45")])
+        self.assertEqual(near["searched"]["later_events_until"][:10], "2028-01-01")
+        self.assertEqual([e["title"] for e in find("dentist", 60)["events"]], ["Dentist, cleaning"])
+        self.assertNotIn("later_events", find("team", 14))
+
+    def test_reminders_name_the_weekday_they_are_due(self):
+        fixture = """
+        function madeUpReminders() {
+          const rs = {id: () => ['a', 'b'], name: () => ['Pay the rent', 'Someday'], completed: () => [false, false],
+            dueDate: () => [new Date(2027, 1, 1, 9, 0), null], body: () => ['', ''], priority: () => [0, 0]};
+          return {lists: () => [{name: () => 'Home', reminders: {whose: () => rs}}]};
+        }
+        """
+        script = macos.REMINDERS_LIST.replace("Application('Reminders')", "madeUpReminders()") + fixture
+        rows = asyncio.run(macos.run_jxa(script, ["", "0", "10"], app="Test"))["reminders"]
+        self.assertEqual([(r["title"], r["weekday"]) for r in rows], [("Pay the rent", "Monday"), ("Someday", None)])
 
     def test_calendar_automation_reports_partial_coverage(self):
         fixture = """
@@ -367,7 +405,7 @@ class ScriptSyntaxTests(unittest.TestCase):
         """
 
         def lookup(script):
-            script = fixture + script[script.index("function calendarRead("):]
+            script = fixture + script[script.index("function eventsBetween("):]
             return asyncio.run(macos.run_jxa(macos.PRELUDE + script, ["100000", "500000", "10"], app="Test"))
 
         result = lookup(macos.CALENDAR_EVENTS)
