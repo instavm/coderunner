@@ -266,6 +266,7 @@ class Tasks:
             elif kept["stopped"]:
                 found = (kept["state"] or {}).get("ctx") or {}
                 status, reply = "cancelled", stopped_reply(types.SimpleNamespace(found=found.get("found") or [],
+                                                                                 changes=found.get("changes") or [],
                                                                                  said=found.get("said") or [],
                                                                                  read=found.get("read") or []))
             else:

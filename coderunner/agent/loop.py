@@ -101,6 +101,7 @@ CUTS_ALLOWED = 2
 TOTAL_CUTS_ALLOWED = 2 * CUTS_ALLOWED
 STUCK_WRITING = ("I got stuck on this and stopped before doing anything more. Asking again, or for one part at a "
                  "time, usually works.")
+STUCK_AFTER = "I got stuck on this and stopped partway. Ask for only what is still missing."
 # Loops seen in real browser runs: the same failing call sent again and again (a dropdown option spelled the
 # same wrong way four times), and scrolling up and down a long results page hunting for prices that one
 # browser_find would have found (14 scrolls in one hotel search).
@@ -630,6 +631,8 @@ PLAIN_WORDS = frozenset("""a an and the for on in of to with by me my it is are 
 search sort sorted results result price prices low high order show get buy look check compare from at or""".split())
 STOPPED = "I stopped here. What I had found so far:"
 STOPPED_EMPTY = "Stopped before I found anything."
+STOPPED_AFTER = "I stopped here."
+CHANGE_LINES = 20
 
 
 def findings(ctx) -> list[str]:
@@ -664,16 +667,29 @@ def findings(ctx) -> list[str]:
     return lines + said + read
 
 
+def changes_made(ctx) -> str:
+    """What a task changed before it was cut short. The owner must know it before asking again."""
+    lines = list(getattr(ctx, "changes", None) or [])
+    if not lines:
+        return ""
+    more = len(lines) - CHANGE_LINES
+    shown = [f"- {line}" for line in lines[-CHANGE_LINES:]]
+    return "Already done:\n" + "\n".join(([f"- {more} earlier changes"] if more > 0 else []) + shown)
+
+
 def found_so_far(ctx) -> str:
     """For a task stopped early, put after the words that say why."""
-    lines = findings(ctx)
-    return ("\n\nWhat I had found so far:\n" + "\n".join(f"- {line}" for line in lines)) if lines else ""
+    done, lines = changes_made(ctx), findings(ctx)
+    return (f"\n\n{done}" if done else "") + (
+        ("\n\nWhat I had found so far:\n" + "\n".join(f"- {line}" for line in lines)) if lines else "")
 
 
 def stopped_reply(ctx) -> str:
     """The answer of a task stopped by the owner or at its time limit, made at once from what it had found (no
     model call: the model may be the very thing it was stopped waiting for)."""
     lines = findings(ctx) if ctx is not None else []
+    if changes_made(ctx):
+        return STOPPED_AFTER + found_so_far(ctx)
     return STOPPED + "\n" + "\n".join(f"- {line}" for line in lines) if lines else STOPPED_EMPTY
 
 
@@ -719,6 +735,7 @@ class RunContext:
     dispatched_writes: set[str] = field(default_factory=set)
     last_write: dict = field(default_factory=dict)      # by connector, to know what an undo undid; not kept on disk
     undone: dict = field(default_factory=dict)
+    changes: list[str] = field(default_factory=list)    # confirmed changes in this request, for an answer cut short
     denied_documents: set[str] = field(default_factory=set)
     found_files: list[str] = field(default_factory=list)
     # When a caller's time limit is up (time.monotonic()), 0 for none: before then it writes an interim answer and
@@ -1604,6 +1621,7 @@ class Agent:
         ctx.dispatched_writes.clear()  # The owner began another request.
         ctx.last_write.clear()
         ctx.undone.clear()
+        ctx.changes.clear()
         ctx.denied_documents.clear()  # The owner may have restored access for the next request.
         said = "\n\n".join(str(item.get("text") or "") for item in taken).strip()
         ctx.request = said
@@ -2375,7 +2393,7 @@ class Agent:
                                      times=cuts, streak=cut_streak)
                 if cut_streak > CUTS_ALLOWED or cuts > TOTAL_CUTS_ALLOWED:
                     ctx.incomplete = True
-                    final = STUCK_WRITING + found_so_far(ctx)
+                    final = (STUCK_AFTER if ctx.changes else STUCK_WRITING) + found_so_far(ctx)
                     break
                 # Never replay a truncated action or turn thinking on.
                 if reply.get("reasoning_used") is True:

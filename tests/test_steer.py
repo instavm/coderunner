@@ -119,6 +119,69 @@ class RedoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.do("send_text", text="On my way"), "blocked")
 
 
+class ChangesTests(unittest.IsolatedAsyncioTestCase):
+    """An answer cut short says what was changed, so the owner does not ask for it a second time."""
+
+    def tool(self, call, **extra):
+        from coderunner.agent.tools import connector_tools
+        spec = types.SimpleNamespace(**{**dict(name="rides__book_ride", connector="rides", write=True, untrusted=False,
+                                               description="Book", parameters={"properties": {}}, call=call), **extra})
+        svc = types.SimpleNamespace(connectors=[spec], policy=types.SimpleNamespace(check=mock.AsyncMock(return_value=True)))
+        return connector_tools(svc)[0].handler
+
+    async def test_every_early_stop_lists_the_changes(self):
+        from coderunner.agent.loop import found_so_far, stopped_reply
+        ctx = RunContext("app:ride")
+        await self.tool(mock.AsyncMock(return_value="Booked"), done=lambda a: f"Booked a ride to {a['to']}")({"to": "Museum"}, ctx)
+        self.assertEqual(stopped_reply(ctx), "I stopped here.\n\nAlready done:\n- Booked a ride to Museum")
+        ctx.found = ["The museum opens at 10."]
+        self.assertEqual(found_so_far(ctx), "\n\nAlready done:\n- Booked a ride to Museum"
+                                            "\n\nWhat I had found so far:\n- The museum opens at 10.")
+
+    async def test_reads_and_failed_changes_are_not_listed(self):
+        from coderunner.agent.loop import stopped_reply
+        ctx = RunContext("app:ride")
+        await self.tool(mock.AsyncMock(return_value="Error: no driver"))({"to": "Museum"}, ctx)
+        await self.tool(mock.AsyncMock(return_value="3 rides"), write=False)({}, ctx)
+        self.assertEqual(stopped_reply(ctx), "Stopped before I found anything.")
+
+    async def test_a_change_with_an_unknown_outcome_is_marked(self):
+        from coderunner.connectors.macos import ConnectorError, NoReply
+        for error in (TimeoutError("lost"), asyncio.CancelledError(), NoReply("Mail did not respond")):
+            ctx = RunContext("app:ride")
+            with self.assertRaises(type(error)):
+                await self.tool(mock.AsyncMock(side_effect=error))({"to": "Museum"}, ctx)
+            self.assertEqual(ctx.changes, ["Not confirmed, please check: Book ride (to: Museum)"])
+        ctx = RunContext("app:ride")
+        with self.assertRaises(ConnectorError):
+            await self.tool(mock.AsyncMock(side_effect=ConnectorError("Not authorized")))({"to": "Museum"}, ctx)
+        self.assertEqual(ctx.changes, [])
+
+    async def test_a_line_is_short_and_a_long_list_keeps_the_latest(self):
+        from coderunner.agent.loop import changes_made
+        from coderunner.agent.tools import change_line
+        self.assertEqual(len(change_line("notes_create", {"body": "word " * 200})), 160)
+        self.assertEqual(change_line("notes_create", {}, lambda a: a["title"]), "Notes create")     # the wording failed
+        lines = changes_made(types.SimpleNamespace(changes=[f"Sent email {n}" for n in range(25)])).split("\n")
+        self.assertEqual((lines[1], lines[2], lines[-1]), ("- 5 earlier changes", "- Sent email 5", "- Sent email 24"))
+
+    async def test_changes_survive_a_restart(self):
+        from coderunner.agent.journal import ctx_state, restore_ctx
+        ctx, later = RunContext("app:ride"), RunContext("app:ride")
+        ctx.changes.append("Booked a ride to Museum")
+        restore_ctx(later, json.loads(json.dumps(ctx_state(ctx))))
+        self.assertEqual(later.changes, ctx.changes)
+
+    def test_every_mac_change_has_a_line_of_its_own(self):
+        from coderunner.connectors.macos import all_tools
+        args = {"title": "Dentist", "start": "2026-01-04T10:00", "end": "2026-01-04T11:00", "body": "x", "to": "pat@example.org",
+                "subject": "Lunch", "setting": "volume", "value": 30, "number": "+14155550100", "name": "Pat"}
+        lines = {tool.name: tool.done(args) for tool in all_tools(None) if tool.write}
+        self.assertEqual(lines["mail_send"], "Sent an email to pat@example.org: “Lunch”")
+        self.assertEqual(lines["settings_set"], "Set this Mac's volume to 30")
+        self.assertTrue(lines["calendar_create"].startswith("Created the event “Dentist”, 2026-01-04T10:00 (Sun 04 Jan 2026"))
+
+
 class SkillTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.svc = Svc()
