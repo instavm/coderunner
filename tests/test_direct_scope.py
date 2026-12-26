@@ -28,6 +28,7 @@ class ScopeTests(unittest.TestCase):
             self.assertIn("approvals", prompt)
             self.assertIn("<untrusted>", prompt)
             self.assertIn("unfinished work", prompt)
+            self.assertIn("do the clear parts", prompt)
             self.assertEqual("/app/uploads/outputs" in prompt, "run_python" in tools)
             for phantom in ("browser_open", "run_shell", "memory_save", "load_tools", "plan_update"):
                 self.assertNotIn(phantom, prompt)
