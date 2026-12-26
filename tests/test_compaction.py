@@ -271,6 +271,19 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reasons, {"small_room"})
         self.assertTrue(all(paired(step) for step in model.steps()))
 
+    async def test_a_model_that_always_reasons_keeps_the_key_lines_at_once(self):
+        # Its summaries ran out of time or allowance every time, a minute each, before the same trim was made.
+        model = Model(16384, [opened(n) for n in range(30)])
+        model.steady_thinking = True
+        agent, svc = agent_for(model)
+        reply = await agent.run(RunContext(conversation="c-steady"), REQUEST)
+        self.assertEqual(reply, "K0 is the cheapest.")
+        self.assertEqual(model.summaries(), [])
+        events = compacted(svc)
+        self.assertEqual({e.get("fallback") for e in events}, {"always_reasons"})
+        self.assertTrue(all(e["after"] < e["before"] for e in events))
+        self.assertTrue(all(paired(step) for step in model.steps()))
+
     async def test_the_summary_is_carried_forward_and_refined(self):
         model = Model(16384, [opened(n) for n in range(30)])
         agent, svc = agent_for(model)

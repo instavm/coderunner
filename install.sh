@@ -1075,7 +1075,7 @@ setup_host_runtime() {
         "$python" -m venv "$venv_dir" \
             || { host_runtime_failed "could not create a virtualenv at $venv_dir" "Fix the error above. $again"; return 1; }
     fi
-    if ! "$venv_dir/bin/pip" install --quiet --upgrade "fastmcp==3.4.7" -e "${SCRIPT_DIR}[mcp]"; then
+    if ! "$venv_dir/bin/pip" install --quiet --upgrade "fastmcp==3.4.11" -e "${SCRIPT_DIR}[mcp]"; then
         # `coderunner sandbox reset` and the keeper run this with --no-assistant to create the VM again, offline too:
         # what they asked for is the sandbox, and the coderunner they run from is still there.
         if [ "$ASSISTANT" = "0" ] && [ -x "$venv_dir/bin/coderunner" ]; then

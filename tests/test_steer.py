@@ -68,6 +68,120 @@ class EffectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await tool.handler({"day": 2, "name": "visiting party"}, RunContext("app:hold")), "OK")
 
 
+class RedoTests(unittest.IsolatedAsyncioTestCase):
+    """An action the agent undid can be done again. Every other repeat stays blocked."""
+
+    def setUp(self):
+        from coderunner.agent.tools import connector_tools
+        self.results = {"book_ride": "Ride 58213 booked", "cancel_ride": "Cancelled", "send_text": "Sent"}
+        self.calls = []
+
+        def spec(name):
+            async def run(args):
+                self.calls.append(name)
+                return self.results[name]
+            return types.SimpleNamespace(name=name, connector="rides", write=True, untrusted=False, description=name,
+                                         parameters={"properties": {}}, call=run)
+        self.policy = types.SimpleNamespace(check=mock.AsyncMock(return_value=True))
+        svc = types.SimpleNamespace(connectors=[spec(name) for name in self.results], policy=self.policy)
+        self.tools = {tool.name: tool for tool in connector_tools(svc)}
+        self.ctx = RunContext("app:ride")
+
+    async def do(self, name, **args):
+        return "blocked" if "identical action" in await self.tools[name].handler(args, self.ctx) else "done"
+
+    async def test_an_undone_action_can_be_repeated_and_undone_again(self):
+        for name in ("book_ride", "cancel_ride", "book_ride", "cancel_ride"):
+            self.assertEqual(await self.do(name), "done", self.calls)
+        self.assertEqual(self.policy.check.await_count, 4)      # the owner is asked every time
+
+    async def test_an_undo_can_name_the_action_it_undid(self):
+        await self.do("book_ride", to="Museum")
+        await self.do("cancel_ride", ride="58213")
+        self.assertEqual(await self.do("book_ride", to="Museum"), "done")
+        self.assertEqual(await self.do("book_ride", to="Museum"), "blocked")
+
+    async def test_other_repeats_stay_blocked(self):
+        await self.do("book_ride", to="Museum")
+        self.assertEqual(await self.do("book_ride", to="Museum"), "blocked")
+        await self.do("cancel_ride", ride="99999")              # another ride
+        self.assertEqual(await self.do("book_ride", to="Museum"), "blocked")
+
+    async def test_an_undo_that_failed_or_came_after_something_else_frees_nothing(self):
+        self.results["cancel_ride"] = "Error: no such ride"
+        await self.do("book_ride")
+        await self.do("cancel_ride")
+        self.assertEqual(await self.do("book_ride"), "blocked")
+        self.results["cancel_ride"] = "Cancelled"
+        await self.do("send_text", text="On my way")
+        await self.do("cancel_ride", ride="58213")
+        self.assertEqual(await self.do("book_ride"), "blocked")
+        self.assertEqual(await self.do("send_text", text="On my way"), "blocked")
+
+
+class ChangesTests(unittest.IsolatedAsyncioTestCase):
+    """An answer cut short says what was changed, so the owner does not ask for it a second time."""
+
+    def tool(self, call, **extra):
+        from coderunner.agent.tools import connector_tools
+        spec = types.SimpleNamespace(**{**dict(name="rides__book_ride", connector="rides", write=True, untrusted=False,
+                                               description="Book", parameters={"properties": {}}, call=call), **extra})
+        svc = types.SimpleNamespace(connectors=[spec], policy=types.SimpleNamespace(check=mock.AsyncMock(return_value=True)))
+        return connector_tools(svc)[0].handler
+
+    async def test_every_early_stop_lists_the_changes(self):
+        from coderunner.agent.loop import found_so_far, stopped_reply
+        ctx = RunContext("app:ride")
+        await self.tool(mock.AsyncMock(return_value="Booked"), done=lambda a: f"Booked a ride to {a['to']}")({"to": "Museum"}, ctx)
+        self.assertEqual(stopped_reply(ctx), "I stopped here.\n\nAlready done:\n- Booked a ride to Museum")
+        ctx.found = ["The museum opens at 10."]
+        self.assertEqual(found_so_far(ctx), "\n\nAlready done:\n- Booked a ride to Museum"
+                                            "\n\nWhat I had found so far:\n- The museum opens at 10.")
+
+    async def test_reads_and_failed_changes_are_not_listed(self):
+        from coderunner.agent.loop import stopped_reply
+        ctx = RunContext("app:ride")
+        await self.tool(mock.AsyncMock(return_value="Error: no driver"))({"to": "Museum"}, ctx)
+        await self.tool(mock.AsyncMock(return_value="3 rides"), write=False)({}, ctx)
+        self.assertEqual(stopped_reply(ctx), "Stopped before I found anything.")
+
+    async def test_a_change_with_an_unknown_outcome_is_marked(self):
+        from coderunner.connectors.macos import ConnectorError, NoReply
+        for error in (TimeoutError("lost"), asyncio.CancelledError(), NoReply("Mail did not respond")):
+            ctx = RunContext("app:ride")
+            with self.assertRaises(type(error)):
+                await self.tool(mock.AsyncMock(side_effect=error))({"to": "Museum"}, ctx)
+            self.assertEqual(ctx.changes, ["Not confirmed, please check: Book ride (to: Museum)"])
+        ctx = RunContext("app:ride")
+        with self.assertRaises(ConnectorError):
+            await self.tool(mock.AsyncMock(side_effect=ConnectorError("Not authorized")))({"to": "Museum"}, ctx)
+        self.assertEqual(ctx.changes, [])
+
+    async def test_a_line_is_short_and_a_long_list_keeps_the_latest(self):
+        from coderunner.agent.loop import changes_made
+        from coderunner.agent.tools import change_line
+        self.assertEqual(len(change_line("notes_create", {"body": "word " * 200})), 160)
+        self.assertEqual(change_line("notes_create", {}, lambda a: a["title"]), "Notes create")     # the wording failed
+        lines = changes_made(types.SimpleNamespace(changes=[f"Sent email {n}" for n in range(25)])).split("\n")
+        self.assertEqual((lines[1], lines[2], lines[-1]), ("- 5 earlier changes", "- Sent email 5", "- Sent email 24"))
+
+    async def test_changes_survive_a_restart(self):
+        from coderunner.agent.journal import ctx_state, restore_ctx
+        ctx, later = RunContext("app:ride"), RunContext("app:ride")
+        ctx.changes.append("Booked a ride to Museum")
+        restore_ctx(later, json.loads(json.dumps(ctx_state(ctx))))
+        self.assertEqual(later.changes, ctx.changes)
+
+    def test_every_mac_change_has_a_line_of_its_own(self):
+        from coderunner.connectors.macos import all_tools
+        args = {"title": "Dentist", "start": "2026-01-04T10:00", "end": "2026-01-04T11:00", "body": "x", "to": "pat@example.org",
+                "subject": "Lunch", "setting": "volume", "value": 30, "number": "+14155550100", "name": "Pat"}
+        lines = {tool.name: tool.done(args) for tool in all_tools(None) if tool.write}
+        self.assertEqual(lines["mail_send"], "Sent an email to pat@example.org: “Lunch”")
+        self.assertEqual(lines["settings_set"], "Set this Mac's volume to 30")
+        self.assertTrue(lines["calendar_create"].startswith("Created the event “Dentist”, 2026-01-04T10:00 (Sun 04 Jan 2026"))
+
+
 class SkillTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.svc = Svc()
@@ -80,7 +194,7 @@ class SkillTests(unittest.IsolatedAsyncioTestCase):
         for name, handler in (("mail_draft", draft), ("mail_recent", recent)):
             self.agent.registry.tools[name] = Tool(name, name, {"type": "object"}, handler)
         scoped = self.agent._for_request("Write an email draft to Pat <pat@example.org> thanking them.")
-        self.assertEqual(set(scoped.registry.tools), {"mail_draft"})
+        self.assertEqual(set(scoped.registry.tools), {"mail_draft", "schedule_create"})
         ctx = RunContext("draft")
         messages = [{"role": "system", "content": scoped._system()}]
         for name in ("load_tools", "mail_recent"):

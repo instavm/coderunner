@@ -101,6 +101,7 @@ CUTS_ALLOWED = 2
 TOTAL_CUTS_ALLOWED = 2 * CUTS_ALLOWED
 STUCK_WRITING = ("I got stuck on this and stopped before doing anything more. Asking again, or for one part at a "
                  "time, usually works.")
+STUCK_AFTER = "I got stuck on this and stopped partway. Ask for only what is still missing."
 # Loops seen in real browser runs: the same failing call sent again and again (a dropdown option spelled the
 # same wrong way four times), and scrolling up and down a long results page hunting for prices that one
 # browser_find would have found (14 scrolls in one hotel search).
@@ -496,6 +497,12 @@ INTERIM = ("[Reminder, not a new request] {why} Without calling any tools, write
 TIME_NUDGE = INTERIM.replace("{why}", "About {minutes} of the time for this task left.")
 STEPS_NUDGE = INTERIM.replace("{why}", "That is {steps} steps so far.")
 # Said after an interim answer, so the run goes on in the same conversation (appended, so nothing is read again).
+# An answer that leaves something out goes back once or twice while there is time. On the web another site may have it,
+# and in the sandbox another way may work. A calendar or mailbox that is unavailable has no second source.
+SANDBOX_WORK = frozenset({"run_shell", "run_python", "shell_job", "write_file", "edit_file"})
+KEEP_TRYING = ("[Not a new request] I shared that partial update with the owner. If another of your tools can still do "
+               "the missing part, use it now. Do not repeat a step that is unavailable or was refused, and do not do "
+               "something else in its place. Then write the whole final answer.")
 CARRY_ON = ("[Not a new request] Now carry on, with tools again, with only what is still missing. When you have it, "
             "write the whole answer again, complete on its own, not only what changed. If nothing is missing, reply "
             "with only the word DONE.")
@@ -624,6 +631,8 @@ PLAIN_WORDS = frozenset("""a an and the for on in of to with by me my it is are 
 search sort sorted results result price prices low high order show get buy look check compare from at or""".split())
 STOPPED = "I stopped here. What I had found so far:"
 STOPPED_EMPTY = "Stopped before I found anything."
+STOPPED_AFTER = "I stopped here."
+CHANGE_LINES = 20
 
 
 def findings(ctx) -> list[str]:
@@ -658,16 +667,29 @@ def findings(ctx) -> list[str]:
     return lines + said + read
 
 
+def changes_made(ctx) -> str:
+    """What a task changed before it was cut short. The owner must know it before asking again."""
+    lines = list(getattr(ctx, "changes", None) or [])
+    if not lines:
+        return ""
+    more = len(lines) - CHANGE_LINES
+    shown = [f"- {line}" for line in lines[-CHANGE_LINES:]]
+    return "Already done:\n" + "\n".join(([f"- {more} earlier changes"] if more > 0 else []) + shown)
+
+
 def found_so_far(ctx) -> str:
     """For a task stopped early, put after the words that say why."""
-    lines = findings(ctx)
-    return ("\n\nWhat I had found so far:\n" + "\n".join(f"- {line}" for line in lines)) if lines else ""
+    done, lines = changes_made(ctx), findings(ctx)
+    return (f"\n\n{done}" if done else "") + (
+        ("\n\nWhat I had found so far:\n" + "\n".join(f"- {line}" for line in lines)) if lines else "")
 
 
 def stopped_reply(ctx) -> str:
     """The answer of a task stopped by the owner or at its time limit, made at once from what it had found (no
     model call: the model may be the very thing it was stopped waiting for)."""
     lines = findings(ctx) if ctx is not None else []
+    if changes_made(ctx):
+        return STOPPED_AFTER + found_so_far(ctx)
     return STOPPED + "\n" + "\n".join(f"- {line}" for line in lines) if lines else STOPPED_EMPTY
 
 
@@ -711,6 +733,9 @@ class RunContext:
     partial_lines: dict[str, dict[str, dict]] = field(default_factory=dict, repr=False)
     uncertain_sandbox_actions: set[str] = field(default_factory=set)
     dispatched_writes: set[str] = field(default_factory=set)
+    last_write: dict = field(default_factory=dict)      # by connector, to know what an undo undid; not kept on disk
+    undone: dict = field(default_factory=dict)
+    changes: list[str] = field(default_factory=list)    # confirmed changes in this request, for an answer cut short
     denied_documents: set[str] = field(default_factory=set)
     found_files: list[str] = field(default_factory=list)
     # When a caller's time limit is up (time.monotonic()), 0 for none: before then it writes an interim answer and
@@ -737,6 +762,7 @@ class RunContext:
     # The run's compactions (agent.compaction): how many summaries failed, so a model that cannot write one is not
     # asked again and again.
     compaction: dict = field(default_factory=dict)
+    steady: bool = False                     # every step carries one reasoning setting (core/llm.py, settle_thinking)
     loaded_tools: set[str] = field(default_factory=set)
     # Recent sources for this run only. Keep raw page text out of the restart journal.
     observations: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -894,7 +920,8 @@ class Agent:
         agent = Agent(self.svc, self.llm, self.registry, self.history_turns)
         agent.skill = skill
         agent.warm_tokens = getattr(self, "warm_tokens", 0)
-        scoped = [t for k, t in self.registry.tools.items() if k in skills.TOOLS[skill]]
+        names = skills.tools_for(skill)
+        scoped = [t for k, t in self.registry.tools.items() if k in names]
         # A single supplied path needs no search. Offer discovery if the
         # direct operation fails, keeping the caller's permission boundary.
         if skill == "processing":
@@ -1264,7 +1291,8 @@ class Agent:
         summarized = [m for m in messages[head:cut or head] if not compaction.is_summary(m)]
         text, why, usage = "", "", {}
         fast = getattr(self.llm, "remote", False) and getattr(self.llm, "provider", "") != "openai"
-        skip_summary = (ctx.compaction.get("fails", 0) >= compaction.SUMMARY_FAILS
+        always_reasons = ctx.steady and not fast
+        skip_summary = (always_reasons or ctx.compaction.get("fails", 0) >= compaction.SUMMARY_FAILS
                         or ctx.compaction.get("summary_budget_exhausted"))
         # A summary can take most of a minute or spend its allowance reasoning
         # even in direct mode. Try key lines on a copy. If that leaves little
@@ -1312,6 +1340,10 @@ class Agent:
                               **({"results": done["results"]} if done else {}))
                 self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
                 return done
+        elif always_reasons:
+            # A model that reasons on every reply does not fit a summary in its allowance. Inkling's took 31-57 s
+            # at three times the allowance and half were still cut, so the key lines are kept at once instead.
+            why = "always_reasons"
         elif skip_summary:
             why = "summaries_failed_before"
         else:
@@ -1324,7 +1356,7 @@ class Agent:
             done = self._fallback(messages, known, context, room, words, size, bool(force))
             record.update(fallback=why, after=done["after"] if done else size, seconds=round(time.monotonic() - started, 1),
                           **({"results": done["results"]} if done else {}))
-            if done or why not in ("nothing_to_summarize", "summaries_failed_before", "small_room"):
+            if done or why not in ("nothing_to_summarize", "summaries_failed_before", "small_room", "always_reasons"):
                 self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
             return done
         tail = messages[cut:]
@@ -1587,6 +1619,9 @@ class Agent:
         self._remember_turn(ctx, self._asked(ctx, text), answer)
         ctx.heard = []
         ctx.dispatched_writes.clear()  # The owner began another request.
+        ctx.last_write.clear()
+        ctx.undone.clear()
+        ctx.changes.clear()
         ctx.denied_documents.clear()  # The owner may have restored access for the next request.
         said = "\n\n".join(str(item.get("text") or "") for item in taken).strip()
         ctx.request = said
@@ -1748,6 +1783,13 @@ class Agent:
         model may take once it has the turn (a summary's), past which asyncio.TimeoutError is raised."""
         def timed(call):
             return asyncio.wait_for(call, timeout) if timeout else call
+        if think is False and ctx.steady and isinstance(self.llm, LLM):
+            # Reasoning is limited, not switched off: on this template the switch changes the start of the prompt,
+            # and a 256-token check-in read 45,000 tokens again first. Twice the limit, as for the task's steps:
+            # its thinking counts against it.
+            extra["_same_prompt"] = True
+            if capped.get("max_tokens"):
+                capped = {**capped, "max_tokens": 2 * capped["max_tokens"]}
         # Wait until the next model turn so a batch cannot guess the destination
         # before seeing the actual name chosen by files_copy.
         if self._pending_input and (ctx.workspace_summary or
@@ -1887,6 +1929,7 @@ class Agent:
             # The one setting every step of the task is sent with (agent.steady_effort, e.g. "low"): the prompt
             # stays the same from step to step, with less long thinking than the model's own default.
             self.llm.think_kwargs = {"reasoning_effort": steady_effort}
+        ctx.steady = steady and thinking != "off"
         final = ""
         answered = False                            # the model wrote its answer itself, not asked to at a limit
         nudged = False
@@ -2350,7 +2393,7 @@ class Agent:
                                      times=cuts, streak=cut_streak)
                 if cut_streak > CUTS_ALLOWED or cuts > TOTAL_CUTS_ALLOWED:
                     ctx.incomplete = True
-                    final = STUCK_WRITING + found_so_far(ctx)
+                    final = (STUCK_AFTER if ctx.changes else STUCK_WRITING) + found_so_far(ctx)
                     break
                 # Never replay a truncated action or turn thinking on.
                 if reply.get("reasoning_used") is True:
@@ -2661,8 +2704,10 @@ class Agent:
                         continue
                     # Do not stop prematurely on a partial/incomplete answer while we still have budget & time:
                     # post the partial findings as a live interim update and push to pivot via alternative sources.
+                    on_web = any(name.startswith(("browser_", "web_", "site_check", "split_work"))
+                                 for name in monitor.tools_used)
                     premature_giveup = bool(
-                        not self.focused_web and auto_continues < 2
+                        (on_web or monitor.tools_used & SANDBOX_WORK) and not self.focused_web and auto_continues < 2
                         and "browser_search" in self.registry.tools and "web_read" in self.registry.tools
                         and acts >= 4 and not gap and not conflict and not waiting
                         and not ctx.wrap_now
@@ -2679,7 +2724,7 @@ class Agent:
                         ctx.emit({"type": "activity", "event": "agent.pivot", "reason": "Checking other sources"})
                         self.svc.audit.write("agent.auto_continue", conversation=ctx.conversation, step=step, attempt=auto_continues)
                         messages.append({"role": "assistant", "content": candidate})
-                        messages.append({"role": "user", "content": (
+                        messages.append({"role": "user", "content": KEEP_TRYING if not on_web else (
                             "[Not a new request] I shared that partial update with the owner. Do not stop yet while "
                             "parts are still missing: if the primary site is down, blocked, or in maintenance, use "
                             "browser_search or web_read to find an authoritative alternative source (e.g. an official "

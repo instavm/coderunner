@@ -396,15 +396,22 @@ class LLM:
     async def _chat(self, messages: list[dict], tools: list[dict] | None = None,
                     tool_choice: str | dict | None = None, think: bool | None = None, **options: Any) -> dict:
         compacting = options.pop("_compacting", False)
+        # A direct reply inside a task whose steps all carry one reasoning setting (steady_thinking).
+        same_prompt = options.pop("_same_prompt", False)
         payload: dict[str, Any] = {"model": self.model, "messages": messages, "stream": False, **options}
         quiet = think is False and not self._always_thinks
         if quiet:
-            # Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
-            payload.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+            if not same_prompt:
+                # Ollama reads reasoning_effort, llama.cpp reads chat_template_kwargs.
+                payload.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+            elif self.think_kwargs:
+                payload["chat_template_kwargs"] = dict(self.think_kwargs)
             # Some local templates emit reasoning even at zero effort. Reserve
             # space for the actual answer or action within the existing cap.
             limit = payload.get("max_tokens")
-            if self._budget_direct and not self.hosted and type(limit) is int and limit >= 128:
+            # A kept setting is known to reason, so its limit does not wait for a first reply to show it.
+            budget = self._budget_direct or (same_prompt and self._budget_direct is None)
+            if budget and not self.hosted and type(limit) is int and limit >= 128:
                 # A larger retry should buy space for the answer or action batch,
                 # not spend the entire increase on reasoning in direct mode.
                 allowance = min(2048, limit - min(512, limit // 2))

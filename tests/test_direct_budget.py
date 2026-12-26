@@ -50,6 +50,31 @@ class DirectBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r["max_tokens"] == compaction.SUMMARY_TOKENS for r in self.requests))
         self.assertTrue(all("_compacting" not in r for r in self.requests))
 
+    async def test_a_task_that_keeps_one_reasoning_setting_keeps_it_for_its_direct_answers(self):
+        # Changing the setting changes the start of the prompt, so the whole conversation was read again.
+        from coderunner.agent import Agent, RunContext, build_registry
+        from fakes import Svc
+
+        svc = Svc()
+        self.addCleanup(svc.store.close)
+        agent = Agent(svc, self.client, build_registry(svc))
+        self.client.think_kwargs = {"reasoning_effort": "low"}
+        ctx = RunContext("steady")
+        ctx.steady = True
+        await agent._turn(ctx, [], None, {"max_tokens": 4096})
+        await agent._turn(ctx, [], False, {"max_tokens": 256}, tool_choice="none")
+        step, answer = self.requests
+        for key in ("reasoning_effort", "chat_template_kwargs", "tools"):
+            self.assertEqual(answer.get(key), step.get(key))
+        # Its thinking is limited from the first such request and leaves the whole allowance for the answer.
+        self.assertEqual((answer["max_tokens"], answer["reasoning_budget_tokens"]), (512, 256))
+        self.assertNotIn("reasoning_budget_tokens", step)
+        self.assertNotIn("_same_prompt", answer)
+        # A task that can switch the setting without cost still turns reasoning off.
+        ctx.steady = False
+        await agent._turn(ctx, [], False, {"max_tokens": 256}, tool_choice="none")
+        self.assertEqual((self.requests[-1]["reasoning_effort"], self.requests[-1]["max_tokens"]), ("none", 256))
+
     async def test_only_direct_calls_after_evidence_receive_a_reserve(self):
         for direct, limit in ((False, 2048), (False, 700), (None, 2048), (True, 4096), (False, 16), (False, 2048)):
             await self.client.chat([], think=direct, max_tokens=limit, id_slot=1)

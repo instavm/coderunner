@@ -53,6 +53,11 @@ class ConnectorError(Exception):
     pass
 
 
+class NoReply(ConnectorError):
+    """The app never answered: a change that was asked for may have gone through."""
+    unconfirmed = True
+
+
 # ---- running scripts -----------------------------------------------------
 
 async def run_process(argv: list[str], timeout: float) -> tuple[int, str, str]:
@@ -86,8 +91,8 @@ def map_error(stderr: str, app: str) -> ConnectorError:
         return ConnectorError(f"Not authorized: allow CodeRunner's process to control {app} under System Settings → "
                               "Privacy & Security → Automation (Calendar/Reminders/Notes/Mail/Contacts).")
     if code == -1712:
-        return ConnectorError(f"{app} did not respond in time (Apple event timed out). Try again, or ask for less "
-                              "data at once.")
+        return NoReply(f"{app} did not respond in time (Apple event timed out). Try again, or ask for less "
+                       "data at once.")
     if code == -1728:
         return ConnectorError(f"Not found in {app}: {message}")
     return ConnectorError(f"{app}: {message or 'unknown error'}")
@@ -98,8 +103,8 @@ async def run_jxa(script: str, args: list[str], *, app: str, timeout: float = DE
     try:
         code, out, err = await (runner or run_process)(osascript_argv(script, args), timeout)
     except asyncio.TimeoutError:
-        raise ConnectorError(f"{app} did not respond within {timeout:.0f} seconds. Try again, or ask for less "
-                             "data at once.") from None
+        raise NoReply(f"{app} did not respond within {timeout:.0f} seconds. Try again, or ask for less "
+                      "data at once.") from None
     except FileNotFoundError:
         raise ConnectorError("osascript is not available; connectors need macOS.") from None
     except OSError as exc:
@@ -612,6 +617,7 @@ class ConnectorTool:
     timeout: float = DEFAULT_TIMEOUT
     post: Callable[[Any], Any] | None = None
     summary: Callable[[dict], str] | None = None
+    done: Callable[[dict], str] | None = None           # the change in one line once made, for an answer cut short
     runner: Runner | None = field(default=None, repr=False)
     action: str = ""            # the policy kind when it is not connector.read or connector.write
     send: bool = False          # offered only where connectors.send lists its connector
@@ -810,7 +816,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              "Create a Calendar event. start/end are ISO 8601 local times.",
              _params({"title": STR, "start": STR, "end": STR, "calendar": STR, "notes": STR, "location": STR},
                      ["title", "start", "end"]), CALENDAR_CREATE, _calendar_create, write=True,
-             timeout=CALENDAR_TIMEOUT, summary=_describe_calendar_create),
+             timeout=CALENDAR_TIMEOUT, summary=_describe_calendar_create,
+             done=lambda a: f"Created the event “{a['title']}”, {_when(a['start'])}"),
         tool("reminders_list", "reminders", "List reminders, optionally from one list. Incomplete only by default.",
              _params({"list": STR, "include_completed": BOOL}), REMINDERS_LIST,
              # Shared lists can contain items written by other people.
@@ -818,7 +825,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
         tool("reminders_create", "reminders",
              "Create a reminder. due is an optional ISO 8601 local time.",
              _params({"title": STR, "due": STR, "notes": STR, "list": STR}, ["title"]), REMINDERS_CREATE, _reminders_create,
-             write=True, summary=_describe_reminders_create),
+             write=True, summary=_describe_reminders_create,
+             done=lambda a: f"Created the reminder “{a['title']}”"),
         tool("notes_search", "notes", "Search Notes by title or text. Returns id, name and a snippet.",
              _params({"query": STR, "limit": INT}, ["query"]), NOTES_SEARCH,
              lambda a: [_text(a, "query", True), str(_int(a, "limit", 10, 1, 50))], untrusted=True),
@@ -826,7 +834,7 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              _params({"id": STR}, ["id"]), NOTES_READ, lambda a: [_text(a, "id", True)], untrusted=True),
         tool("notes_create", "notes", "Create a note from a title and plain-text body.",
              _params({"title": STR, "body": STR}, ["title", "body"]), NOTES_CREATE, _notes_create, write=True,
-             summary=_describe_notes_create),
+             summary=_describe_notes_create, done=lambda a: f"Created the note “{a['title']}”"),
         tool("mail_recent", "mail",
              "List recent Mail messages (id, subject, sender, date, read), or find older ones: query looks for words "
              "in the subject and sender of the whole mailbox. mailbox: inbox (default), sent, drafts, junk, trash or a "
@@ -843,7 +851,8 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              "Save an unsent draft in Mail for the owner to review. Never sends. "
              "to/cc are comma-separated plain email addresses.",
              _params({"to": STR, "subject": STR, "body": STR, "cc": STR}, ["to", "subject", "body"]), MAIL_DRAFT,
-             _mail_draft, write=True, summary=_describe_mail_draft),
+             _mail_draft, write=True, summary=_describe_mail_draft,
+             done=lambda a: f"Saved a draft to {_show(a['to'])}: “{a['subject']}”"),
         tool("contacts_find", "contacts", "Find contacts by name. Returns names, phone numbers and emails.",
              _params({"name": STR}, ["name"]), CONTACTS_FIND, lambda a: [_text(a, "name", True), "25"],
              untrusted=True, post=_contacts),
@@ -853,6 +862,7 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              "plain email addresses.",
              _params({"to": STR, "subject": STR, "body": STR, "cc": STR}, ["to", "subject", "body"]), MAIL_SEND,
              _mail_draft, write=True, summary=_describe_mail_send, action="connector.send", send=True,
+             done=lambda a: f"Sent an email to {_show(a['to'])}: “{a['subject']}”",
              target=lambda a: "mail:" + ",".join(_addresses(a, "to", True) + _addresses(a, "cc")),
              who=lambda a: _addresses(a, "to", True) + _addresses(a, "cc")),
         tool("settings_get", "settings", "Read this Mac's appearance (dark or light), sound volume and mute.",
@@ -863,12 +873,14 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              _params({"setting": {"type": "string", "enum": list(SETTINGS)},
                       "value": {"type": ["string", "integer", "boolean"]}}, ["setting", "value"]),
              SETTINGS_SET, _setting, write=True, summary=_describe_setting, action="system.setting",
+             done=lambda a: f"Set this Mac's {a['setting']} to {str(a['value']).lower()}",
              target=lambda a: _setting(a)[0]),
         tool("phone_call", "phone",
              "Dial a phone number for the owner from this Mac (FaceTime, through their iPhone). The owner approves, "
              "confirms in FaceTime and speaks; you cannot talk on the call. name is who it is, for the approval.",
              _params({"number": STR, "name": STR}, ["number"]), PHONE_CALL, _number, write=True,
-             summary=_describe_call, action="phone.call", target=lambda a: _number(a)[0], who=_number),
+             summary=_describe_call, action="phone.call",
+             done=lambda a: f"Started a call to {a.get('name') or a['number']}", target=lambda a: _number(a)[0], who=_number),
     ]
 
 

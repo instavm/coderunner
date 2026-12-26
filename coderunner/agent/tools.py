@@ -26,6 +26,7 @@ import httpx
 from ..browser.broker import KEYS, NO_CHANGE
 from ..browser.page import link_target
 from ..connectors.redact import mask_card_suffixes, redact_browser_links
+from . import readable_times
 from .driver import SEARCH
 from .research import observe
 from ..safety.policy import Action, asks_owner_to_type
@@ -414,6 +415,9 @@ class ToolRegistry:
             text = text[:limit] + f"\n…[truncated {len(text) - limit} characters]"
         if name == "file_read" and arguments.get("path") and not text.startswith("Error:"):
             observe(ctx, "File: " + arguments["path"], text)
+        if tool.untrusted and not name.startswith(("file", "browser_")):
+            # Files are read back word for word, and a page already shows its dates to people.
+            text = readable_times.add(text)
         if tool.untrusted or tool.sandbox_output:
             ctx.taint(content=tool.untrusted)
             text, score = await self.svc.guard.wrap(name, text)
@@ -451,6 +455,41 @@ def reserve_write(ctx, name, arguments):
         return ""
     ctx.dispatched_writes.add(identity)
     return identity
+
+
+CHANGE_CHARS = 160
+_UNDO = re.compile(r"(?:^|_)(?:cancel|delete|remove|undo|revoke|unsave|unsend)(?:_|$)", re.I)
+
+
+def change_line(name: str, arguments: dict, done=None) -> str:
+    """One line for the owner on a change that was made."""
+    try:
+        line = done(arguments) if done else ""
+    except Exception:           # the change is made: a line that cannot be worded must not hide it
+        line = ""
+    if not line:
+        words = name.split("__")[-1].replace("_", " ").strip()
+        values = ", ".join(f"{key}: {value}" for key, value in arguments.items() if value not in (None, "", [], {}))
+        line = words[:1].upper() + words[1:] + (f" ({values})" if values else "")
+    line = " ".join(line.split())
+    return line if len(line) <= CHANGE_CHARS else line[:CHANGE_CHARS - 1].rstrip() + "…"
+
+
+def note_write(ctx, group, name, arguments, result, identity, done=None):
+    """After a confirmed write. One that undoes the write before it in the same app frees that write to be done again.
+    It must name something that write used or returned, or take no arguments: anything else keeps the guard."""
+    if str(result).startswith("Error"):
+        return
+    ctx.changes.append(change_line(name, arguments, done))
+    before = ctx.last_write.get(group)
+    if before and _UNDO.search(name) and not _UNDO.search(before[1]):
+        values = [str(v) for v in arguments.values() if v not in (None, "", True, False)]
+        if not values or any(len(v) >= 4 and v in before[2] for v in values):
+            ctx.dispatched_writes.discard(before[0])
+            ctx.undone[before[0]] = identity
+    elif identity in ctx.undone:                # done again: it can be undone again
+        ctx.dispatched_writes.discard(ctx.undone.pop(identity))
+    ctx.last_write[group] = (identity, name, f"{json.dumps(arguments, ensure_ascii=False)} {result}")
 
 
 REPEATED_WRITE = ("Error: identical action already attempted in this request. I did not repeat it. "
@@ -1414,7 +1453,6 @@ def schedule_tools(svc) -> list[Tool]:
     """Routines: tasks that run later or repeatedly, their results posted in the conversation they were made in.
     The owner asking in their own conversation needs no approval; a routine set up or changed after reading
     untrusted content, or for someone else, does (safety.policy), and its runs stay untrusted."""
-    from .scheduler import canonical
 
     def here(row: dict, ctx) -> bool:
         return row["channel"] == (ctx.channel or "") and row["chat_id"] == str(ctx.chat_id or "")
@@ -1448,7 +1486,7 @@ def schedule_tools(svc) -> list[Tool]:
         if str(ctx.origin).startswith("schedule:"):
             # A run of a routine never makes another routine: it would only repeat the one it is a run of.
             return "Error: this is a run of a routine that is already set up. Do its task now and answer."
-        spec = canonical(args["spec"])          # an unclear spec is said before anyone is asked about it
+        spec = svc.scheduler.canonical(args["spec"])          # an unclear spec is said before anyone is asked about it
         from .output_format import scheduled_prompt
         on_change = bool(args.get("on_change"))
         args = {**args, "prompt": scheduled_prompt(ctx.request, args["prompt"], on_change)}
@@ -1474,7 +1512,7 @@ def schedule_tools(svc) -> list[Tool]:
         if not fields:
             return "Error: say what to change: spec, prompt or name."
         if "spec" in fields:
-            fields["spec"] = canonical(fields["spec"])
+            fields["spec"] = svc.scheduler.canonical(fields["spec"])
         tainted = steered(ctx)
         summary = f"Change the routine '{row['name']}': " + "; ".join(f"{key} {value}" for key, value in fields.items())
         if not await svc.policy.check(Action("schedule.update", fields.get("spec", row["spec"]), summary,
@@ -1512,7 +1550,8 @@ def schedule_tools(svc) -> list[Tool]:
     return [
         Tool("schedule_create", "Set up a routine: a task run later or repeatedly, each run's results posted in this "
              "conversation. spec: 'every 2h', 'daily 08:00', 'daily 09:00,14:00,20:00', 'weekdays 09:30', "
-             "'weekly mon 09:00', 'at 2026-10-12 18:00', 'in 30m'. Set on_change=true for price/fee watches so "
+             "'weekly mon 09:00', 'at 2026-10-12 18:00', 'in 30m'. A repeating one can end: 'every 10m for 1h', "
+             "'every 1h until 22:00', 'daily 08:00 until 2026-10-30'. Set on_change=true for price/fee watches so "
              "the owner is only notified when the answer changes. prompt: the whole task, as each run should do "
              "it. When the owner asks for something recurring, create it first; if they would want a result now, "
              "then do the task now and answer with it.",
@@ -2218,7 +2257,17 @@ def connector_tools(svc) -> list[Tool]:
                 ctx.holds(spec.connector)
             elif not reserve_write(ctx, spec.name, args):
                 return REPEATED_WRITE
-            result = await spec.call(args)
+            try:
+                result = await spec.call(args)
+            except BaseException as exc:
+                if spec.write and (isinstance(exc, (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError))
+                                   or getattr(exc, "unconfirmed", False)):      # it may have gone through
+                    ctx.changes.append("Not confirmed, please check: "
+                                       + change_line(spec.name, args, getattr(spec, "done", None)))
+                raise
+            if spec.write:
+                note_write(ctx, spec.connector, spec.name, args, result, _operation_id(spec.name, args),
+                           getattr(spec, "done", None))
             if spec.connector == "contacts":
                 ctx.known |= handles(result)
             return result
@@ -2238,6 +2287,7 @@ def channel_tools(svc) -> list[Tool]:
                                              dict(args), tainted=ctx.tainted), origin=ctx.origin):
             return "Error: the owner did not approve sending this message."
         await channel.send(args["to"], args["text"])
+        ctx.changes.append(change_line("send_message", args, lambda a: f"Sent a message to {a['to']} via {a['channel']}"))
         return "Sent."
 
     if not svc.channels:

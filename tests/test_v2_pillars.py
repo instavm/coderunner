@@ -12,9 +12,9 @@ from unittest import mock
 import httpx
 
 from coderunner.agent import profile, reader
-from coderunner.agent.loop import Agent, RunContext
+from coderunner.agent.loop import KEEP_TRYING, Agent, RunContext
 from coderunner.agent.scheduler import Scheduler
-from coderunner.agent.tools import build_registry
+from coderunner.agent.tools import Tool, build_registry
 from coderunner.browser import walls
 from coderunner.core import qr
 from coderunner.core.llm import LLM
@@ -199,6 +199,34 @@ class AutoContinueAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(e.get("type") == "interim" for e in emitted))
             self.assertTrue(any(e["event"] == "agent.auto_continue" for e in svc.audit.tail()))
             await svc.llm.aclose()
+
+    async def added_after(self, name, args, result):
+        """The messages the loop adds when a step fails four times and the answer says so, and that answer."""
+        said = "I couldn't finish this: the step failed each time."
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.browser, svc.sandbox = FakeBrowser("A page"), object()
+            svc.llm = LLM(fake.base_url, "test")
+            svc.registry = build_registry(svc)
+
+            async def handler(args, ctx):
+                return result
+            svc.registry.tools[name] = Tool(name, "A step", {"type": "object", "properties": {"n": {"type": "integer"}}}, handler)
+            fake.script = [tool_call(name, {**args, "n": n}) for n in range(4)] + [{"role": "assistant", "content": said}] * 3
+            ctx = RunContext(conversation="cont-2")
+            reply = await Agent(svc, svc.llm, svc.registry).run(ctx, "Do this for me")
+            sent = [m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "user"]
+            await svc.llm.aclose()
+        self.assertIn(said, reply)
+        return [str(text) for text in sent if "Not a new request" in str(text)]
+
+    async def test_an_unavailable_app_is_not_sent_to_the_web(self):
+        self.assertEqual(await self.added_after("calendar_create", {}, "Error: not available right now."), [])
+
+    async def test_unfinished_sandbox_work_is_tried_another_way_without_the_web(self):
+        added = await self.added_after("run_shell", {}, "Error: no such file.")
+        self.assertEqual(set(added), {KEEP_TRYING})
+        self.assertNotRegex(KEEP_TRYING, r"site|source|portal|browser")
 
     async def test_profile_quick_actions_and_qr_pair_routes(self):
         import types

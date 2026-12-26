@@ -55,6 +55,14 @@ PRICE_ASK_RE = re.compile(
     r"\b(?:price|prices|cost|costs|rent|loyer|nightly|fee|fees|fare|fares|total|budget|preis|preise|precio|preço)\b|料金",
     re.I,
 )
+_MONTH = r"(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*"
+# Numbers that say when or how long, never how much.
+WHEN_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:t\d{2}:\d{2})?\b|\b\d{1,2}:\d{2}\b|\b(?:19|20)\d{2}\b|"
+    rf"\b\d{{1,2}}(?:st|nd|rd|th)?(?:\s*[–-]\s*\d{{1,2}})?\s+(?:of\s+)?{_MONTH}\b|\b{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?\b|"
+    r"\b\d{1,2}(?:st|nd|rd|th)\b|\b\d+[\s-]*(?:a\.?m|p\.?m|(?:second|minute|min|hour|hr|day|night|week|month|year)s?)\b",
+    re.I,
+)
 MULTI_LINK_ASK_RE = re.compile(
     r"\b(?:link(?:s)?\s+(?:for|to)\s+each|each\s+with\s+(?:a|its)\s+link|with\s+(?:the\s+|their\s+)?links|"
     r"mit\s+(?:den\s+)?links|avec\s+(?:le\s+|les\s+)?liens?|com\s+os\s+links|source\s+link\s+for\s+each|"
@@ -2333,8 +2341,9 @@ def build_repair_prompt(
     if wanted is not None and not wanted[1](text):
         issues.append(f"Rewrite the entire reply in {wanted[0]}, the language of the request.")
 
-    # 5. Prices with currency
-    if PRICE_ASK_RE.search(request) and len(text) >= 120 and re.search(r"\b\d{2,}", text) and not MONEY_RE.search(text):
+    # 5. Prices with currency. "Pay the rent on Friday at 9" is answered with a date and has no price to mark.
+    if (PRICE_ASK_RE.search(request) and len(text) >= 120 and not MONEY_RE.search(text)
+            and re.search(r"\b\d{2,}", WHEN_RE.sub(" ", URL_RE.sub(" ", text)))):
         issues.append("Include the explicit currency symbol or code (e.g., $, €, £, ₹, ¥, R$) on every price.")
 
     # 6. Date/duration arithmetic performed without run_python (verify step-by-step with reasoning enabled)
