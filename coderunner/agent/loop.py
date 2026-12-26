@@ -896,7 +896,8 @@ class Agent:
         agent = Agent(self.svc, self.llm, self.registry, self.history_turns)
         agent.skill = skill
         agent.warm_tokens = getattr(self, "warm_tokens", 0)
-        scoped = [t for k, t in self.registry.tools.items() if k in skills.TOOLS[skill]]
+        names = skills.tools_for(skill)
+        scoped = [t for k, t in self.registry.tools.items() if k in names]
         # A single supplied path needs no search. Offer discovery if the
         # direct operation fails, keeping the caller's permission boundary.
         if skill == "processing":
