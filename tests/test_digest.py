@@ -408,10 +408,35 @@ class DigestTests(unittest.TestCase):
                 self.assertIn('"next_offset":20', brief)
 
     def test_lookup_index_requires_unambiguous_identifier_columns(self):
-        for keys in (("valid",), ("grid",), ("ID", "id"), ("accountId", "ownerID"),
-                     ("accountId", "account_id")):
+        for keys in (("ID", "id"), ("accountId", "ownerID"), ("accountId", "account_id")):
             rows = [dict({key: i for key in keys}, name=f"Item {i}") for i in range(4)]
             self.assertFalse(digest_module._record_index(rows, 500), keys)
+        for key in ("valid", "grid"):       # not references: the rows are numbered instead
+            table = digest_module._record_index([{key: i, "name": f"Item {i}"} for i in range(4)], 500)
+            self.assertTrue(table.startswith(f'Index: [["#","name","{key}"],[1,"Item 0",0]'), table)
+
+    def test_a_list_without_references_keeps_every_row_under_its_number(self):
+        names = "Pottery Spanish Chess Guitar Baking Drawing Yoga Coding Sewing Photography Gardening Welding".split()
+        rows = [{"course": n, "evening": i % 4 == 0, "fee": 40 + i, "about": "clay and glaze " * 9}
+                for i, n in enumerate(names)]
+        text = '<untrusted source="course_list">\n' + json.dumps(rows) + "\n</untrusted>"
+        words = request_words("Which evening course is the cheapest?")
+        kept = digest(text, 1, words, index_chars=digest_module.INDEX_CHARS)
+        self.assertIn('Rows: all 12, short fields only. Left out: ["about"].', kept)
+        line = next(line for line in kept.split("\n") if line.startswith("Index: "))
+        table = json.loads(line.removeprefix("Index: "))
+        self.assertEqual(table[0], ["#", "course", "evening", "fee"])
+        self.assertEqual(table[12], [12, "Welding", False, 51])
+        # A second cut chooses from the table, counts each row once and keeps its number.
+        brief = digest(kept, 1, request_words("Welding"), short=True)
+        self.assertIn("of 12.", brief)
+        self.assertNotIn("Index: ", brief)
+        self.assertIn('"#":12', brief)
+        # Two rows may be equal: each keeps its place.
+        self.assertIn('[2,"Yoga",20],[3,"Yoga",20]', digest_module._record_index(
+            [{"name": n, "fee": f} for n, f in (("Chess", 15), ("Yoga", 20), ("Yoga", 20))], 500))
+        # A reference that is missing in one row is not replaced by a number.
+        self.assertFalse(digest_module._record_index([{"id": i, "name": f"Item {i}"} for i in (None, 2, 3)], 500))
 
     def test_malformed_indexes_do_not_create_records(self):
         words = request_words("Find Cedar")

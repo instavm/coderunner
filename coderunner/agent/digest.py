@@ -36,6 +36,7 @@ SHORT_CHARS = 150           # of a digest cut again, when the digests together p
 MOST = 3600                 # a result longer than this is never taken for a digest, whatever its second line says
 INDEX_CHARS = MOST - OUTPUT_CHARS - 400  # leave space for the source, step, row count and table marker
 VALUE_CHARS = 80            # a table's value at most: a city, a date, a street address, never a description
+ROW = "#"                   # numbers the rows of a list that has no reference of its own
 HEADER = re.compile(r"^(tab|url|title|navigated|note|list|dialog|new_tabs|closed_tabs|picked|tab_note|opened_instead|loaded|changed|matches): ?(.*)$")
 CURRENCY = r"(?:rs|inr|usd|eur|gbp|aed|aud|cad|sgd|jpy|cny|chf|dollars?|euros?|rupees?|pounds?)"
 MONEY = re.compile(rf"[₹$€£¥]\s?\d|\d\s?[₹$€£¥]|\b{CURRENCY}\b\.?\s?\d|\d[\d,.]*\s?{CURRENCY}\b|\d\s?/-", re.I)
@@ -373,6 +374,10 @@ def _short_columns(rows: list[dict], common: set[str], used: list[str], words: f
     return sorted(needed) + sorted(fields - needed, key=lambda k: (not asked(k), size[k], k))
 
 
+def _numbered(rows: list[dict]) -> list[dict]:
+    return [{ROW: n, **r} for n, r in enumerate(rows, 1)]
+
+
 def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) -> str:
     """Every record of a page in one table: its reference and name, then as many of its short fields as fit, those
     asked for first. Which one matters next isn't known at trim time. Empty when not every record fits."""
@@ -402,6 +407,14 @@ def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) 
         # A basename alone can point to several different files. Keep exact
         # paths as a complete table or leave the index out altogether.
         key, names = "path", []
+    elif ROW in common:         # a table written here, or a part of one
+        key = ROW
+        if any(type(r[key]) is not int for r in rows):
+            return ""
+    elif not any(_reference(_field_role(k)) or k == "path" for r in rows for k in r) and all(
+            isinstance(r[k], str) for k in names for r in rows):
+        key, rows = ROW, _numbered(rows)
+        common = common | {ROW}
     else:
         return ""
     if len({r[key] for r in rows}) != len(rows):
@@ -720,6 +733,16 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
         chosen = [(i, line) for i, line in chosen
                   if i + 1 in changed or request_words(line) & words and not (
                       line.startswith("{") and json.loads(line).keys() <= set(columns))]
+        if columns[0] == ROW and ROW not in records[0]:
+            # Its number ties a sample to its row in the table, so a second cut does not count it twice.
+            space, numbered = sum(len(line) + 1 for _, line in chosen) + remaining, []
+            for i, line in chosen:
+                mark = _CHANGED if line.startswith(_CHANGED) else ""
+                line = mark + _record_json({ROW: i + 1, **json.loads(line.removeprefix(mark))})
+                if len(line) + 1 <= space:
+                    numbered.append((i, line))
+                    space -= len(line) + 1
+            chosen = numbered
     elif chosen or lines:
         # The count takes its room from the least relevant samples, never from the best one.
         def fits(brief):
