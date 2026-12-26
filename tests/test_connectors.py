@@ -55,7 +55,7 @@ class ArgvTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(argv[6:8], ["a@example.com\nb@example.com", "c@example.com"])
         for name, args in (("notes_search", {"query": HOSTILE}), ("notes_read", {"id": HOSTILE}),
                            ("contacts_find", {"name": HOSTILE}), ("reminders_list", {"list": HOSTILE}),
-                           ("mail_recent", {"mailbox": HOSTILE}), ("mail_read", {"id": 42, "mailbox": HOSTILE})):
+                           ("mail_recent", {"mailbox": HOSTILE}), ("mail_recent", {"query": HOSTILE}), ("mail_read", {"id": 42, "mailbox": HOSTILE})):
             runner.stdout = {}
             await t[name].call(args)
             self.assert_only_argv(runner.calls[-1][0], HOSTILE)
@@ -86,10 +86,10 @@ class ArgvTests(unittest.IsolatedAsyncioTestCase):
         runner = FakeRunner({"messages": []})
         t = tools(runner)
         await t["mail_recent"].call({"limit": 500, "unread_only": True})
-        self.assertEqual(runner.calls[-1][0][6:], ["inbox", "50", "1"])
+        self.assertEqual(runner.calls[-1][0][6:], ["inbox", "50", "1", ""])
         self.assertEqual(runner.calls[-1][1], macos.DEFAULT_TIMEOUT)
         await t["mail_recent"].call({})
-        self.assertEqual(runner.calls[-1][0][6:], ["inbox", "20", ""])
+        self.assertEqual(runner.calls[-1][0][6:], ["inbox", "20", "", ""])
         for bad in ("12; drop", -3, "abc"):
             with self.assertRaises(ValueError):
                 await t["mail_read"].call({"id": bad})
@@ -343,6 +343,35 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual(result["skipped_calendars"], ["Unavailable"])
         with self.assertRaisesRegex(ConnectorError, "Offline"):
             lookup(macos.CALENDAR_RANGE)
+
+    def test_mail_search_covers_the_whole_mailbox_and_names_the_others(self):
+        fixture = """
+        const day = n => new Date(Date.UTC(2026, 0, 1 + n));
+        const box = rows => ({messages: {id: () => rows.map(r => r[0]), subject: () => rows.map(r => r[1]),
+          sender: () => rows.map(r => r[2]), dateReceived: () => rows.map(r => day(r[0])), readStatus: () => rows.map(() => true),
+          whose: () => box([]).messages}});
+        const inbox = box([...Array.from({length: 90}, (_, i) => [i + 100, 'Offer ' + i, 'Shop']),
+          [5, 'Your e-ticket: Mumbai to Pune', 'Rail'], [7, 'Pune office move', 'Zoé <zoe@example.com>']]);
+        const boxes = {Archive: box([[3, 'Old invoice', 'Power Co']])};
+        function madeUpMail() {
+          return {inbox, mailboxes: {whose: () => () => []}, accounts: () => [{mailboxes: {name: () => ['INBOX', 'Archive'],
+            whose: q => () => boxes[q.name] ? [boxes[q.name]] : []}}]};
+        }
+        """
+
+        script = macos.MAIL_RECENT.replace("Application('Mail')", "madeUpMail()") + fixture
+        self.assertNotIn("Application(", script)                # never the Mail app of the Mac the tests run on
+
+        def find(query="", mailbox="inbox", limit="20"):
+            return asyncio.run(macos.run_jxa(script, [mailbox, limit, "", query], app="Test"))
+        newest = find(limit="2")
+        self.assertEqual((newest["total"], [m["id"] for m in newest["messages"]]), (92, [189, 188]))
+        self.assertNotIn("other_mailboxes", newest)
+        self.assertEqual([m["id"] for m in find("train ticket Pune")["messages"]], [5])
+        self.assertEqual([m["id"] for m in find("pune")["messages"]], [7, 5])          # the newest of equal matches
+        self.assertEqual([m["id"] for m in find("ZOE")["messages"]], [7])
+        self.assertEqual(find("invoice"), {"total": 0, "messages": [], "other_mailboxes": ["Archive"]})
+        self.assertEqual([m["id"] for m in find("invoice", "Archive")["messages"]], [3])
 
     def test_argv_round_trip_through_osascript(self):
         values = [HOSTILE, "-e", "--", "", "é ✓\nsecond line"]
