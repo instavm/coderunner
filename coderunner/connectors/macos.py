@@ -424,8 +424,11 @@ function run(argv) {
   if (written && String(msgs.id()) !== String(ids)) {
     throw new Error('The mailbox changed while it was read. Try again.');
   }
+  let answered = [];
+  try { if (!written && ids.length) answered = msgs.wasRepliedTo(); } catch (e) { if (fatal(e)) throw e; }
   const out = {total: order.length, messages: shown.map(i => ({id: ids[i], subject: subjects[i] || '',
-    ...(written ? {to: to[i]} : {sender: senders[i] || ''}), date: iso(dates[i]), read: read[i]}))};
+    ...(written ? {to: to[i]} : {sender: senders[i] || ''}), date: iso(dates[i]), read: read[i],
+    ...(answered.length === ids.length ? {answered: answered[i]} : {})}))};
   if (written && words.length && checked < ids.length) {
     out.recipients_searched = 'the newest ' + checked + ' of ' + ids.length;
   }
@@ -904,9 +907,10 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              _params({"title": STR, "body": STR}, ["title", "body"]), NOTES_CREATE, _notes_create, write=True,
              summary=_describe_notes_create, done=lambda a: f"Created the note “{a['title']}”"),
         tool("mail_recent", "mail",
-             "List recent Mail messages (id, subject, sender, date, read), or find older ones: query looks for words "
-             "in the subject and sender of the whole mailbox, or in the subject and recipients of sent mail and drafts. "
-             "mailbox: inbox (default), sent, drafts, junk, trash or a mailbox name. Codes and sign-in links are redacted.",
+             "List recent Mail messages (id, subject, sender, date, read, answered), or find older ones: query looks "
+             "for words in the subject and sender of the whole mailbox, or in the subject and recipients of sent mail "
+             "and drafts. mailbox: inbox (default), sent, drafts, junk, trash or a mailbox name. Codes and sign-in links "
+             "are redacted.",
              _params({"query": STR, "limit": INT, "mailbox": STR, "unread_only": BOOL}), MAIL_RECENT,
              lambda a: [_text(a, "mailbox") or "inbox", str(_int(a, "limit", 20, 1, 50)), _flag(a, "unread_only"),
                         _text(a, "query")],
