@@ -453,6 +453,25 @@ def reserve_write(ctx, name, arguments):
     return identity
 
 
+_UNDO = re.compile(r"(?:^|_)(?:cancel|delete|remove|undo|revoke|unsave|unsend)(?:_|$)", re.I)
+
+
+def note_write(ctx, group, name, arguments, result, identity):
+    """After a confirmed write. One that undoes the write before it in the same app frees that write to be done again.
+    It must name something that write used or returned, or take no arguments: anything else keeps the guard."""
+    if str(result).startswith("Error"):
+        return
+    before = ctx.last_write.get(group)
+    if before and _UNDO.search(name) and not _UNDO.search(before[1]):
+        values = [str(v) for v in arguments.values() if v not in (None, "", True, False)]
+        if not values or any(len(v) >= 4 and v in before[2] for v in values):
+            ctx.dispatched_writes.discard(before[0])
+            ctx.undone[before[0]] = identity
+    elif identity in ctx.undone:                # done again: it can be undone again
+        ctx.dispatched_writes.discard(ctx.undone.pop(identity))
+    ctx.last_write[group] = (identity, name, f"{json.dumps(arguments, ensure_ascii=False)} {result}")
+
+
 REPEATED_WRITE = ("Error: identical action already attempted in this request. I did not repeat it. "
                   "Check the earlier result or read the current state, then continue with the remaining work. "
                   "If the outcome is unclear, report that uncertainty.")
@@ -2219,6 +2238,8 @@ def connector_tools(svc) -> list[Tool]:
             elif not reserve_write(ctx, spec.name, args):
                 return REPEATED_WRITE
             result = await spec.call(args)
+            if spec.write:
+                note_write(ctx, spec.connector, spec.name, args, result, _operation_id(spec.name, args))
             if spec.connector == "contacts":
                 ctx.known |= handles(result)
             return result

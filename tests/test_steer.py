@@ -68,6 +68,57 @@ class EffectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await tool.handler({"day": 2, "name": "visiting party"}, RunContext("app:hold")), "OK")
 
 
+class RedoTests(unittest.IsolatedAsyncioTestCase):
+    """An action the agent undid can be done again. Every other repeat stays blocked."""
+
+    def setUp(self):
+        from coderunner.agent.tools import connector_tools
+        self.results = {"book_ride": "Ride 58213 booked", "cancel_ride": "Cancelled", "send_text": "Sent"}
+        self.calls = []
+
+        def spec(name):
+            async def run(args):
+                self.calls.append(name)
+                return self.results[name]
+            return types.SimpleNamespace(name=name, connector="rides", write=True, untrusted=False, description=name,
+                                         parameters={"properties": {}}, call=run)
+        self.policy = types.SimpleNamespace(check=mock.AsyncMock(return_value=True))
+        svc = types.SimpleNamespace(connectors=[spec(name) for name in self.results], policy=self.policy)
+        self.tools = {tool.name: tool for tool in connector_tools(svc)}
+        self.ctx = RunContext("app:ride")
+
+    async def do(self, name, **args):
+        return "blocked" if "identical action" in await self.tools[name].handler(args, self.ctx) else "done"
+
+    async def test_an_undone_action_can_be_repeated_and_undone_again(self):
+        for name in ("book_ride", "cancel_ride", "book_ride", "cancel_ride"):
+            self.assertEqual(await self.do(name), "done", self.calls)
+        self.assertEqual(self.policy.check.await_count, 4)      # the owner is asked every time
+
+    async def test_an_undo_can_name_the_action_it_undid(self):
+        await self.do("book_ride", to="Museum")
+        await self.do("cancel_ride", ride="58213")
+        self.assertEqual(await self.do("book_ride", to="Museum"), "done")
+        self.assertEqual(await self.do("book_ride", to="Museum"), "blocked")
+
+    async def test_other_repeats_stay_blocked(self):
+        await self.do("book_ride", to="Museum")
+        self.assertEqual(await self.do("book_ride", to="Museum"), "blocked")
+        await self.do("cancel_ride", ride="99999")              # another ride
+        self.assertEqual(await self.do("book_ride", to="Museum"), "blocked")
+
+    async def test_an_undo_that_failed_or_came_after_something_else_frees_nothing(self):
+        self.results["cancel_ride"] = "Error: no such ride"
+        await self.do("book_ride")
+        await self.do("cancel_ride")
+        self.assertEqual(await self.do("book_ride"), "blocked")
+        self.results["cancel_ride"] = "Cancelled"
+        await self.do("send_text", text="On my way")
+        await self.do("cancel_ride", ride="58213")
+        self.assertEqual(await self.do("book_ride"), "blocked")
+        self.assertEqual(await self.do("send_text", text="On my way"), "blocked")
+
+
 class SkillTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.svc = Svc()
