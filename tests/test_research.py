@@ -122,6 +122,7 @@ class SplitTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
             ctx.trail.append({"action": "open", "url": f"https://site{n}.example/list", "ok": True})
             ctx.ledger.append({"part": "", "claim": f"film {n}", "status": "verified",
                                "url": f"https://site{n}.example/list"})
+            ctx.changes.append(f"Saved note {n}")
             self.at_once -= 1
             return f"found film {n}"
         self.daemon.handle_message = handle
@@ -147,6 +148,7 @@ class SplitTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         self.assertIn("sources-" + parent["id"] + ".csv", said)
         # Their pages count as opened by the task that split it, so its answer may link them.
         self.assertIn("https://site2.example/list", [step["url"] for step in self.parent_ctx.trail])
+        self.assertEqual(self.parent_ctx.changes, ["Saved note 1", "Saved note 2", "Saved note 3"])
         # Parts are not the owner's threads, are not named by the model and are not resumed alone.
         self.assertEqual([c["conversation"] for c in self.tasks.conversations()], ["app:films"])
         self.assertEqual(self.journals, [None, None, None])
@@ -202,9 +204,11 @@ class SplitTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         gate = asyncio.Event()
 
         async def handle(channel, chat_id, text, origin="", events=None, task="", images=None):
-            ctx = RunContext(conversation=f"{channel}:{chat_id}", origin=origin, events=events)
+            ctx = events.run = RunContext(conversation=f"{channel}:{chat_id}", origin=origin, events=events)
             if channel == "app":
+                self.parent_ctx = ctx
                 return await self.split({"parts": self.parts}, ctx)
+            ctx.changes.append("Saved a note")
             await gate.wait()
             return "never"
         self.daemon.handle_message = handle
@@ -215,6 +219,7 @@ class SplitTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):
         self.tasks.cancel(parent["id"])
         await asyncio.sleep(0.05)
         self.assertEqual({self.tasks.get(p)["status"] for p in parts}, {"cancelled"})
+        self.assertEqual(self.parent_ctx.changes, ["Saved a note"])     # the one part that had room to run
 
 
 class FileCheckTests(OutputsFolder, unittest.IsolatedAsyncioTestCase):

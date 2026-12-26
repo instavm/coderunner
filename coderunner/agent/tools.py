@@ -457,14 +457,30 @@ def reserve_write(ctx, name, arguments):
     return identity
 
 
+CHANGE_CHARS = 160
 _UNDO = re.compile(r"(?:^|_)(?:cancel|delete|remove|undo|revoke|unsave|unsend)(?:_|$)", re.I)
 
 
-def note_write(ctx, group, name, arguments, result, identity):
+def change_line(name: str, arguments: dict, done=None) -> str:
+    """One line for the owner on a change that was made."""
+    try:
+        line = done(arguments) if done else ""
+    except Exception:           # the change is made: a line that cannot be worded must not hide it
+        line = ""
+    if not line:
+        words = name.split("__")[-1].replace("_", " ").strip()
+        values = ", ".join(f"{key}: {value}" for key, value in arguments.items() if value not in (None, "", [], {}))
+        line = words[:1].upper() + words[1:] + (f" ({values})" if values else "")
+    line = " ".join(line.split())
+    return line if len(line) <= CHANGE_CHARS else line[:CHANGE_CHARS - 1].rstrip() + "…"
+
+
+def note_write(ctx, group, name, arguments, result, identity, done=None):
     """After a confirmed write. One that undoes the write before it in the same app frees that write to be done again.
     It must name something that write used or returned, or take no arguments: anything else keeps the guard."""
     if str(result).startswith("Error"):
         return
+    ctx.changes.append(change_line(name, arguments, done))
     before = ctx.last_write.get(group)
     if before and _UNDO.search(name) and not _UNDO.search(before[1]):
         values = [str(v) for v in arguments.values() if v not in (None, "", True, False)]
@@ -2241,9 +2257,17 @@ def connector_tools(svc) -> list[Tool]:
                 ctx.holds(spec.connector)
             elif not reserve_write(ctx, spec.name, args):
                 return REPEATED_WRITE
-            result = await spec.call(args)
+            try:
+                result = await spec.call(args)
+            except BaseException as exc:
+                if spec.write and (isinstance(exc, (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError))
+                                   or getattr(exc, "unconfirmed", False)):      # it may have gone through
+                    ctx.changes.append("Not confirmed, please check: "
+                                       + change_line(spec.name, args, getattr(spec, "done", None)))
+                raise
             if spec.write:
-                note_write(ctx, spec.connector, spec.name, args, result, _operation_id(spec.name, args))
+                note_write(ctx, spec.connector, spec.name, args, result, _operation_id(spec.name, args),
+                           getattr(spec, "done", None))
             if spec.connector == "contacts":
                 ctx.known |= handles(result)
             return result
@@ -2263,6 +2287,7 @@ def channel_tools(svc) -> list[Tool]:
                                              dict(args), tainted=ctx.tainted), origin=ctx.origin):
             return "Error: the owner did not approve sending this message."
         await channel.send(args["to"], args["text"])
+        ctx.changes.append(change_line("send_message", args, lambda a: f"Sent a message to {a['to']} via {a['channel']}"))
         return "Sent."
 
     if not svc.channels:

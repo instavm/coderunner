@@ -278,7 +278,8 @@ def research_tools(svc) -> list:
         try:
             rows = await asyncio.gather(*(tasks.wait(task_id) for _, task_id, _ in started))
         except asyncio.CancelledError:
-            for _, task_id, _ in started:
+            for _, task_id, emit in started:
+                ctx.changes += getattr(getattr(emit, "run", None), "changes", None) or []
                 with contextlib.suppress(Exception):
                     tasks.cancel(task_id)
             raise
@@ -290,6 +291,7 @@ def research_tools(svc) -> list:
                 if getattr(run, "tainted", False):
                     ctx.taint(content=bool(getattr(run, "content_tainted", False)))
                 ctx.private_sources |= set(getattr(run, "private_sources", ()) or ())
+                ctx.changes += getattr(run, "changes", None) or []
             found = [{**item, "part": name} for item in (getattr(run, "ledger", None) or [])]
             ctx.ledger.extend(found)
             for step in getattr(run, "trail", None) or []:      # their pages count as opened by this run

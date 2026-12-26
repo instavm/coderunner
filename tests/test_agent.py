@@ -749,6 +749,12 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             reply = await Agent(svc, svc.llm, svc.registry).run(interrupted, "and again?")
             self.assertTrue(interrupted.incomplete)
             self.assertTrue(reply.startswith("I got stuck on this and stopped"), reply)
+            # With a change already made, it says so instead of inviting the owner to ask for all of it again.
+            fake.script = [dict(runaway), dict(runaway), dict(runaway)]
+            reply = await Agent(svc, svc.llm, svc.registry).run(
+                RunContext(conversation="t-cut4", changes=["Sent an email to Pat"]), "and again?")
+            self.assertEqual(reply, "I got stuck on this and stopped partway. Ask for only what is still missing.\n\n"
+                                    "Already done:\n- Sent an email to Pat")
             # No limit is sent where it is switched off.
             svc.config.set("agent.step_tokens", 0)
             fake.script = [{"role": "assistant", "content": "fine"}]
