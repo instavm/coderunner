@@ -1029,6 +1029,26 @@ class VerifyUnitTests(unittest.TestCase):
                        "Die anderen Tage sind Ruhetage, und am Sonntag ist eine Pause mit einem Spaziergang. " * 2)
         self.assertEqual(verify.build_repair_prompt(german, german_plan, [], read_pages=False), ("", False))
 
+    def test_the_currency_is_asked_for_only_where_a_price_could_lack_it(self):
+        def fix(request, reply):
+            return verify.build_repair_prompt(request, reply, [], read_pages=False)[0]
+        rest = " Tell me if you would like anything about this changed, and I will take care of it for you right away."
+        for request, reply in (
+                ("Create a reminder to pay the rent on Friday at 9 am.",
+                 "Done: the reminder is set for Friday, 2027-01-01 at 9:00 am, since 9 am on 25 December has passed."),
+                ("Move tomorrow's budget review to 4 pm.",
+                 "There is no Budget review on December 27. The only one is today at 14:46, 30 minutes long, until 15:16."),
+                ("Check the price on https://example.org/item/4471 every day at 9 until 5 January.",
+                 "It is set up: https://example.org/item/4471 is opened at 09:00 every day for 11 days, until 5 January 2027.")):
+            with self.subTest(request=request):
+                self.assertEqual(fix(request, reply + rest), "")
+        for request, reply in (
+                ("What is the rent for the flat on Elm Street?", "The flat on Elm Street rents for 1850 per month from 1 May 2027."),
+                ("What does the museum cost?", "Tickets cost 24 for adults and 12 for children, and the museum opens at 10:00."),
+                ("What is the budget for the trip?", "The budget in your notes is 2,400 for 5 days, or 480 a day.")):
+            with self.subTest(request=request):
+                self.assertIn("currency symbol", fix(request, reply + rest))
+
     def test_an_answer_mostly_in_english_is_not_taken_for_the_request_language(self):
         # A Portuguese request got an English answer with a few Portuguese words (place names, "mesmo site").
         request = ("Quero ir de ônibus de Vila Nova até Porto Alto na sexta-feira de manhã. Me passa três opções com "
