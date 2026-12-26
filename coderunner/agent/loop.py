@@ -1272,13 +1272,16 @@ class Agent:
         return kept + [m for m in tail if not (compaction.is_summary(m) or compaction.is_key_lines(m))]
 
     async def _shrink(self, ctx: RunContext, messages: list[dict], known: list[int], context: int, room: int,
-                      words: frozenset[str], head: int, step: int, force: str = "") -> dict | None:
+                      words: frozenset[str], head: int, step: int, force: str = "",
+                      unread: bool = False) -> dict | None:
         """The conversation compacted once it passes agent.compaction's threshold of its room, or at once when
         `force` says why (the runtime said its context is full): the model summarizes the work so far and the
         conversation becomes the instructions and the request (messages[:head]), that summary, the plan, the
         owner's words while it ran, and the latest steps verbatim. When the summary fails, times out or is not
-        one, the extractive trim (_trim) is made instead, in one go. Changes messages and known in place, writes
-        agent.compacted, and returns what it did (None when nothing changed)."""
+        one, the extractive trim (_trim) is made instead, in one go. unread: the latest results are not read yet and
+        do not fit with the rest. They are kept whole, and the summary is asked for from the conversation as the model
+        last had it. Changes messages and known in place, writes agent.compacted, and returns what it did (None when
+        nothing changed)."""
         base = min(context, room)
         size = self._size(messages, known)
         if not force and size <= compaction.threshold(base):
@@ -1289,6 +1292,9 @@ class Agent:
         held = min(base, size) if force else base
         cut = compaction.cut_point(messages, head, compaction.keep_tokens(held))
         summarized = [m for m in messages[head:cut or head] if not compaction.is_summary(m)]
+        read = len(messages)
+        if unread:
+            read = max((i for i, m in enumerate(messages) if m.get("tool_calls")), default=read)
         text, why, usage = "", "", {}
         fast = getattr(self.llm, "remote", False) and getattr(self.llm, "provider", "") != "openai"
         always_reasons = ctx.steady and not fast
@@ -1299,7 +1305,7 @@ class Agent:
         # room, summarize the original evidence with its cached prefix intact.
         repeated_reasoning = ctx.compaction.get("direct_reasoning") == 2
         if (not fast and not force and not skip_summary and held >= compaction.SUMMARY_MIN_ROOM
-                and size <= FIT * room
+                and (unread or size <= FIT * room)
                 and (repeated_reasoning or compaction.costly_summary(
                     ctx.compaction, size - known[1] if known[0] else 0))):
             trial, counts = list(messages), list(known)
@@ -1333,7 +1339,7 @@ class Agent:
                 if done:
                     self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
                 return done
-            text, why, usage = await self._summary(ctx, messages if not force else messages[:cut])
+            text, why, usage = await self._summary(ctx, messages[:cut] if force else messages[:read])
             if why:
                 ctx.compaction["fails"] = ctx.compaction.get("fails", 0) + 1
                 record.update(fallback=why, after=after_trim, seconds=round(time.monotonic() - started, 1),
@@ -1349,7 +1355,7 @@ class Agent:
         else:
             # Appended to the conversation as it is, so the runtime reads only the instruction; when the runtime
             # is full already, to the part before the cut (which it has read too, as the start of what it holds).
-            text, why, usage = await self._summary(ctx, messages if not force else messages[:cut])
+            text, why, usage = await self._summary(ctx, messages[:cut] if force else messages[:read])
             if why:
                 ctx.compaction["fails"] = ctx.compaction.get("fails", 0) + 1
         if why:
@@ -3048,9 +3054,14 @@ class Agent:
                 final = ctx.interim or stopped_reply(ctx)
                 closing = recovery.PLAN_STUCK_ANSWER
                 break
-            over = self._size(messages, known) - FIT * room
-            if over > 0:
-                self._cut_step(messages, step_start, int(over * NEW_CHARS))
+            if self._size(messages, known) > FIT * room:
+                # What was read before makes way first, as it would at the next step. New results used to be cut here
+                # while old ones were still whole, and the model never saw the rows and figures at their end.
+                await self._shrink(ctx, messages, known, context, room, words, head, step, unread=True)
+                step_start = max((i + 1 for i, m in enumerate(messages) if m.get("tool_calls")), default=step_start)
+                over = self._size(messages, known) - FIT * room
+                if over > 0:
+                    self._cut_step(messages, step_start, int(over * NEW_CHARS))
             if ctx.images:
                 parts: list[dict] = [{"type": "text", "text": "Screenshot (untrusted page content):"}]
                 parts += [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
