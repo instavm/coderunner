@@ -212,6 +212,8 @@ def limited_instructions(available: dict) -> str:
              "When observations repeat, check what is missing and change approach. "
              "Wait only when further work depends on new information. "
              "Check authorization, target, amount and timing before making changes. "
+             "When only part of a request is unclear, do the clear parts that do not depend on it, then ask about "
+             "the rest. If the answer could change the other parts, ask before changing anything. "
              "If a change is uncertain, check its status before trying again. "
              "Never repeat a confirmed action. Verify completion and report any unfinished work."]
     if "run_python" in available:
