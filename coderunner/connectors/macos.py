@@ -452,21 +452,39 @@ function run(argv) {
 }
 """
 
+# Usually a name. When nobody has that name, the words are looked for in the rest of the card, so "plumber Leeds" finds
+# the one who lives there. Half of the words are enough, best match first.
 CONTACTS_FIND = PRELUDE + r"""
+function plain(text) { return (text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+function column(read) { try { return read() || []; } catch (e) { if (fatal(e)) throw e; return []; } }
 function run(argv) {
   const [query, limitStr] = argv;
-  const people = Application('Contacts').people.whose({name: {_contains: query}});
-  const names = people.name();
-  if (!names.length) return JSON.stringify({contacts: [], total: 0});
-  const ids = people.id(), orgs = people.organization();
+  const everyone = Application('Contacts').people;
+  let people = everyone.whose({name: {_contains: query}}), names = people.name(), checked = 0;
+  if (!names.length) { people = everyone; names = people.name(); checked = names.length; }
+  if (!names.length) return JSON.stringify({contacts: [], total: 0, checked: 0});
+  const orgs = column(() => people.organization()), jobs = column(() => people.jobTitle());
+  const cities = column(() => people.addresses.city()).map(c => (c || []).filter(Boolean).join(', '));
+  let order = names.map((_, i) => i);
+  if (checked) {
+    const nicknames = column(() => people.nickname()), departments = column(() => people.department());
+    const countries = column(() => people.addresses.country()).map(c => (c || []).filter(Boolean).join(', '));
+    const words = [...new Set(plain(query).split(/[^\p{L}\p{N}]+/u).filter(Boolean))];
+    const score = order.map(i => {
+      const text = plain([names, nicknames, orgs, jobs, departments, cities, countries].map(c => c[i] || '').join(' '));
+      return words.filter(word => text.includes(word)).length;
+    });
+    order = order.filter(i => words.length && score[i] >= Math.ceil(words.length / 2))
+      .sort((a, b) => score[b] - score[a]);
+    if (!order.length) return JSON.stringify({contacts: [], total: 0, checked: checked});
+  }
+  const ids = people.id();
   const phones = people.phones.value(), phoneLabels = people.phones.label();
   const emails = people.emails.value(), emailLabels = people.emails.label();
-  const contacts = [];
-  for (let i = 0; i < Math.min(names.length, Number(limitStr)); i++) {
-    contacts.push({id: ids[i], name: names[i], organization: orgs[i] || '', phones: phones[i] || [],
-      phone_labels: phoneLabels[i] || [], emails: emails[i] || [], email_labels: emailLabels[i] || []});
-  }
-  return JSON.stringify({contacts: contacts, total: names.length});
+  const contacts = order.slice(0, Number(limitStr)).map(i => ({id: ids[i], name: names[i], organization: orgs[i] || '',
+    job_title: jobs[i] || '', city: cities[i] || '', phones: phones[i] || [], phone_labels: phoneLabels[i] || [],
+    emails: emails[i] || [], email_labels: emailLabels[i] || []}));
+  return JSON.stringify({contacts: contacts, total: order.length});
 }
 """
 
@@ -768,12 +786,17 @@ def _contacts(result: Any) -> Any:
     for person in (result or {}).get("contacts", []):
         people.append({
             "name": person.get("name", ""), "organization": person.get("organization", ""),
+            **{key: person[key] for key in ("job_title", "city") if person.get(key)},
             "phones": [{"label": _label(kind), "value": v} for v, kind in zip(person.get("phones", []),
                                                                         person.get("phone_labels", []))],
             "emails": [{"label": _label(kind), "value": v} for v, kind in zip(person.get("emails", []),
                                                                         person.get("email_labels", []))],
         })
-    return {"contacts": people, "total": (result or {}).get("total", len(people))}
+    found = {"contacts": people, "total": (result or {}).get("total", len(people))}
+    if not people and (result or {}).get("checked"):
+        found["note"] = (f"No match in the name, nickname, company, job title, department, city or country of the "
+                         f"{result['checked']} contacts. Notes on the cards were not searched.")
+    return found
 
 
 def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
@@ -827,8 +850,10 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              _params({"to": STR, "subject": STR, "body": STR, "cc": STR}, ["to", "subject", "body"]), MAIL_DRAFT,
              _mail_draft, write=True, summary=_describe_mail_draft,
              done=lambda a: f"Saved a draft to {_show(a['to'])}: “{a['subject']}”"),
-        tool("contacts_find", "contacts", "Find contacts by name. Returns names, phone numbers and emails.",
-             _params({"name": STR}, ["name"]), CONTACTS_FIND, lambda a: [_text(a, "name", True), "25"],
+        tool("contacts_find", "contacts",
+             "Find contacts by name, or by company, job, city or country (\"plumber Leeds\"). Returns names, companies, "
+             "jobs, cities, phone numbers and emails.",
+             _params({"query": STR}, ["query"]), CONTACTS_FIND, lambda a: [_text(a, "query", True), "25"],
              untrusted=True, post=_contacts),
         tool("mail_send", "mail",
              "Send an email from the owner's Mail account. The owner sees the recipients and the whole text and "
