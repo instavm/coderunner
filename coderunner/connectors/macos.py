@@ -125,6 +125,9 @@ function iso(d) {
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' +
     p(d.getMinutes()) + ':' + p(d.getSeconds()) + (off >= 0 ? '+' : '-') + p(Math.floor(a / 60)) + ':' + p(a % 60);
 }
+// The model gets weekdays wrong when it works them out from a date.
+function weekday(d) { return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][d.getDay()]; }
+function plain(text) { return (text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
 function fatal(e) { return e && [-1743, -1744, -1712].indexOf(e.errorNumber) >= 0; }
 function one(collection, name, what) {
   const found = collection.whose({name: name})();
@@ -180,50 +183,64 @@ function occurrences(store, start, end, notesLimit) {
   }
   return events;
 }
+function eventsBetween(store, start, end, max, indexing, skipped) {
+  if (store) {
+    // EventKit silently shortens ranges longer than four years.
+    if (end - start > 1460 * 86400000) throw new Error('Choose a shorter Calendar range.');
+    return occurrences(store, start, end, indexing ? max : 0);
+  }
+  const out = [];
+  // Calendar Automation remains available independently of EventKit access.
+  for (const cal of automationCalendars()) {
+    let name = '';
+    try {
+      name = cal.name();
+      const evs = cal.events.whose({_and: [{startDate: {_lessThan: end}}, {endDate: {_greaterThan: start}}]});
+      const titles = evs.summary();
+      if (!titles.length) continue;
+      const starts = evs.startDate(), ends = evs.endDate(), locs = evs.location(), ids = evs.uid();
+      const notes = indexing ? evs.description() : [], allDay = indexing ? [] : evs.alldayEvent();
+      for (let i = 0; i < titles.length; i++) {
+        const row = {id: ids[i], title: titles[i] || '', start: starts[i].getTime(), end: ends[i].getTime(),
+          all_day: allDay[i], location: locs[i] || '', calendar: name};
+        if (indexing) row.notes = (notes[i] || '').slice(0, max);
+        out.push(row);
+      }
+    } catch (e) {
+      if (fatal(e) || indexing) throw e;
+      if (!skipped.includes(name)) skipped.push(name);
+    }
+  }
+  return out;
+}
 function calendarRead(argv, indexing) {
   const start = new Date(Number(argv[0])), end = new Date(Number(argv[1])), max = Number(argv[2]);
   if (!(start < end)) throw new Error('Choose a valid Calendar range.');
   const store = authorizedStore();
   const skipped = [];
-  let out = [];
-  if (store) {
-    // EventKit silently shortens ranges longer than four years.
-    if (end - start > 1460 * 86400000) throw new Error('Choose a shorter Calendar range.');
-    out = occurrences(store, start, end, indexing ? max : 0);
-  } else {
-    // Calendar Automation remains available independently of EventKit access.
-    for (const cal of automationCalendars()) {
-      let name = '';
-      try {
-        name = cal.name();
-        const evs = cal.events.whose({_and: [{startDate: {_lessThan: end}}, {endDate: {_greaterThan: start}}]});
-        const titles = evs.summary();
-        if (!titles.length) continue;
-        const starts = evs.startDate(), ends = evs.endDate(), locs = evs.location(), ids = evs.uid();
-        const notes = indexing ? evs.description() : [], allDay = indexing ? [] : evs.alldayEvent();
-        for (let i = 0; i < titles.length; i++) {
-          const row = {id: ids[i], title: titles[i] || '', start: starts[i].getTime(), end: ends[i].getTime(),
-            all_day: allDay[i], location: locs[i] || '', calendar: name};
-          if (indexing) row.notes = (notes[i] || '').slice(0, max);
-          out.push(row);
-        }
-      } catch (e) {
-        if (fatal(e) || indexing) throw e;
-        skipped.push(name);
-      }
-    }
-  }
+  let out = eventsBetween(store, start, end, max, indexing, skipped);
   if (indexing) return JSON.stringify(out);
-  out.sort((a, b) => a.start - b.start);
-  const events = out.slice(0, max);
-  for (const event of events) {
-    event.start = iso(new Date(event.start));
-    event.end = iso(new Date(event.end));
-  }
+  const words = plain(argv[3]).split(/\s+/).filter(Boolean);
+  const score = event => { const text = plain(event.title + ' ' + event.location); return words.filter(w => text.includes(w)).length; };
+  // Only the events that match the most words: "Dr Rao" should not bring every title with "dr" in it.
+  const matching = events => {
+    const best = Math.max(Math.ceil(words.length / 2), ...events.map(score));
+    return events.filter(event => score(event) === best);
+  };
+  const listed = events => events.sort((a, b) => a.start - b.start).slice(0, max).map(event => ({...event,
+    weekday: weekday(new Date(event.start)), start: iso(new Date(event.start)), end: iso(new Date(event.end))}));
+  if (words.length) out = matching(out);
   // Put coverage before the list so a long agenda cannot hide it when clipped.
   const result = {total: out.length, skipped_calendars: skipped};
+  if (words.length) result.searched = {from: iso(start), until: iso(end)};
+  // "When is the dentist?" is often asked with the next weeks as a range. Look a year ahead before it counts as missing.
+  const later = new Date(start.getTime() + 365 * 86400000);
+  if (words.length && !out.length && end < later) {
+    result.later_events = listed(matching(eventsBetween(store, end, later, max, false, skipped)));
+    result.searched.later_events_until = iso(later);
+  }
   if (!store) result.warning = 'Calendar Automation may miss recurring events. Availability is unconfirmed.';
-  result.events = events;
+  result.events = listed(out);
   return JSON.stringify(result);
 }
 """
@@ -266,7 +283,8 @@ function run(argv) {
     const ids = rs.id(), dues = rs.dueDate(), done = rs.completed(), bodies = rs.body(), prio = rs.priority();
     for (let i = 0; i < titles.length; i++) {
       out.push({t: dues[i] ? dues[i].getTime() : Infinity, r: {id: ids[i], title: titles[i], due: iso(dues[i]),
-        completed: done[i], notes: bodies[i] || '', priority: prio[i], list: name}});
+        weekday: dues[i] ? weekday(dues[i]) : null, completed: done[i], notes: bodies[i] || '', priority: prio[i],
+        list: name}});
     }
   }
   out.sort((a, b) => a.t === b.t ? 0 : a.t < b.t ? -1 : 1);
@@ -336,7 +354,6 @@ function run(argv) {
 # With search words the whole mailbox is looked through, not only its newest messages. Half of the words are enough:
 # "train ticket Pune" should find "Your e-ticket: Mumbai to Pune". Best match first, then newest.
 MAIL_RECENT = PRELUDE + r"""
-function plain(text) { return (text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
 function otherMailboxes(Mail, name) {
   const names = new Set();
   for (const account of Mail.accounts()) {
@@ -616,12 +633,19 @@ class ConnectorTool:
 
 
 def _calendar_events(args: dict) -> list[str]:
+    query = _text(args, "query").strip()
+    if query:       # "When do I see Dr Rao?" gives no dates: look a year ahead from today
+        args = dict(args)
+        if not args.get("start"):
+            args["start"] = datetime.now().strftime("%Y-%m-%d")
+        if not args.get("end"):
+            args["end"] = (parse_time(args["start"], "start") + timedelta(days=365)).isoformat()
     start, end = parse_time(args.get("start"), "start"), parse_time(args.get("end"), "end")
     if end <= start:
         raise ValueError("end must be after start")
     if end - start > timedelta(days=MAX_RANGE_DAYS):
         raise ValueError(f"the range can be at most {MAX_RANGE_DAYS} days")
-    return [_ms(start), _ms(end), str(_int(args, "max", 100, 1, 200))]
+    return [_ms(start), _ms(end), str(_int(args, "max", 100, 1, 200)), query]
 
 
 def _calendar_create(args: dict) -> list[str]:
@@ -777,8 +801,10 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
     return [
         tool("calendar_events", "calendar",
              "List Calendar events overlapping a time range. start/end are ISO 8601 (local time unless an offset "
-             "is given; end is exclusive). Check warnings, skipped calendars and total before reporting availability.",
-             _params({"start": STR, "end": STR, "max": INT}, ["start", "end"]), CALENDAR_EVENTS, _calendar_events,
+             "is given; end is exclusive). To find an event, give query, words from its title or place; without start "
+             "and end it looks a year ahead. later_events are matches after the range you gave. Check warnings, skipped "
+             "calendars and total before reporting availability.",
+             _params({"query": STR, "start": STR, "end": STR, "max": INT}), CALENDAR_EVENTS, _calendar_events,
              untrusted=True, timeout=CALENDAR_TIMEOUT),
         tool("calendar_create", "calendar",
              "Create a Calendar event. start/end are ISO 8601 local times.",
