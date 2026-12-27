@@ -1543,7 +1543,7 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 llm._client = httpx.AsyncClient(base_url=llm.base_url, transport=transport)
                 got = []
 
-                async def note(args, ctx):
+                async def note(args, ctx, got=got):
                     got.append(args)
                     return "ok"
                 registry = ToolRegistry(Svc(), [Tool("note", "Note", {"type": "object", "properties": {
