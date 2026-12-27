@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from coderunner.agent import Agent, RunContext, build_registry
-from coderunner.agent.tools import browser_tools
+from coderunner.agent.tools import Tool, ToolRegistry, browser_tools
 from coderunner.safety.decision import DecisionModel
 from coderunner.safety.guard import Guard
 from coderunner.core.llm import LLM, parse_text_tool_calls
@@ -1513,6 +1513,47 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["function"]["name"], "click")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"element": "Search box", "x": 500, "y": 120})
         self.assertEqual(parse_text_tool_calls("<function=rm>x</function>", {"click"})[1], [])   # only its tools
+
+    async def test_a_broken_tool_call_does_not_end_the_task(self):
+        # llama.cpp answers 500 to every request whose earlier tool calls are not valid JSON.
+        def server(written):
+            asked = []
+
+            def handler(request):
+                body = json.loads(request.content)
+                messages = body["messages"]
+                asked.append(messages)
+                for call in [c for m in messages for c in m.get("tool_calls") or []]:
+                    try:
+                        json.loads(call["function"]["arguments"])
+                    except ValueError:
+                        return httpx.Response(500, json={"error": {"message": "Failed to parse tool call arguments"}})
+                message = {"role": "assistant", "content": "Done."}
+                if body.get("tools") and messages[-1]["role"] != "tool":
+                    message = {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function",
+                               "function": {"name": "note", "arguments": written}}]}
+                return httpx.Response(200, json={"choices": [{"message": message, "finish_reason": "stop"}]})
+            return asked, httpx.MockTransport(handler)
+
+        for written, received, answer in (('{"text": "one\ntwo\t"}', [{"text": "one\ntwo\t"}], "ok"),
+                                          ('{"text": "one', [], "not valid JSON")):
+            with self.subTest(written=written):
+                asked, transport = server(written)
+                llm = LLM("http://127.0.0.1:9/v1", "test")
+                llm._client = httpx.AsyncClient(base_url=llm.base_url, transport=transport)
+                got = []
+
+                async def note(args, ctx):
+                    got.append(args)
+                    return "ok"
+                registry = ToolRegistry(Svc(), [Tool("note", "Note", {"type": "object", "properties": {
+                    "text": {"type": "string"}}, "required": ["text"]}, note)])
+                reply = await Agent(Svc(), llm, registry).run(RunContext("broken"), "Note this")
+                await llm.aclose()
+                self.assertIn("Done.", reply)
+                self.assertEqual(got, received)
+                result = next(m for m in asked[-1] if m["role"] == "tool")
+                self.assertIn(answer, result["content"])
 
     async def test_a_connection_closed_as_the_request_left_is_sent_again(self):
         # llama.cpp's server closes idle connections after 5 s; a request reusing one as it closes is lost,
