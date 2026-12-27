@@ -571,6 +571,7 @@ class ScriptSyntaxTests(unittest.TestCase):
         const day = n => new Date(Date.UTC(2026, 0, 1 + n));
         const box = rows => ({messages: {id: () => rows.map(r => r[0]), subject: () => rows.map(r => r[1]),
           sender: () => rows.map(r => r[2]), dateReceived: () => rows.map(r => day(r[0])), readStatus: () => rows.map(() => true),
+          wasRepliedTo: () => { if (rows.length === 1) throw Error('unreadable'); return rows.map(r => r[0] === 7); },
           whose: () => box([]).messages}});
         const inbox = box([...Array.from({length: 90}, (_, i) => [i + 100, 'Offer ' + i, 'Shop']),
           [5, 'Your e-ticket: Mumbai to Pune', 'Rail'], [7, 'Pune office move', 'Zoé <zoe@example.com>']]);
@@ -594,6 +595,8 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in find("ZOE")["messages"]], [7])
         self.assertEqual(find("invoice"), {"total": 0, "messages": [], "other_mailboxes": ["Archive"]})
         self.assertEqual([m["id"] for m in find("invoice", "Archive")["messages"]], [3])
+        self.assertEqual([m["answered"] for m in find("pune")["messages"]], [True, False])
+        self.assertNotIn("answered", find("invoice", "Archive")["messages"][0])         # not known, so not said
 
     def test_contacts_are_found_by_what_they_do_and_where_they_live(self):
         fixture = """
