@@ -14,6 +14,7 @@ complete. When a defect is caught, at most ONE append-only repair turn runs (pre
 from __future__ import annotations
 
 import calendar
+from collections import Counter
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from .digest import normal_url, request_words
 from .recovery import PageRecord, is_search_url, reg_host
 
 URL_RE = re.compile(r"https?://[^\s<>()\[\]\"']+")
+CURRENCY_CODE = r"(?:USD|EUR|GBP|INR|JPY|CAD|AUD|NZD|HKD|SGD|MXN|CHF|CNY|BRL|ZAR|SEK|NOK|DKK)"
 MONEY_RE = re.compile(
     r"(?:₹|Rs\.?|INR|MUR|US\$|\$|USD|€|EUR|£|GBP|¥|JPY|CHF|R\$)\s?\d[\d,.]*|"
     r"\d[\d,.]*\s?(?:rupees|INR|MUR|USD|dollars|euros|€|EUR|£|GBP|¥|円|JPY|yen|CHF)",
@@ -2123,8 +2125,42 @@ def reviewed_list(request: str, original: str, revised: str) -> str:
     return answer
 
 
+# Match a whole amount. Do not convert symbols to codes, guess from the
+# location, or borrow the currency of a different price in the same reply.
+_PRICE_UNIT = rf"(?:{CURRENCY_CODE}|MUR|US\$|R\$|[$£€₹¥]|Rs\.?|rupees|dollars|euros|yen|円)"
+_PRICE_VALUE = r"\d+(?:[.,]\d+)*"
+_PRICE_PAIR = re.compile(
+    rf"(?<!\d,)(?<![\w.+−-])(?:({_PRICE_UNIT})[ \t]*({_PRICE_VALUE})|({_PRICE_VALUE})[ \t]*({_PRICE_UNIT}))(?!\w|[.,]\d)",
+    re.I,
+)
+_PRICE_NUMBER = re.compile(rf"(?<!\d,)(?<![\w.+−-]){_PRICE_VALUE}(?!\w|[.,]\d)")
+
+
+def _prices(text: str) -> Counter:
+    return Counter((first or last, (prefix or suffix).casefold())
+                   for prefix, first, last, suffix in _PRICE_PAIR.findall(URL_RE.sub(" ", text)))
+
+
+def _observed_units(messages: Iterable[dict]) -> dict[str, set[str]] | None:
+    """Only tool output after the latest request counts. None means no tool history."""
+    units: dict[str, set[str]] = {}
+    used = False
+    for message in messages:
+        if message.get("role") == "user":
+            units.clear()
+        if message.get("role") != "tool":
+            continue
+        used = True
+        body = message.get("content")
+        if not isinstance(body, str) or body.lstrip().startswith("Error:"):
+            continue
+        for value, unit in _prices(body):
+            units.setdefault(value, set()).add(unit)
+    return units if used else None
+
+
 def safe_rewrite(original: str, revised: str, pages: Iterable[PageRecord], read_pages: bool,
-                 request: str = "", *, read_documents: bool = False) -> bool:
+                 request: str = "", *, read_documents: bool = False, messages: Iterable[dict] = ()) -> bool:
     """Reject edits that change figures, erase uncertainty or introduce unvisited destinations."""
     def figures(prose: str) -> list[str]:
         # Ignore citation numbers and Markdown list numbering, but keep link labels.
@@ -2133,12 +2169,27 @@ def safe_rewrite(original: str, revised: str, pages: Iterable[PageRecord], read_
         return sorted(re.findall(r"(?<!\w)[+-]?\d+(?:[.,:/-]\d+)*%?", prose) + amounts)
 
     if not (read_pages or read_documents):
-        return True
+        before, after = _prices(original), _prices(revised)
+        if before == after:
+            return True
+        units = _observed_units(messages)
+        if units is None:
+            return True
+        # A language or layout rewrite can also introduce an unsupported price.
+        if before - after:
+            return False
+
+        def unlabelled(text):
+            return Counter(_PRICE_NUMBER.findall(_PRICE_PAIR.sub(" ", URL_RE.sub(" ", text))))
+
+        restored = unlabelled(original) - unlabelled(revised)
+        return all(units.get(value) == {unit} and restored[value] >= count
+                   for (value, unit), count in (after - before).items())
     if draft_correction(request, revised) and not draft_correction(request, original):
         return False
     # A legitimate citation can contain a date or an identifier in its URL.
     before, after = URL_RE.sub("", original), URL_RE.sub("", revised)
-    if figures(before) != figures(after):
+    if figures(before) != figures(after) or _prices(before) != _prices(after):
         return False
     if read_documents:
         # A table or language pass can silently change a reference such as PX17
@@ -2268,6 +2319,7 @@ def build_repair_prompt(
                 f"to fix only the following:\n- Rewrite the entire reply in {wanted[0]}, the language of the request.\n"
                 "Keep every verified figure and fact accurate; do not invent data, headings or extra offers."), False
 
+    messages = list(messages)
     pages = [p for p in opened_pages if _source_url(p.url)]
     opened = {_citation_key(p.url) for p in pages}
     issues: list[str] = []
@@ -2341,10 +2393,15 @@ def build_repair_prompt(
     if wanted is not None and not wanted[1](text):
         issues.append(f"Rewrite the entire reply in {wanted[0]}, the language of the request.")
 
-    # 5. Prices with currency. "Pay the rent on Friday at 9" is answered with a date and has no price to mark.
-    if (PRICE_ASK_RE.search(request) and len(text) >= 120 and not MONEY_RE.search(text)
-            and re.search(r"\b\d{2,}", WHEN_RE.sub(" ", URL_RE.sub(" ", text)))):
-        issues.append("Include the explicit currency symbol or code (e.g., $, €, £, ₹, ¥, R$) on every price.")
+    # Page and document rewrites must preserve all original figures and units.
+    if (not read_pages and "file_read" not in (tools_used or ()) and PRICE_ASK_RE.search(request)
+            and len(text) >= 120 and not MONEY_RE.search(text) and not _prices(text)):
+        numbers = _PRICE_NUMBER.findall(WHEN_RE.sub(" ", URL_RE.sub(" ", text)))
+        if any(len(value) >= 2 for value in numbers):
+            units = _observed_units(messages)
+            if units is None or any(len(units.get(value, ())) == 1 for value in numbers):
+                issues.append("Restore a currency symbol or code only where the source explicitly gives it "
+                              "for that price. Leave unspecified currencies unspecified.")
 
     # 6. Date/duration arithmetic performed without run_python (verify step-by-step with reasoning enabled)
     used = tools_used or set()
