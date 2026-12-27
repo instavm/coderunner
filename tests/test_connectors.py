@@ -335,6 +335,42 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual(indexed["series@300000"]["start"], 400000)
         self.assertEqual(indexed["series@300000"]["notes"], "Private")
 
+    def test_events_name_the_people_in_them_and_are_found_by_them(self):
+        # In-memory events with real text bridging. Never open the calendar store.
+        fixture = r"""
+        function authorizedStore() {
+          ObjC.import('EventKit');
+          const date = s => $.NSDate.dateWithTimeIntervalSince1970(s);
+          const who = (name, mail, more) => ({name: name ? $(name) : $(), URL: $.NSURL.URLWithString('mailto:' + mail),
+            isCurrentUser: false, participantType: $.EKParticipantTypePerson, ...more});
+          const me = who('Me', 'me@example.com', {isCurrentUser: true}), zoe = who('Zoé Berg', 'zoe@example.com');
+          const room = who('Room 4', 'room@example.com', {participantType: $.EKParticipantTypeRoom});
+          const event = (start, title, organizer, list) => ({status: 0, startDate: date(start), endDate: date(start + 60),
+            occurrenceDate: date(start), eventIdentifier: $(title), title: $(title), isAllDay: false, location: $(),
+            calendar: {title: $('Work')}, notes: $('Private note'), hasAttendees: list.length > 0, organizer,
+            attendees: {count: list.length, objectAtIndex: i => list[i]}});
+          const rows = [event(110, 'Site visit', me, [me, zoe, room, who('', 'tom@example.com')]), event(120, 'Planning', zoe, [me, zoe]),
+            event(130, 'Yoga', $(), []), event(140, 'Town hall', $(), Array.from({length: 23}, (_, i) => who('Guest ' + i, i + '@example.com'))),
+            ...(MANY ? Array.from({length: 9}, (_, i) => event(200 + i, 'Call ' + i, zoe, [me])) : [])];
+          return {predicateForEventsWithStartDateEndDateCalendars() {}, eventsMatchingPredicate() {
+            return {count: rows.length, objectAtIndex: i => rows[i]}; }};
+        }
+        """
+
+        def find(query="", many="false"):
+            script = macos.CALENDAR_EVENTS[macos.CALENDAR_EVENTS.index("function occurrences("):]
+            return asyncio.run(macos.run_jxa(macos.PRELUDE + fixture.replace("MANY", many) + script,
+                                             ["100000", "500000", "50", query], app="Test"))
+        day = {e["title"]: e for e in find()["events"]}
+        self.assertEqual(day["Site visit"]["people"], ["Zoé Berg", "tom@example.com"])      # not the owner, not the room
+        self.assertEqual(day["Planning"]["people"], ["Zoé Berg"])                           # named once
+        self.assertNotIn("people", day["Yoga"])
+        self.assertEqual((len(day["Town hall"]["people"]), day["Town hall"]["more_people"]), (20, 3))
+        self.assertNotIn("notes", day["Site visit"])
+        self.assertEqual([e["title"] for e in find("zoe")["events"]], ["Site visit", "Planning"])
+        self.assertEqual([e["title"] for e in find("planning zoe berg")["events"]], ["Planning"])
+        self.assertEqual({len(e.get("people", [])) for e in find(many="true")["events"]}, {0, 1, 2, 3})    # short in a long list
+
     def test_events_are_found_by_the_words_that_match_best(self):
         fixture = """
         function authorizedStore() { return {}; }

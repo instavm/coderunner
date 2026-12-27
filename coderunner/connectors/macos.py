@@ -165,6 +165,15 @@ function authorizedStore() {
   return $.EKEventStore.alloc.init;
 }
 function occurrences(store, start, end, notesLimit) {
+  // The names of everybody in an event except the owner, rooms and equipment.
+  const peopleIn = event => {
+    if (!event.hasAttendees) return [];
+    const all = [event.organizer], list = event.attendees;
+    for (let i = 0; i < list.count; i++) all.push(list.objectAtIndex(i));
+    return [...new Set(all.filter(p => p && !(p.isNil && p.isNil()) && !p.isCurrentUser &&
+      ![$.EKParticipantTypeRoom, $.EKParticipantTypeResource].includes(p.participantType))
+      .map(p => ObjC.unwrap(p.name) || ObjC.unwrap(p.URL.resourceSpecifier)).filter(Boolean))];
+  };
   const date = d => $.NSDate.dateWithTimeIntervalSince1970(d.getTime() / 1000);
   const predicate = store.predicateForEventsWithStartDateEndDateCalendars(date(start), date(end), null);
   const matches = store.eventsMatchingPredicate(predicate);
@@ -184,6 +193,7 @@ function occurrences(store, start, end, notesLimit) {
       start: from.getTime(), end: to.getTime(), all_day: !!event.isAllDay,
       location: ObjC.unwrap(event.location) || '', calendar: ObjC.unwrap(event.calendar.title) || ''};
     if (notesLimit) row.notes = (ObjC.unwrap(event.notes) || '').slice(0, notesLimit);
+    else row.people = peopleIn(event);
     events.push(row);
   }
   return events;
@@ -205,10 +215,13 @@ function eventsBetween(store, start, end, max, indexing, skipped) {
       if (!titles.length) continue;
       const starts = evs.startDate(), ends = evs.endDate(), locs = evs.location(), ids = evs.uid();
       const notes = indexing ? evs.description() : [], allDay = indexing ? [] : evs.alldayEvent();
+      let people = [];
+      try { if (!indexing) people = evs.attendees.displayName(); } catch (e) { if (fatal(e)) throw e; }
       for (let i = 0; i < titles.length; i++) {
         const row = {id: ids[i], title: titles[i] || '', start: starts[i].getTime(), end: ends[i].getTime(),
           all_day: allDay[i], location: locs[i] || '', calendar: name};
         if (indexing) row.notes = (notes[i] || '').slice(0, max);
+        else row.people = (people[i] || []).filter(Boolean);
         out.push(row);
       }
     } catch (e) {
@@ -226,14 +239,22 @@ function calendarRead(argv, indexing) {
   let out = eventsBetween(store, start, end, max, indexing, skipped);
   if (indexing) return JSON.stringify(out);
   const words = plain(argv[3]).split(/\s+/).filter(Boolean);
-  const score = event => { const text = plain(event.title + ' ' + event.location); return words.filter(w => text.includes(w)).length; };
+  const score = event => {
+    const text = plain([event.title, event.location, ...(event.people || [])].join(' '));
+    return words.filter(w => text.includes(w)).length;
+  };
   // Only the events that match the most words: "Dr Rao" should not bring every title with "dr" in it.
   const matching = events => {
     const best = Math.max(Math.ceil(words.length / 2), ...events.map(score));
     return events.filter(event => score(event) === best);
   };
-  const listed = events => events.sort((a, b) => a.start - b.start).slice(0, max).map(event => ({...event,
-    weekday: weekday(new Date(event.start)), start: iso(new Date(event.start)), end: iso(new Date(event.end))}));
+  const listed = events => {
+    const shown = events.sort((a, b) => a.start - b.start).slice(0, max), names = shown.length > 10 ? 3 : 20;
+    return shown.map(({people = [], ...event}) => ({...event, weekday: weekday(new Date(event.start)),
+      start: iso(new Date(event.start)), end: iso(new Date(event.end)),
+      ...(people.length ? {people: people.slice(0, names)} : {}),
+      ...(people.length > names ? {more_people: people.length - names} : {})}));
+  };
   if (words.length) out = matching(out);
   // Put coverage before the list so a long agenda cannot hide it when clipped.
   const result = {total: out.length, skipped_calendars: skipped};
@@ -854,9 +875,9 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
     return [
         tool("calendar_events", "calendar",
              "List Calendar events overlapping a time range. start/end are ISO 8601 (local time unless an offset "
-             "is given; end is exclusive). To find an event, give query, words from its title or place; without start "
-             "and end it looks a year ahead. later_events are matches after the range you gave. Check warnings, skipped "
-             "calendars and total before reporting availability.",
+             "is given; end is exclusive). To find an event, give query, words from its title or place or the people "
+             "in it; without start and end it looks a year ahead. later_events are matches after the range you gave. "
+             "Check warnings, skipped calendars and total before reporting availability.",
              _params({"query": STR, "start": STR, "end": STR, "max": INT}), CALENDAR_EVENTS, _calendar_events,
              untrusted=True, timeout=CALENDAR_TIMEOUT),
         tool("calendar_create", "calendar",
