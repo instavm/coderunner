@@ -45,7 +45,7 @@ TOOLS = {
     "compose": {"mail_draft"},
     "mail": {"mail_recent", "mail_read", "mail_draft"},
     "notes": {"notes_search", "notes_read", "notes_create"},
-    "reminders": {"reminders_list", "reminders_create"},
+    "reminders": {"reminders_list", "reminders_create", "reminders_complete"},
     "reader": {"file_read", "file_view", "file_listen"},
     "processing": {"files_copy", "files_search", "run_python", "check_file"},
     "routine": {"schedule_create", "schedule_list", "schedule_update"},

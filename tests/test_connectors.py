@@ -173,7 +173,7 @@ class SafetyTests(unittest.TestCase):
     def test_write_and_untrusted_flags(self):
         t = tools(None)
         self.assertEqual({n for n, tool in t.items() if tool.write},
-                         {"calendar_create", "reminders_create", "notes_create", "mail_draft", "mail_send", "settings_set",
+                         {"calendar_create", "reminders_create", "reminders_complete", "notes_create", "mail_draft", "mail_send", "settings_set",
                           "phone_call"})
         for name in ("mail_recent", "mail_read", "notes_search", "notes_read", "calendar_events", "contacts_find"):
             self.assertTrue(t[name].untrusted, name)
@@ -415,6 +415,54 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual(everything["total"], 5)
         self.assertNotIn("searched", everything)
         self.assertNotIn("later_events", everything)
+
+    def test_finished_reminders_come_latest_first_and_can_be_searched(self):
+        fixture = """
+        const rows = [['1', 'Pay the electricity bill', null, 'November', 20], ['2', 'Call the plumber', 8, '', null],
+          ['3', 'Water filter', null, '', 40], ['4', 'Water filter', null, '', 200], ['5', 'Buy paint', null, 'for the hall', null]];
+        for (let i = 0; i < 300; i++) rows.push(['x' + i, 'Old job ' + i, null, '', 400 + i]);
+        const ago = d => d === null ? null : new Date(2026, 5, 30 - d);
+        const some = rs => ({name: () => rs.map(r => r[1]), id: () => rs.map(r => r[0]), dueDate: () => rs.map(r => ago(r[2])),
+          completed: () => rs.map(r => r[4] !== null), body: () => rs.map(r => r[3]), priority: () => rs.map(() => 0),
+          completionDate: () => rs.map(r => ago(r[4])), whose: () => some(rs.filter(r => r[4] === null))});
+        function madeUpReminders() { return {lists: () => [{name: () => 'Home', reminders: some(rows)}]}; }
+        """
+        script = macos.REMINDERS_LIST.replace("Application('Reminders')", "madeUpReminders()") + fixture
+        self.assertNotIn("Application(", script)                # never the Reminders app of the Mac the tests run on
+
+        def find(**args):
+            argv = tools(None)["reminders_list"].build(args)
+            return asyncio.run(macos.run_jxa(script, argv, app="Test"))
+        every = find(include_completed=True)
+        self.assertEqual((len(every["reminders"]), every["total"]), (200, 305))
+        self.assertEqual([r["id"] for r in every["reminders"][:5]], ["2", "5", "1", "3", "4"])      # open, then the latest
+        self.assertEqual(every["reminders"][2]["completed_on"][:10], "2026-06-10")
+        self.assertNotIn("completed_on", every["reminders"][0])
+        self.assertEqual([r["id"] for r in find(query="water FILTER", include_completed=True)["reminders"]], ["3", "4"])
+        self.assertEqual([r["id"] for r in find(query="paint hall")["reminders"]], ["5"])           # title and notes
+        self.assertEqual([r["id"] for r in find()["reminders"]], ["2", "5"])
+
+    def test_completing_a_reminder_checks_its_title(self):
+        fixture = """
+        const kept = {a: {title: 'Call the plumber ', done: false}, b: {title: 'Buy milk', done: true}};
+        const reminder = id => ({name: () => kept[id].title, dueDate: () => null, completionDate: () => new Date(2026, 5, 3),
+          get completed() { return () => kept[id].done; }, set completed(v) { kept[id].done = v; }});
+        function madeUpReminders() { return {reminders: {byId: reminder}}; }
+        """
+        script = macos.REMINDERS_COMPLETE.replace("Application('Reminders')", "madeUpReminders()") + fixture
+        self.assertNotIn("Application(", script)                # never the Reminders app of the Mac the tests run on
+        tool = tools(None)["reminders_complete"]
+
+        def finish(**args):
+            return asyncio.run(macos.run_jxa(script, tool.build(args), app="Test"))
+        done = finish(id="a", title="Call the plumber")
+        self.assertEqual((done["changed"], done["completed"]), (True, True))
+        self.assertFalse(finish(id="b", title="Buy milk")["changed"])
+        with self.assertRaisesRegex(macos.ConnectorError, "Buy milk.*Nothing was changed"):
+            finish(id="b", title="Call the plumber")
+        with self.assertRaises(ValueError):
+            tool.build({"id": "a"})
+        self.assertIn("Call the plumber", tool.describe({"id": "a", "title": "Call the plumber"}))
 
     def test_a_search_that_finds_nothing_in_the_range_looks_further_and_days_are_named(self):
         fixture = """
