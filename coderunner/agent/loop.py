@@ -24,7 +24,7 @@ from ..core.llm import LLM, LLMError, consecutive_pages
 from ..safety.guard import WARNING as GUARD_WARNING
 from ..safety.policy import current_run
 from . import compaction, delivery, output_format, profile as owner_profile, recovery, skills, verify, web_focus
-from .digest import (INDEX_CHARS, OUTPUT_CHARS, Readings, browser_headers, cut_level, digest, is_cut, let_go,
+from .digest import (INDEX_CHARS, Readings, browser_headers, cut_level, digest, is_cut, let_go,
                      match_weights, normal_url, request_words, without_read_notes)
 from .journal import BROWSER_MOVED, INTERRUPTED, ctx_state, portable, restore_ctx
 from .recipes import Recipes, host_of, matches, save_from_run
@@ -583,6 +583,13 @@ MIN_MUST_FREED = 0.03
 MEDIUM_RESULT = 600
 KEEP_STEPS = 2
 DIGESTS = 0.4
+# Tables of the lists let go (every record's reference, name and short fields) may take TABLES of the low watermark on
+# top of that, while the conversation stays under TABLES_FIT of its room, so the next trim is still far away. On 24
+# recorded trims of a 57K conversation, key lines alone held 15% of the records its lists had shown.
+TABLES = 0.3
+TABLES_FIT = 0.45
+TABLE_FRAME = 320           # characters beside a table: its source, step, page position and row count
+TABLE_LEAST = 300           # and the least it is given beside a summary, enough for a page of short references
 SHORT_FIT = 0.6
 # A larger context (the owner's server at -c 131072 or 262144) trims later, at TRIM_AT of it, still in one go; past
 # SCALE_FROM the low watermark grows by LOW_WATER_BEYOND of the rest only, so what a trim leaves to read again stays
@@ -1177,6 +1184,42 @@ class Agent:
                 total -= len(text) - len(short)
                 removed.append((i, len(text) - len(short)))
 
+    def _keep_digests(self, trial: list[dict], messages: list[dict], base: float, size: int, known: list[int],
+                      removed: list[tuple[int, int]], words: frozenset[str] = frozenset()) -> None:
+        """What is kept of the results let go, within its share of the room: key lines first, then the tables of
+        the lists cut in this trim. messages: the conversation before it."""
+        share, extra = (part * low_water(base) * CHARS_PER_TOKEN for part in (DIGESTS, TABLES))
+        tables = sum(len(m["content"]) for m in trial if m.get("role") == "tool"
+                     and cut_level(m.get("content")) == 1 and "\nIndex: [[" in m["content"])
+        self._fit_digests(trial, share + min(extra, tables), removed, words)
+        left = (TABLES_FIT * base - (size - self._freed(removed, known))) * CHARS_PER_TOKEN
+        used = sum(len(m["content"]) for m in trial if m.get("role") == "tool" and cut_level(m.get("content")) in (1, 2))
+        self._add_tables(trial, messages, max(share - used, min(share + extra - used, left)), removed, words)
+
+    @staticmethod
+    def _add_tables(trial: list[dict], messages: list[dict], spare: float, removed: list[tuple[int, int]],
+                    words: frozenset[str] = frozenset()) -> None:
+        """The room the key lines leave (`spare` characters) goes to the lists cut in this trim: a table of every record
+        on the page (digest._record_index). Shared evenly between the lists that need it, a small one's rest going
+        to the others; a list whose table does not fit keeps its key lines, which say how many records they hold."""
+        numbers, wants = step_numbers(messages), []
+        for i in sorted({i for i, _ in removed}):
+            text = messages[i]["content"]
+            if shrunk(text) or cut_level(trial[i]["content"]) not in (1, 2):
+                continue
+            full = cut_down(text, numbers[i], words, index_chars=INDEX_CHARS)
+            if "\nIndex: [[" in full:
+                wants.append((len(full) - len(trial[i]["content"]), i))
+        for n, (_, i) in enumerate(sorted(wants)):
+            if spare <= 0:
+                return
+            text, before = messages[i]["content"], len(trial[i]["content"])
+            table = cut_down(text, numbers[i], words, index_chars=int(spare / (len(wants) - n)))
+            if "\nIndex: [[" in table and len(table) - before <= spare:
+                trial[i] = {**trial[i], "content": table}
+                spare -= len(table) - before
+                removed.append((i, before - len(table)))
+
     @staticmethod
     def _freed(removed: list[tuple[int, int]], known: list[int]) -> int:
         """Tokens a trim took away: the runtime's count for what it has read, the estimate for what is new."""
@@ -1199,13 +1242,6 @@ class Agent:
         must = size > FIT * room
         steps = [i for i, m in enumerate(messages) if m.get("tool_calls")]
         keep_from = steps[-KEEP_STEPS] if len(steps) >= KEEP_STEPS else 0
-        # Use only spare digest capacity for name/ID tables. Keep the same
-        # global watermark on small models and as more tool results accumulate.
-        slots = sum(m.get("role") == "tool" and isinstance(m.get("content"), str)
-                    and (len(m["content"]) > MEDIUM_RESULT or shrunk(m["content"]))
-                    for m in messages[:keep_from])
-        per_result = int(DIGESTS * low * CHARS_PER_TOKEN / max(slots, 1))
-        index_chars = max(0, per_result - OUTPUT_CHARS - 120)  # Leave space for the source tag and step marker.
         numbers, own = step_numbers(messages), own_results(messages)
         trial, removed = list(messages), []
         for least, pages_only in ((BIG_RESULT, True), (BIG_RESULT, False), (MEDIUM_RESULT, False)):
@@ -1216,7 +1252,7 @@ class Agent:
                 if (m.get("role") != "tool" or not isinstance(text, str) or len(text) <= least or shrunk(text)
                         or m.get("tool_call_id") in own or (pages_only and not text.startswith(PAGE_PREFIX))):
                     continue
-                short = cut_down(text, numbers[index], words, index_chars=index_chars)
+                short = cut_down(text, numbers[index], words)
                 if len(short) >= len(text):
                     continue
                 trial[index] = {**m, "content": short}
@@ -1226,7 +1262,7 @@ class Agent:
         if must and size - self._freed(removed, known) > FIT * room:
             removed += self._drop_old(trial, steps[-1] if steps else 0, pages_only=False, words=words)
         if removed:
-            self._fit_digests(trial, DIGESTS * low * CHARS_PER_TOKEN, removed, words)
+            self._keep_digests(trial, messages, base, size, known, removed, words)
         if not removed or (must and self._freed(removed, known) < MIN_MUST_FREED * base):
             return None
         freed = self._freed(removed, known)
@@ -1272,13 +1308,16 @@ class Agent:
         return kept + [m for m in tail if not (compaction.is_summary(m) or compaction.is_key_lines(m))]
 
     async def _shrink(self, ctx: RunContext, messages: list[dict], known: list[int], context: int, room: int,
-                      words: frozenset[str], head: int, step: int, force: str = "") -> dict | None:
+                      words: frozenset[str], head: int, step: int, force: str = "",
+                      unread: bool = False) -> dict | None:
         """The conversation compacted once it passes agent.compaction's threshold of its room, or at once when
         `force` says why (the runtime said its context is full): the model summarizes the work so far and the
         conversation becomes the instructions and the request (messages[:head]), that summary, the plan, the
         owner's words while it ran, and the latest steps verbatim. When the summary fails, times out or is not
-        one, the extractive trim (_trim) is made instead, in one go. Changes messages and known in place, writes
-        agent.compacted, and returns what it did (None when nothing changed)."""
+        one, the extractive trim (_trim) is made instead, in one go. unread: the latest results are not read yet and
+        do not fit with the rest. They are kept whole, and the summary is asked for from the conversation as the model
+        last had it. Changes messages and known in place, writes agent.compacted, and returns what it did (None when
+        nothing changed)."""
         base = min(context, room)
         size = self._size(messages, known)
         if not force and size <= compaction.threshold(base):
@@ -1289,6 +1328,9 @@ class Agent:
         held = min(base, size) if force else base
         cut = compaction.cut_point(messages, head, compaction.keep_tokens(held))
         summarized = [m for m in messages[head:cut or head] if not compaction.is_summary(m)]
+        read = len(messages)
+        if unread:
+            read = max((i for i, m in enumerate(messages) if m.get("tool_calls")), default=read)
         text, why, usage = "", "", {}
         fast = getattr(self.llm, "remote", False) and getattr(self.llm, "provider", "") != "openai"
         always_reasons = ctx.steady and not fast
@@ -1299,7 +1341,7 @@ class Agent:
         # room, summarize the original evidence with its cached prefix intact.
         repeated_reasoning = ctx.compaction.get("direct_reasoning") == 2
         if (not fast and not force and not skip_summary and held >= compaction.SUMMARY_MIN_ROOM
-                and size <= FIT * room
+                and (unread or size <= FIT * room)
                 and (repeated_reasoning or compaction.costly_summary(
                     ctx.compaction, size - known[1] if known[0] else 0))):
             trial, counts = list(messages), list(known)
@@ -1333,7 +1375,7 @@ class Agent:
                 if done:
                     self.svc.audit.write("agent.compacted", conversation=ctx.conversation, **record)
                 return done
-            text, why, usage = await self._summary(ctx, messages if not force else messages[:cut])
+            text, why, usage = await self._summary(ctx, messages[:cut] if force else messages[:read])
             if why:
                 ctx.compaction["fails"] = ctx.compaction.get("fails", 0) + 1
                 record.update(fallback=why, after=after_trim, seconds=round(time.monotonic() - started, 1),
@@ -1349,7 +1391,7 @@ class Agent:
         else:
             # Appended to the conversation as it is, so the runtime reads only the instruction; when the runtime
             # is full already, to the part before the cut (which it has read too, as the start of what it holds).
-            text, why, usage = await self._summary(ctx, messages if not force else messages[:cut])
+            text, why, usage = await self._summary(ctx, messages[:cut] if force else messages[:read])
             if why:
                 ctx.compaction["fails"] = ctx.compaction.get("fails", 0) + 1
         if why:
@@ -1379,6 +1421,11 @@ class Agent:
         plan = [{"role": "user", "content": PLAN_REMINDER + render_plan(ctx.plan)}] if ctx.plan else []
         # The summarized results' key lines, carried with those of earlier compactions: figures and links as given.
         blocks: list[str] = []
+        # The tables share their room, so that a fuller one of a page never costs another page all of its own.
+        lists = sum(m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > MEDIUM_RESULT
+                    for m in messages[head:cut])
+        lists += sum(len(compaction.key_blocks(m)) for m in messages[head:cut] if compaction.is_key_lines(m))
+        each = int(compaction.KEY_TOKENS * base * CHARS_PER_TOKEN / max(lists, 1)) - TABLE_FRAME
         for m in messages[head:cut]:
             if compaction.is_key_lines(m):
                 blocks += compaction.key_blocks(m)
@@ -1391,7 +1438,7 @@ class Agent:
                 if shrunk(content) or len(content) <= MEDIUM_RESULT:
                     line = content
                 else:
-                    line = cut_down(content, numbers[i], words, index_chars=INDEX_CHARS)
+                    line = cut_down(content, numbers[i], words, index_chars=min(INDEX_CHARS, max(each, TABLE_LEAST)))
                 if not line.endswith(DROPPED):
                     blocks.append(line.strip())
         keys = compaction.key_lines_message(blocks, base, words)
@@ -1440,10 +1487,11 @@ class Agent:
         if done is not None or not force:
             return done
         steps = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+        whole = list(messages)
         removed = self._drop_old(messages, steps[-1] if steps else 0, pages_only=False, words=words)
         if not removed:
             return None
-        self._fit_digests(messages, DIGESTS * low_water(min(context, room)) * CHARS_PER_TOKEN, removed, words)
+        self._keep_digests(messages, whole, min(context, room), size, known, removed, words)
         freed = self._freed(removed, known)
         known[1] = max(0, known[1] - int(sum(n for i, n in removed if i < known[0]) / CHARS_PER_TOKEN))
         return {"results": len(removed), "freed": freed, "before": size, "after": size - freed, "must": True}
@@ -3048,9 +3096,14 @@ class Agent:
                 final = ctx.interim or stopped_reply(ctx)
                 closing = recovery.PLAN_STUCK_ANSWER
                 break
-            over = self._size(messages, known) - FIT * room
-            if over > 0:
-                self._cut_step(messages, step_start, int(over * NEW_CHARS))
+            if self._size(messages, known) > FIT * room:
+                # What was read before makes way first, as it would at the next step. New results used to be cut here
+                # while old ones were still whole, and the model never saw the rows and figures at their end.
+                await self._shrink(ctx, messages, known, context, room, words, head, step, unread=True)
+                step_start = max((i + 1 for i, m in enumerate(messages) if m.get("tool_calls")), default=step_start)
+                over = self._size(messages, known) - FIT * room
+                if over > 0:
+                    self._cut_step(messages, step_start, int(over * NEW_CHARS))
             if ctx.images:
                 parts: list[dict] = [{"type": "text", "text": "Screenshot (untrusted page content):"}]
                 parts += [{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}

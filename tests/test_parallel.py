@@ -380,6 +380,35 @@ class RoomTests(unittest.IsolatedAsyncioTestCase):
             await svc.llm.aclose()
 
 
+    async def test_old_results_make_way_before_new_ones_are_cut(self):
+        with FakeOpenAI() as fake:
+            svc = Svc()
+            svc.llm = LLM(fake.base_url, "test")
+            svc.llm.context = 20000
+            svc.registry = build_registry(svc)
+
+            async def listed(args, ctx):
+                n = args["page"]
+                return "\n".join([f"Report {n}"] + [f"Line {i} of report {n}: nothing new." for i in range(240)]
+                                 + [f"Score of report {n}: {40 + n}"])
+            svc.registry.tools["report"] = Tool("report", "Read a report.", {
+                "type": "object", "properties": {"page": {"type": "integer"}}, "required": ["page"]}, listed)
+            agent = Agent(svc, svc.llm, svc.registry)
+
+            def step(*pages):
+                return {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"c{n}", "type": "function", "function": {"name": "report", "arguments": f'{{"page": {n}}}'}}
+                    for n in pages]}
+            fake.script = [step(1, 2), step(3, 4), step(5, 6), {"role": "assistant", "content": "Report 6 scores best."}]
+            with mock.patch.object(agent, "_room", return_value=16000):
+                await agent.run(RunContext(conversation="app:one"), "Which report scores best?")
+            sent = {m["tool_call_id"]: m["content"] for m in fake.requests[-1]["messages"] if m["role"] == "tool"}
+            for n in (5, 6):                        # the latest step is whole, to its last line
+                self.assertIn(f"Score of report {n}: {40 + n}", sent[f"c{n}"])
+                self.assertNotIn(loop_module.CUT, sent[f"c{n}"])
+            self.assertTrue(loop_module.shrunk(sent["c1"]))
+            await svc.llm.aclose()
+
     async def test_a_task_that_fills_its_room_answers_from_what_it_found(self):
         with FakeOpenAI() as fake:
             svc = Svc()

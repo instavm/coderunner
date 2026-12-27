@@ -10,6 +10,7 @@ whole text kept from it is given back, once. Neither when the model asks for it 
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -32,8 +33,10 @@ TAG = re.compile(r'^<untrusted source="([\w.-]+)">$')
 END = "</untrusted>"
 MARK = re.compile(r"^\[(?:page read at|output of) step \d+, (?:cut to its key lines|cut short|let go)\]$")
 SHORT_CHARS = 150           # of a digest cut again, when the digests together pass their share
-MOST = 1500                 # a result longer than this is never taken for a digest, whatever its second line says
-INDEX_CHARS = MOST - OUTPUT_CHARS - 180  # leave space for the source, step and table marker
+MOST = 3600                 # a result longer than this is never taken for a digest, whatever its second line says
+INDEX_CHARS = MOST - OUTPUT_CHARS - 400  # leave space for the source, step, row count and table marker
+VALUE_CHARS = 80            # a table's value at most: a city, a date, a street address, never a description
+ROW = "#"                   # numbers the rows of a list that has no reference of its own
 HEADER = re.compile(r"^(tab|url|title|navigated|note|list|dialog|new_tabs|closed_tabs|picked|tab_note|opened_instead|loaded|changed|matches): ?(.*)$")
 CURRENCY = r"(?:rs|inr|usd|eur|gbp|aed|aud|cad|sgd|jpy|cny|chf|dollars?|euros?|rupees?|pounds?)"
 MONEY = re.compile(rf"[₹$€£¥]\s?\d|\d\s?[₹$€£¥]|\b{CURRENCY}\b\.?\s?\d|\d[\d,.]*\s?{CURRENCY}\b|\d\s?/-", re.I)
@@ -233,12 +236,32 @@ def _record_json(obj) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def _printed_record(text: str) -> dict | None:
+    """The fields of one record a tool printed as Python does, Invoice(id='7', total=20.5): plain values only."""
+    if not re.match(r"[A-Za-z_]\w{0,60}\([A-Za-z_]\w{0,60}=", text):
+        return None
+    try:
+        call = ast.parse(text, mode="eval").body
+        if not isinstance(call, ast.Call) or call.args or any(k.arg is None for k in call.keywords):
+            return None
+        return {k.arg: ast.literal_eval(k.value) for k in call.keywords}
+    except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
+        return None
+
+
 def _labelled_rows(rows: list) -> list[dict]:
-    """Some tools render each record as one string of labelled lines."""
+    """Some tools render each record as one string: labelled lines, or the record as Python prints it."""
     records = []
     for item in rows:
         if not isinstance(item, str) or len(item) > 12000:
             return []
+        fields = _printed_record(item.strip())
+        if fields is not None:
+            if len(fields) < 2 or _ALERTS.intersection(map(_field_role, fields)) or (
+                    records and list(fields) != list(records[0])):
+                return []
+            records.append(fields)
+            continue
         fields = {}
         for line in item.strip().splitlines():
             label, sep, value = line.partition(":")
@@ -256,17 +279,37 @@ def _labelled_rows(rows: list) -> list[dict]:
     return records
 
 
+def _keyed_records(value: dict) -> list[dict]:
+    """The records of an object that holds each under its reference: {"a7": {...}, "b2": {...}}, all alike."""
+    items = list(value.values())
+    if len(items) < 3 or any(_field_role(key) in _ALERTS | _OUTCOMES for key in value):
+        return []
+    records = items if all(isinstance(v, dict) for v in items) else _labelled_rows(items)
+    if not records or any(r.keys() != records[0].keys() for r in records):
+        return []
+    if not records[0] or _ALERTS.intersection(map(_field_role, records[0])):
+        return []
+    ids = [key for key in records[0] if _reference(_field_role(key))]
+    if any(all(r[key] == name for name, r in zip(value, records)) for key in ids):
+        return records
+    # With another reference inside, which one names the record is not known.
+    return [] if ids else [{"id": key, **record} for key, record in zip(value, records)]
+
+
 def _identified_rows(items: list) -> list[dict]:
     """Keep labelled values together only when each record has an unambiguous reference."""
     records = _labelled_rows(items)
     if not records:
         return []
-    keys = [key for key in records[0] if _reference(key)]
+    # A reference some records leave empty (the message a mail answers) is not what names the record.
+    keys = [key for key in records[0] if _reference(key) and all(r[key] is not None for r in records)]
     if len(keys) != 1:
         return []
     key = keys[0]
+    if any(type(record[key]) not in (int, str) for record in records):
+        return []
     ids = {record[key] for record in records}
-    if len(ids) != len(records) or not all(0 < len(value) <= 64 for value in ids):
+    if len(ids) != len(records) or not all(0 < len(str(value)) <= 64 for value in ids):
         return []
     return records
 
@@ -299,8 +342,45 @@ def _comparison_columns(rows: list[dict], common: set[str], labels: list[str], w
     return sorted(fields | qualifiers)
 
 
+def _same_everywhere(rows: list[dict]) -> dict:
+    """The short values every record of a page shares, worth saying once and not in every row."""
+    return {k: v for k, v in rows[0].items() if type(v) in (str, int, float, bool) and v != ""
+            and len(str(v)) <= 48 and all(k in r and type(r[k]) is type(v) and r[k] == v for r in rows)}
+
+
+def _short_columns(rows: list[dict], common: set[str], used: list[str], words: frozenset[str]) -> list[str]:
+    """The other fields whose values are all short: those the request names or gives a value of, then the smallest
+    first. None when a warning or a status that does not fit would be left out of sight beside them."""
+    if any(key.lower() in _ALERTS for row in rows for key in row):
+        return []
+
+    def short(value):
+        return (value is None or type(value) in (int, bool) or isinstance(value, float) and math.isfinite(value)
+                or isinstance(value, str) and len(value) <= VALUE_CHARS)
+
+    fields = {k for k in common.difference(used) if all(short(r[k]) for r in rows)
+              and any(r[k] not in (None, "") for r in rows)}
+    context = _OUTCOMES | {"unit", "units", "currency", "currency_code", "currencycode"}
+    needed = {k for row in rows for k in row if k.lower() in context} - set(used)
+    if not needed <= fields:
+        return []
+    fields -= _same_everywhere(rows).keys() - needed
+    size = {k: sum(len(_record_json(r[k])) for r in rows) for k in fields}
+
+    def asked(key):
+        return bool(request_words(_field_role(key).replace("_", " ")) & words) or any(
+            (said := request_words(str(r[key]))) and said <= words for r in rows)
+
+    return sorted(needed) + sorted(fields - needed, key=lambda k: (not asked(k), size[k], k))
+
+
+def _numbered(rows: list[dict]) -> list[dict]:
+    return [{ROW: n, **r} for n, r in enumerate(rows, 1)]
+
+
 def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) -> str:
-    """Keep a complete lookup table when the next useful name isn't known at trim time."""
+    """Every record of a page in one table: its reference and name, then as many of its short fields as fit, those
+    asked for first. Which one matters next isn't known at trim time. Empty when not every record fits."""
     if budget < 60 or not 3 <= len(rows) <= 64:
         return ""
     if isinstance(rows[0], str):
@@ -314,12 +394,12 @@ def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) 
     fields = {_field_role(k): k for k in common}
     if len(fields) != len(common):
         return ""
-    ids = [k for name, k in fields.items() if name.endswith("_id")]
+    ids = [k for name, k in fields.items() if name.endswith("_id") and all(r[k] is not None for r in rows)]
     key = fields.get("id") or (ids[0] if len(ids) == 1 else None)
     labels = ("name", "display_name", "full_name", "title", "label", "subject")
     label = next((fields[k] for k in labels if k in fields), None)
     names = [label] if label else [fields[k] for k in ("first_name", "last_name") if k in fields]
-    if key and names:
+    if key:
         if any(type(r[key]) not in (int, str) or r[key] == ""
                or not all(isinstance(r[k], str) for k in names) for r in rows):
             return ""
@@ -327,6 +407,14 @@ def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) 
         # A basename alone can point to several different files. Keep exact
         # paths as a complete table or leave the index out altogether.
         key, names = "path", []
+    elif ROW in common:         # a table written here, or a part of one
+        key = ROW
+        if any(type(r[key]) is not int for r in rows):
+            return ""
+    elif not any(_reference(_field_role(k)) or k == "path" for r in rows for k in r) and all(
+            isinstance(r[k], str) for k in names for r in rows):
+        key, rows = ROW, _numbered(rows)
+        common = common | {ROW}
     else:
         return ""
     if len({r[key] for r in rows}) != len(rows):
@@ -340,11 +428,17 @@ def _record_index(rows: list, budget: int, words: frozenset[str] = frozenset()) 
     if len(base) > budget:
         return ""
     extra = _comparison_columns(rows, common, columns, words)
-    if extra:
-        full = table(columns + extra)
-        if len(full) <= budget:
-            return full
-    return base
+    if extra and len(table(columns + extra)) > budget:
+        extra = []
+    others = [k for k in _short_columns(rows, common, columns, words) if k not in extra]
+    needed = [k for k in others if k.lower() in _OUTCOMES or k.lower().startswith(("unit", "currency"))]
+    if len(table(columns + extra + needed)) <= budget:
+        extra += needed
+        for k in others[len(needed):]:
+            if len(table(columns + sorted([*extra, k]))) <= budget:
+                extra.append(k)
+    # References alone say nothing about the records.
+    return table(columns + sorted(extra)) if extra or names or key == "path" else ""
 
 
 def _page_position(envelope, value, recut: bool) -> str:
@@ -388,9 +482,9 @@ def _page_position(envelope, value, recut: bool) -> str:
     return "Pagination: " + text if state and len(text) <= 110 else ""
 
 
-def _index_matches(line: str, words: frozenset[str]) -> list[dict]:
-    """Recover a newly relevant ID before dropping an index on a second trim."""
-    if not words or len(line) > INDEX_CHARS:
+def _index_rows(line: str) -> list[dict]:
+    """The records of a table written here, to choose from again on a second trim."""
+    if len(line) > INDEX_CHARS:
         return []
     try:
         columns, *data = json.loads(line.removeprefix("Index: "))
@@ -403,7 +497,12 @@ def _index_matches(line: str, words: frozenset[str]) -> list[dict]:
     # checks unique identifiers, column names, value types and tag escaping.
     if _record_index(rows, len(line), request_words(" ".join(columns))) != line:
         return []
-    return [row for row in rows if any(request_words(str(v)) & words for v in row.values())]
+    return rows
+
+
+def _index_matches(line: str, words: frozenset[str]) -> list[dict]:
+    """Recover a newly relevant ID before dropping an index on a second trim."""
+    return [row for row in _index_rows(line) if any(request_words(str(v)) & words for v in row.values())]
 
 
 def index_excerpt(block: str, words: frozenset[str]) -> str:
@@ -413,12 +512,29 @@ def index_excerpt(block: str, words: frozenset[str]) -> str:
     lines = block.split("\n")
     if not TAG.match(lines[0]) or lines[-1] != END:
         return block
-    return "\n".join(line for line in lines if not line.startswith(("{", '"')) or request_words(line) & words)
+    return "\n".join(line for line in lines if not line.startswith("Rows: all ")
+                     and (not line.startswith(("{", '"')) or request_words(line) & words))
 
 
 _BASELINE = "Baseline only. Earlier state unknown."
 _CHANGED = "New or changed: "
 _COUNTS = re.compile(r"New or changed: ([0-9]{1,3})\. Previous rows not returned: ([0-9]{1,3})\.")
+
+
+_ROWS = re.compile(r"Rows: (?:all|[0-9]{1,3} of) ([0-9]{1,3})[.,]")
+
+
+def _rows_note(shown: int, total: int, brief: bool, left_out: list[str] | None = None,
+               same: dict | None = None) -> str:
+    """What a shortened list no longer shows. A model that read a page of ten contacts and was left with two of
+    them, unsaid, told its owner that nobody lived in the city the other eight lived in."""
+    if shown < total:
+        return f"Rows: {shown} of {total}." + ("" if brief else (
+            " The others are left out: read them again before saying something is not there."))
+    note = f"Rows: all {total}, short fields only."
+    for text in ("Same in all: " + _record_json(same) if same else "", "Left out: " + _record_json(left_out) if left_out else ""):
+        note += f" {text}." if text and len(text) <= 140 else ""
+    return note
 
 
 def _single_result(envelope: dict) -> bool:
@@ -436,6 +552,7 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
     """Keep a page's cursor and relevant records when a tool returned one long JSON line."""
     lines = []
     changed = set()
+    total = 0
     try:
         if recut and body:
             # A digest is a sample. Keep the original counts, even when only
@@ -450,6 +567,9 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
             if body and body[0].startswith("Pagination: "):
                 page = json.loads(body[0].removeprefix("Pagination: "))
                 body = body[1:]
+            if body and (counted := _ROWS.match(body[0])):
+                total = int(counted[1])
+                body = body[1:]
             index = body[0] if body and body[0].startswith("Index: [[") else ""
             rows = []
             for line in (body[1:] if index else body):
@@ -460,7 +580,7 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
                     line = line.removeprefix(_CHANGED)
                 rows.append(json.loads(line))
             if index:
-                for item in _index_matches(index, words):
+                for item in _index_rows(index):
                     key = next(iter(item))
                     if not any(isinstance(r, dict) and r.get(key) == item[key] for r in rows):
                         rows.append(item)
@@ -483,7 +603,11 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
     elif isinstance(value, dict):
         if field := indexed_field(value):
             # The range describes the rows. It isn't the list of records.
-            rows = [{key: item} if not isinstance(item, dict) else item for key, item in value[field].items()]
+            items = list(value[field].values())
+            rows = _identified_rows(items) or [
+                {key: item} if not isinstance(item, dict) else item for key, item in value[field].items()]
+        elif keyed := _keyed_records(value):
+            rows = keyed
         else:
             lists = [v for v in value.values() if isinstance(v, list)]
             if any(key.lower() in _ALERTS for key in value):
@@ -594,8 +718,42 @@ def _record_lines(body: list[str], words: frozenset[str], limit: int, *, recut: 
         if len(line) + 1 <= remaining:
             chosen.append((i, line))
             remaining -= len(line) + 1
-    if len(chosen) < len(rows) and (index := _record_index(rows, index_chars, words)):
-        lines.append(index)
+    total = max(total, len(rows))
+    if len(chosen) == total or total == 1:
+        return lines + [line for _, line in sorted(chosen)]
+    index = _record_index(rows, index_chars, words) if len(rows) == total else ""
+    if index:
+        columns = json.loads(index.removeprefix("Index: "))[0]
+        records = _labelled_rows(rows) if isinstance(rows[0], str) else rows
+        same = {k: v for k, v in _same_everywhere(records).items() if k not in columns}
+        note = _rows_note(total, total, False, [k for k in records[0] if k not in columns and k not in same], same)
+        # A complete table counts itself. What it leaves out is said when there is room for it too.
+        lines += [note, index] if len(note) + 1 + len(index) <= index_chars else [index]
+        # Beside the table a sample is worth its room only for what was asked, or for what changed.
+        chosen = [(i, line) for i, line in chosen
+                  if i + 1 in changed or request_words(line) & words and not (
+                      line.startswith("{") and json.loads(line).keys() <= set(columns))]
+        if columns[0] == ROW and ROW not in records[0]:
+            # Its number ties a sample to its row in the table, so a second cut does not count it twice.
+            space, numbered = sum(len(line) + 1 for _, line in chosen) + remaining, []
+            for i, line in chosen:
+                mark = _CHANGED if line.startswith(_CHANGED) else ""
+                line = mark + _record_json({ROW: i + 1, **json.loads(line.removeprefix(mark))})
+                if len(line) + 1 <= space:
+                    numbered.append((i, line))
+                    space -= len(line) + 1
+            chosen = numbered
+    elif chosen or lines:
+        # The count takes its room from the least relevant samples, never from the best one.
+        def fits(brief):
+            return len(_rows_note(len(chosen), total, brief)) < remaining
+
+        brief = recut or limit <= SHORT_CHARS
+        while not fits(brief) and len(chosen) > 1:
+            remaining += len(chosen.pop()[1]) + 1
+        # One long row can fill a second cut. The short count is said all the same.
+        if fits(brief) or fits(True) or not changed:
+            lines.append(_rows_note(len(chosen), total, not fits(brief) or brief))
     return lines + [line for _, line in sorted(chosen)]
 
 
@@ -644,7 +802,7 @@ def digest(text: str, step: int, words: frozenset[str] = frozenset(), short: boo
                 body[-1]):
             continuation = [body.pop()]
             limit -= len(continuation[0]) + 1
-        extra = 0 if short else min(INDEX_CHARS, index_chars, len(text) // 4)
+        extra = 0 if short else min(INDEX_CHARS, index_chars, len(text) // 2)
         kept = _record_lines(body, words, limit, recut=short and is_cut(text), index_chars=extra) if tag else []
         if not kept:
             if short and is_cut(text):
