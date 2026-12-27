@@ -70,7 +70,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         self.runner.stdout = {"contacts": [{"name": "Ravi Kumar", "emails": ["ravi@example.org"], "email_labels": ["work"],
                                             "phones": ["+1 415 555 0142"], "phone_labels": ["mobile"]}], "total": 1}
         ctx = self.ctx("send Ravi the invoice")
-        await self.registry.invoke("contacts_find", {"name": "Ravi"}, ctx)
+        await self.registry.invoke("contacts_find", {"query": "Ravi"}, ctx)
         await self.registry.invoke("mail_send", {**args, "to": "ravi@example.org"}, ctx)
         self.assertNotIn("Check ", self.asked[-1].summary)
         await self.registry.invoke("phone_call", {"number": "(415) 555-0142", "name": "Ravi"}, ctx)

@@ -54,7 +54,7 @@ class ArgvTests(unittest.IsolatedAsyncioTestCase):
         self.assert_only_argv(argv, HOSTILE, HOSTILE + "b")
         self.assertEqual(argv[6:8], ["a@example.com\nb@example.com", "c@example.com"])
         for name, args in (("notes_search", {"query": HOSTILE}), ("notes_read", {"id": HOSTILE}),
-                           ("contacts_find", {"name": HOSTILE}), ("reminders_list", {"list": HOSTILE}),
+                           ("contacts_find", {"query": HOSTILE}), ("reminders_list", {"list": HOSTILE}),
                            ("mail_recent", {"mailbox": HOSTILE}), ("mail_recent", {"query": HOSTILE}), ("mail_read", {"id": 42, "mailbox": HOSTILE})):
             runner.stdout = {}
             await t[name].call(args)
@@ -257,7 +257,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         runner = FakeRunner({"contacts": [{"name": "Sam", "organization": "", "phones": ["+1 555 0100"],
                                            "phone_labels": ["_$!<Mobile>!$_"], "emails": ["sam@example.com"],
                                            "email_labels": ["work"]}], "total": 1})
-        result = await tools(runner)["contacts_find"].call({"name": "Sam"})
+        result = await tools(runner)["contacts_find"].call({"query": "Sam"})
         self.assertEqual(result["contacts"][0]["phones"], [{"label": "Mobile", "value": "+1 555 0100"}])
         self.assertEqual(result["contacts"][0]["emails"], [{"label": "work", "value": "sam@example.com"}])
 
@@ -442,6 +442,41 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in find("ZOE")["messages"]], [7])
         self.assertEqual(find("invoice"), {"total": 0, "messages": [], "other_mailboxes": ["Archive"]})
         self.assertEqual([m["id"] for m in find("invoice", "Archive")["messages"]], [3])
+
+    def test_contacts_are_found_by_what_they_do_and_where_they_live(self):
+        fixture = """
+        const cards = [['Søren Åkesson', '', 'Leeds Heating and Water', 'Plumber', 'Leeds', 'United Kingdom'],
+          ['Anna Plumber', '', 'Bakery', '', 'York', 'United Kingdom'], ['Olu Ade', 'Lulu', 'Studio 9', 'Piano Teacher', 'Lagos', 'Nigeria'],
+          ...Array.from({length: 40}, (_, i) => ['Friend ' + i, null, null, null, null, null])];
+        const list = rows => { const at = n => () => rows.map(r => r[n]), many = n => () => rows.map(r => r[n] ? [r[n]] : []);
+          return {name: at(0), nickname: at(1), organization: at(2), jobTitle: at(3), department: () => { throw Error('unreadable'); },
+            id: () => rows.map((_, i) => 'id' + i), addresses: {city: many(4), country: many(5)},
+            phones: {value: many(0), label: many(0)}, emails: {value: many(0), label: many(0)},
+            whose: q => list(rows.filter(r => r[0].toLowerCase().includes(q.name._contains.toLowerCase())))}; };
+        function madeUpContacts() { return {people: list(cards)}; }
+        """
+        script = macos.CONTACTS_FIND.replace("Application('Contacts')", "madeUpContacts()") + fixture
+        self.assertNotIn("Application(", script)            # never the Contacts app of the Mac the tests run on
+
+        def find(query, limit="25"):
+            return macos._contacts(asyncio.run(macos.run_jxa(script, [query, limit], app="Test")))
+
+        def names(query):
+            return [person["name"] for person in find(query)["contacts"]]
+        self.assertEqual(names("Plumb"), ["Anna Plumber"])                       # a name comes before anything else
+        self.assertEqual(names("leeds plumber"), ["Søren Åkesson", "Anna Plumber"])         # best match first
+        self.assertEqual(names("piano teacher"), ["Olu Ade"])
+        self.assertEqual(names("Lagos"), ["Olu Ade"])
+        self.assertEqual(names("lulu"), ["Olu Ade"])
+        self.assertEqual(names("akesson"), ["Søren Åkesson"])
+        self.assertEqual({key: find("Olu")["contacts"][0][key] for key in ("organization", "job_title", "city")},
+                         {"organization": "Studio 9", "job_title": "Piano Teacher", "city": "Lagos"})
+        self.assertNotIn("city", find("Friend 7")["contacts"][0])
+        self.assertEqual((find("Friend", "5")["total"], len(find("Friend", "5")["contacts"])), (40, 5))
+        nobody = find("astronaut")
+        self.assertEqual((nobody["contacts"], nobody["total"]), ([], 0))
+        self.assertIn("job title, department, city or country of the 43 contacts", nobody["note"])
+        self.assertEqual(names("?"), [])
 
     def test_argv_round_trip_through_osascript(self):
         values = [HOSTILE, "-e", "--", "", "é ✓\nsecond line"]
