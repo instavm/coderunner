@@ -298,6 +298,27 @@ class ScriptSyntaxTests(unittest.TestCase):
                                          "-e", script], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
+    def test_notes_without_a_query_are_the_last_changed_ones(self):
+        fixture = """
+        const rows = [['a', 'Old', 'first', 1], ['b', 'New', 'the shelf is 82 cm wide', 9], ['c', 'Middle', 'shelf', 5]];
+        const some = rs => ({id: () => rs.map(r => r[0]), name: () => rs.map(r => r[1]),
+          modificationDate: () => rs.map(r => new Date(2026, 0, r[3])),
+          byId: id => ({plaintext: () => rows.find(r => r[0] === id)[2]}),
+          whose: q => some(rs.filter(r => r[2].includes(q._or[1].plaintext._contains)))});
+        function madeUpNotes() { return {notes: some(rows)}; }
+        """
+        script = macos.NOTES_SEARCH.replace("Application('Notes')", "madeUpNotes()") + fixture
+        self.assertNotIn("Application(", script)                # never the Notes app of the Mac the tests run on
+
+        def find(args):
+            argv = tools(None)["notes_search"].build(args)
+            return asyncio.run(macos.run_jxa(script, argv, app="Test"))
+        latest = find({"limit": 2})
+        self.assertEqual(([n["name"] for n in latest["notes"]], latest["total"]), (["New", "Middle"], 3))
+        self.assertEqual(latest["notes"][0]["snippet"], "the shelf is 82 cm wide")
+        self.assertTrue(latest["notes"][0]["modified"].startswith("2026-01-09"))
+        self.assertEqual([n["name"] for n in find({"query": "first"})["notes"]], ["Old"])
+
     def test_calendar_occurrences_use_local_times_and_separate_moved_instances(self):
         # Use real NSDate bridging with an in-memory event list. Never open the calendar store.
         fixture = r"""
