@@ -420,6 +420,23 @@ class ScriptSyntaxTests(unittest.TestCase):
         self.assertEqual([e["title"] for e in find("dentist", 60)["events"]], ["Dentist, cleaning"])
         self.assertNotIn("later_events", find("team", 14))
 
+    def test_a_mail_names_the_files_attached_to_it(self):
+        fixture = """
+        const mail = names => ({subject: () => 'Papers', sender: () => 'Lena', dateReceived: () => new Date(0), readStatus: () => true,
+          content: () => 'See the file.', toRecipients: {address: () => []}, ccRecipients: {address: () => []},
+          mailAttachments: {name: () => { if (!names) throw Error('unreadable'); return names; }}});
+        const mails = {1: mail(['contract.pdf', 'plan.png']), 2: mail([]), 3: mail(null)};
+        function madeUpMail() { return {inbox: {messages: {whose: q => () => [mails[q.id]]}}}; }
+        """
+        script = macos.MAIL_READ.replace("Application('Mail')", "madeUpMail()") + fixture
+        self.assertNotIn("Application(", script)                # never the Mail app of the Mac the tests run on
+
+        def read(number):
+            return asyncio.run(macos.run_jxa(script, [str(number), "inbox"], app="Test"))
+        self.assertEqual(read(1)["attachments"], ["contract.pdf", "plan.png"])
+        self.assertNotIn("attachments", read(2))
+        self.assertEqual((read(3)["content"], "attachments" in read(3)), ("See the file.", False))
+
     def test_reminders_name_the_weekday_they_are_due(self):
         fixture = """
         function madeUpReminders() {

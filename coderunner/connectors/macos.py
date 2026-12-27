@@ -441,9 +441,11 @@ function run(argv) {
   const found = mailbox(Mail, boxName).messages.whose({id: Number(idStr)})();
   if (!found.length) throw new Error('No message with id ' + idStr + ' in ' + JSON.stringify(boxName));
   const m = found[0];
+  let files;
+  try { files = m.mailAttachments.name(); } catch (e) { if (fatal(e)) throw e; }
   return JSON.stringify({id: Number(idStr), subject: m.subject() || '', sender: m.sender() || '',
     to: m.toRecipients.address(), cc: m.ccRecipients.address(), date: iso(m.dateReceived()), read: m.readStatus(),
-    content: m.content() || ''});
+    ...(files && files.length ? {attachments: files.slice(0, 20)} : {}), content: m.content() || ''});
 }
 """
 
@@ -911,8 +913,9 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              lambda a: [_text(a, "mailbox") or "inbox", str(_int(a, "limit", 20, 1, 50)), _flag(a, "unread_only"),
                         _text(a, "query")],
              untrusted=True, post=_redact_recent),
-        tool("mail_read", "mail", "Read one Mail message by id (from mail_recent; give the same mailbox). Codes and "
-             "sign-in links are redacted.", _params({"id": INT, "mailbox": STR}, ["id"]), MAIL_READ,
+        tool("mail_read", "mail", "Read one Mail message by id (from mail_recent; give the same mailbox). Names "
+             "attached files but cannot open them. Codes and sign-in links are redacted.",
+             _params({"id": INT, "mailbox": STR}, ["id"]), MAIL_READ,
              lambda a: [_message_id(a), _text(a, "mailbox") or "inbox"],
              untrusted=True, post=_redact_message),
         tool("mail_draft", "mail",
