@@ -336,7 +336,7 @@ NOTES_SEARCH = PRELUDE + r"""
 function run(argv) {
   const [query, limitStr] = argv;
   const N = Application('Notes');
-  const hits = N.notes.whose({_or: [{name: {_contains: query}}, {plaintext: {_contains: query}}]});
+  const hits = query ? N.notes.whose({_or: [{name: {_contains: query}}, {plaintext: {_contains: query}}]}) : N.notes;
   const ids = hits.id();
   if (!ids.length) return JSON.stringify({notes: [], total: 0});
   const names = hits.name(), mods = hits.modificationDate();
@@ -897,9 +897,11 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
              _params({"title": STR, "due": STR, "notes": STR, "list": STR}, ["title"]), REMINDERS_CREATE, _reminders_create,
              write=True, summary=_describe_reminders_create,
              done=lambda a: f"Created the reminder “{a['title']}”"),
-        tool("notes_search", "notes", "Search Notes by title or text. Returns id, name and a snippet.",
-             _params({"query": STR, "limit": INT}, ["query"]), NOTES_SEARCH,
-             lambda a: [_text(a, "query", True), str(_int(a, "limit", 10, 1, 50))], untrusted=True),
+        tool("notes_search", "notes",
+             "Search Notes by title or text, or list the notes changed last by leaving out query. Returns id, name, "
+             "the time of the last change and a snippet, newest first.",
+             _params({"query": STR, "limit": INT}), NOTES_SEARCH,
+             lambda a: [_text(a, "query"), str(_int(a, "limit", 10, 1, 50))], untrusted=True),
         tool("notes_read", "notes", "Read a note's full text by id (from notes_search).",
              _params({"id": STR}, ["id"]), NOTES_READ, lambda a: [_text(a, "id", True)], untrusted=True),
         tool("notes_create", "notes", "Create a note from a title and plain-text body.",
