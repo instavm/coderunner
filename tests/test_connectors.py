@@ -414,6 +414,36 @@ class ScriptSyntaxTests(unittest.TestCase):
         with self.assertRaisesRegex(ConnectorError, "Offline"):
             lookup(macos.CALENDAR_RANGE)
 
+    def test_sent_mail_is_found_by_the_people_it_went_to(self):
+        fixture = """
+        const rows = [...Array.from({length: 30}, (_, i) => [i + 100, 'Update ' + i, [['Shop', 'shop@example.com']]]),
+          [5, 'Keys', [['Zoé Berg', 'zoe@example.com'], ['', 'office@flat.example']]], [7, 'Zoe came by', [['Tom', 'tom@example.com']]],
+          [9, 'Unreadable', null]];
+        const mail = r => ({toRecipients: {name: () => r[2].map(p => p[0]), address: () => r[2].map(p => p[1])}});
+        const box = rows => ({messages: Object.assign(rows.map(mail), {id: () => rows.map(r => r[0]), subject: () => rows.map(r => r[1]),
+          sender: () => rows.map(() => 'Me <me@example.com>'), dateReceived: () => rows.map(r => new Date(Date.UTC(2026, 0, 1 + r[0]))),
+          readStatus: () => rows.map(() => true)})});
+        const account = {mailboxes: {name: () => ['Sent Items'], whose: q => () => q.name === 'Sent Items' ? [box(rows)] : []}};
+        function madeUpMail() { return {sentMailbox: box(rows), inbox: box(rows), accounts: () => [account]}; }
+        """
+        script = macos.MAIL_RECENT.replace("Application('Mail')", "madeUpMail()") + fixture
+        self.assertNotIn("Application(", script)                # never the Mail app of the Mac the tests run on
+
+        def find(query="", mailbox="sent", limit="20"):
+            return asyncio.run(macos.run_jxa(script, [mailbox, limit, "", query], app="Test"))
+        zoe = find("zoe")
+        self.assertEqual([(m["id"], m["to"]) for m in zoe["messages"]],
+                         [(7, ["Tom <tom@example.com>"]), (5, ["Zoé Berg <zoe@example.com>", "office@flat.example"])])
+        self.assertNotIn("sender", zoe["messages"][0])          # the owner wrote all of these
+        self.assertNotIn("recipients_searched", zoe)            # every message was looked at
+        self.assertEqual([m["id"] for m in find("office@flat.example")["messages"]], [5])
+        self.assertEqual(find("me@example.com keys")["total"], 1)
+        self.assertEqual(find(limit="1")["messages"][0]["to"], ["Shop <shop@example.com>"])
+        self.assertEqual(find("nobody")["total"], 0)
+        self.assertEqual(find("zoe", "Sent Items"), zoe)
+        inbox = find("zoe", "inbox")["messages"]
+        self.assertEqual([(m["id"], m["sender"], "to" in m) for m in inbox], [(7, "Me <me@example.com>", False)])
+
     def test_mail_search_covers_the_whole_mailbox_and_names_the_others(self):
         fixture = """
         const day = n => new Date(Date.UTC(2026, 0, 1 + n));
