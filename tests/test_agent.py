@@ -1636,6 +1636,57 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((llm.think_kwargs, llm.steady_thinking), ({}, True))
         await llm.aclose()
 
+    async def test_a_model_that_writes_line_breaks_for_names_may_not_write_three_in_a_row(self):
+        import httpx
+        steady, sent, served = True, [], "test"
+        ids = {"\n\n\n": [19], "\n\n\n\n": [17], " \n\n\n": [220, 19]}        # the last is two tokens: left alone
+
+        def handler(request):
+            body = json.loads(request.content)
+            if request.url.path == "/tokenize":
+                return httpx.Response(200, json={"tokens": ids.get(body["content"], [1, 2])})
+            if request.url.path == "/apply-template":
+                level = "0" if steady and body.get("reasoning_effort") == "none" else "0.9"
+                return httpx.Response(200, json={"prompt": f"effort {level} {body['messages'][-1]['content']}"})
+            sent.append(body)
+            if body["model"] != served:
+                return httpx.Response(404, json={"error": {"message": f"model {body['model']} not found"}})
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+        async def client():
+            llm = LLM("http://127.0.0.1:9/v1", "test")
+            await llm._client.aclose()
+            llm._client = httpx.AsyncClient(base_url=llm.base_url, transport=httpx.MockTransport(handler))
+            await llm.settle_thinking()
+            return llm
+
+        ask = [{"role": "user", "content": "Who wrote Wolf Hall?"}]
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
+        llm = await client()
+        await llm.chat(ask, tools)
+        await llm.chat(ask)
+        self.assertEqual([body.get("logit_bias") for body in sent], [[[19, False], [17, False]], None])
+        # Another model on the same server: the numbers would mean other words there.
+        served = "newer"
+
+        async def rename():
+            return "newer"
+        llm.rename = rename
+        sent.clear()
+        await llm.chat(ask, tools)
+        await llm.chat(ask, tools)
+        self.assertEqual([(body["model"], "logit_bias" in body) for body in sent],
+                         [("test", True), ("newer", False), ("newer", False)])
+        await llm.aclose()
+        # A model whose thinking can be switched off is left as it is.
+        steady, served = False, "test"
+        sent.clear()
+        llm = await client()
+        self.assertFalse(llm.steady_thinking)
+        await llm.chat(ask, tools)
+        self.assertNotIn("logit_bias", sent[0])
+        await llm.aclose()
+
     async def test_a_run_at_its_step_budget_posts_an_interim_answer_and_carries_on_for_three_budgets_at_most(self):
         from coderunner.agent import loop as loop_module
         step = tool_call("run_python", {"code": "print(1)"})
