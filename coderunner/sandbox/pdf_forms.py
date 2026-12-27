@@ -381,3 +381,178 @@ def ocr(source, destination, *, language="eng"):
         _verify_copy(source, saved, doc, added)
         os.link(saved, target)
     return {"pages": len(doc.pages), "pages_with_added_text": len(added)}
+
+
+def _unsigned(source):
+    doc = PdfReader(source)
+    if doc.is_encrypted:
+        raise ValueError("Unlock the PDF first")
+    signed = any(f.get("/FT") == "/Sig" and f.get("/V") for f in (doc.get_fields() or {}).values())
+    if signed or "/Perms" in doc.root_object:
+        raise ValueError("This PDF carries a digital signature. Any change would break it")
+    if not doc.pages:
+        raise ValueError("Empty PDF")
+    return doc
+
+
+def _font(text):
+    """A standard font where it has every character, else one of the workspace that has."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    try:
+        text.encode("cp1252")
+        return "Helvetica"
+    except UnicodeEncodeError:
+        pass
+    for path in sorted(Path("/usr/share/fonts").rglob("*.ttf"), key=lambda p: (p.name != "DejaVuSans.ttf", p.name)):
+        try:
+            font = TTFont(path.stem, str(path))
+        except Exception:
+            continue
+        if all(ord(c) in font.face.charToGlyph for c in text if not c.isspace()):
+            pdfmetrics.registerFont(font)
+            return path.stem
+    raise ValueError("No installed font has all of these characters")
+
+
+def _place(at, width, height, page_width, page_height):
+    """Lower left corner of a box of this size, for a named place or for given points."""
+    if not isinstance(at, str):
+        x, y = at
+        return float(x), float(y)
+    words = at.lower().replace("-", " ").split()
+    if not words or any(w not in ("top", "middle", "bottom", "left", "center", "centre", "right") for w in words):
+        raise ValueError("at is (x, y) in points from the lower left, or a place such as 'bottom center' or 'top right'")
+    margin = 24
+    x = margin if "left" in words else page_width - width - margin if "right" in words else (page_width - width) / 2
+    y = page_height - height - margin if "top" in words else margin if "bottom" in words else (page_height - height) / 2
+    return x, y
+
+
+def stamp(source, destination, *, text=None, image=None, at="bottom center", size=None, pages=None, opacity=1, angle=0):
+    """Put a line of text or a picture on pages, above what is there. {page} and {pages} in text are the numbers."""
+    import io
+    import math
+    import pypdfium2 as pdfium
+    from PIL import Image, ImageChops
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.pdfgen.canvas import Canvas
+
+    source, target = Path(source), Path(destination)
+    if (text is None) == (image is None):
+        raise ValueError("Give either text or image")
+    if text is not None and (not isinstance(text, str) or not text.strip() or not text.isprintable()):
+        raise ValueError("text is one printable line")
+    if not 0 < opacity <= 1:
+        raise ValueError("opacity is above 0 and at most 1")
+    doc = _unsigned(source)
+    count = len(doc.pages)
+    chosen = list(range(1, count + 1)) if pages is None else [pages] if isinstance(pages, int) else list(pages)
+    if not chosen or any(not isinstance(n, int) or not 1 <= n <= count for n in chosen):
+        raise ValueError(f"pages are numbers from 1 to {count}")
+    if image is not None:
+        with Image.open(image) as picture:
+            picture.load()
+            picture = picture.copy()
+        if size is None:
+            size = (120, 120 * picture.height / picture.width)
+        elif isinstance(size, (int, float)):
+            size = (size, size * picture.height / picture.width)
+        picture = ImageReader(picture)
+    elif size is not None and not isinstance(size, (int, float)):
+        raise ValueError("size of text is its font size in points")
+    writer = PdfWriter(clone_from=doc)
+    areas, said = {}, {}
+    for n in dict.fromkeys(chosen):
+        page = writer.pages[n - 1]
+        if page.rotation:
+            page.transfer_rotation_to_content()
+        left, bottom = map(float, page.cropbox.lower_left)
+        page_width, page_height = float(page.cropbox.width), float(page.cropbox.height)
+        if image is None:
+            line = text.replace("{pages}", str(count)).replace("{page}", str(n))
+            font, points = _font(line), size or 11
+            width, height = stringWidth(line, font, points), points
+            said[n] = line
+        else:
+            width, height = map(float, size)
+        x, y = _place(at, width, height, page_width, page_height)
+        turn = math.radians(angle)
+        wide = abs(width * math.cos(turn)) + abs(height * math.sin(turn))
+        high = abs(width * math.sin(turn)) + abs(height * math.cos(turn))
+        middle = x + width / 2, y + height / 2
+        area = middle[0] - wide / 2, middle[1] - high / 2, middle[0] + wide / 2, middle[1] + high / 2
+        if width <= 0 or height <= 0 or area[0] < -1 or area[1] < -1 or area[2] > page_width + 1 or area[3] > page_height + 1:
+            raise ValueError(f"It does not fit on page {n} ({page_width:.0f} by {page_height:.0f} points)")
+        layer = io.BytesIO()
+        canvas = Canvas(layer, pagesize=(left + page_width, bottom + page_height))
+        canvas.translate(left + middle[0], bottom + middle[1])
+        canvas.rotate(angle)
+        canvas.setFillAlpha(opacity)
+        if image is None:
+            canvas.setFont(font, points)
+            canvas.drawString(-width / 2, -height / 2 + points * 0.2, line)
+        else:
+            canvas.drawImage(picture, -width / 2, -height / 2, width, height, mask="auto")
+        canvas.save()
+        layer.seek(0)
+        page.merge_page(PdfReader(layer).pages[0])
+        areas[n] = area
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        saved = Path(folder) / "result.pdf"
+        writer.write(saved)
+        copy = PdfReader(saved)
+        if len(copy.pages) != count:
+            raise ValueError("Saved page count changed")
+        with pdfium.PdfDocument(source) as before, pdfium.PdfDocument(saved) as after:
+            for n, page in enumerate(copy.pages, 1):
+                if n in said and not angle and "".join(said[n].split()) not in "".join((page.extract_text() or "").split()):
+                    raise ValueError(f"The text is not on page {n}")
+                old, new = before[n - 1], after[n - 1]
+                try:
+                    a, b = _render(old, 1), _render(new, 1)
+                finally:
+                    old.close()
+                    new.close()
+                changed = a.size != b.size or ImageChops.difference(a, b).getbbox()
+                if n not in areas:
+                    if changed:
+                        raise ValueError(f"Page {n} changed")
+                    continue
+                if a.size != b.size:
+                    raise ValueError(f"The size of page {n} changed")
+                x0, y0, x1, y1 = areas[n]
+                box = x0 - 3, a.height - y1 - 3 - (size if isinstance(size, (int, float)) else 11) / 2, x1 + 3, a.height - y0 + 5
+                if changed and (changed[0] < box[0] - 1 or changed[1] < box[1] - 1 or changed[2] > box[2] + 1 or changed[3] > box[3] + 1):
+                    raise ValueError(f"Something else on page {n} changed")
+        os.link(saved, target)
+    return {"pages": count, "stamped": list(areas), "box": [round(v, 1) for v in areas[chosen[0]]]}
+
+
+def clean(source, destination):
+    """Remove author, title, dates, programs and XMP from a PDF. Its pages stay as they are."""
+    import pikepdf
+
+    source, target = Path(source), Path(destination)
+    original = _unsigned(source)
+    removed = sorted(str(k).lstrip("/") for k in (original.metadata or {}))
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        saved = Path(folder) / "result.pdf"
+        with pikepdf.Pdf.open(source) as doc:
+            if "/Info" in doc.trailer:
+                del doc.trailer["/Info"]
+            for item in doc.objects:
+                if isinstance(item, (pikepdf.Dictionary, pikepdf.Stream)):
+                    for key in ("/Metadata", "/PieceInfo"):
+                        if key in item:
+                            del item[key]
+                            removed.append("XMP" if key == "/Metadata" else "PieceInfo")
+            doc.save(saved)
+        with pikepdf.Pdf.open(saved) as doc:
+            if "/Info" in doc.trailer or any("/Metadata" in i for i in doc.objects if isinstance(i, (pikepdf.Dictionary, pikepdf.Stream))):
+                raise ValueError("Some details remain")
+        _verify_copy(source, saved, original, set())
+        os.link(saved, target)
+    return {"pages": len(original.pages), "removed": list(dict.fromkeys(removed))}
