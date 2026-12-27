@@ -170,12 +170,13 @@ elif low.endswith(".pdf"):
             buf = io.BytesIO(); img.convert("RGB").save(buf, "JPEG", quality=70)
             out["images"].append(base64.b64encode(buf.getvalue()).decode())
 elif low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".icns", ".bmp", ".tiff")):
-    from PIL import Image
-    img = Image.open(path)
-    out["pages"] = 1
-    if blank(img):
-        out["blank"].append(1)
-    img.thumbnail((1000, 1000))
+    from PIL import Image, ImageOps
+    with Image.open(path) as source:
+        out["pages"] = 1
+        if blank(source):
+            out["blank"].append(1)
+        source.thumbnail((1000, 1000))
+        img = ImageOps.exif_transpose(source)
     buf = io.BytesIO(); img.convert("RGB").save(buf, "JPEG", quality=70)
     out["images"].append(base64.b64encode(buf.getvalue()).decode())
 elif low.endswith((".zip", ".docx", ".xlsx", ".pptx")):

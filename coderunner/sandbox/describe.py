@@ -18,6 +18,25 @@ def describe(path, output=False):
 
         with Image.open(path) as image:
             facts.update(format=image.format, size=image.size, mode=image.mode)
+            # A camera may store the pixels sideways. Keep the original dimensions
+            # for pixel operations and describe how the viewer presents the photo.
+            # Do not read pixel data or include camera identifiers or coordinates.
+            if image.info.get("exif") and image.format in {"JPEG", "PNG", "WEBP"}:
+                try:
+                    tags = image.getexif()
+                    orientation = tags.get(274)
+                    if type(orientation) is int and 2 <= orientation <= 8:
+                        facts["exif_orientation"] = orientation
+                        facts["display_size"] = image.size[::-1] if orientation >= 5 else image.size
+                    fields = []
+                    if 271 in tags or 272 in tags:
+                        fields.append("camera")
+                    if 34853 in tags:
+                        fields.append("GPS")
+                    if fields:
+                        facts["exif_fields"] = fields
+                except (OSError, ValueError, TypeError, SyntaxError):
+                    facts["warning"] = "Could not read the photo metadata."
             if image.format in {"ICO", "ICNS"}:
                 # ICNS represents a retina image in points plus scale. Report
                 # physical pixels so variants can be compared across formats.
