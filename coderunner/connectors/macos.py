@@ -276,8 +276,9 @@ function run(argv) {
 
 REMINDERS_LIST = PRELUDE + r"""
 function run(argv) {
-  const [listName, includeCompleted, maxStr] = argv;
+  const [listName, includeCompleted, maxStr, query] = argv;
   const R = Application('Reminders');
+  const words = (query || '').toLowerCase().split(/\s+/).filter(Boolean);
   const lists = listName ? [one(R.lists, listName, 'reminders list')] : R.lists();
   const out = [];
   for (const list of lists) {
@@ -286,13 +287,18 @@ function run(argv) {
     const titles = rs.name();
     if (!titles.length) continue;
     const ids = rs.id(), dues = rs.dueDate(), done = rs.completed(), bodies = rs.body(), prio = rs.priority();
+    const ends = includeCompleted === '1' ? rs.completionDate() : [];
     for (let i = 0; i < titles.length; i++) {
-      out.push({t: dues[i] ? dues[i].getTime() : Infinity, r: {id: ids[i], title: titles[i], due: iso(dues[i]),
-        weekday: dues[i] ? weekday(dues[i]) : null, completed: done[i], notes: bodies[i] || '', priority: prio[i],
-        list: name}});
+      const text = (titles[i] + ' ' + (bodies[i] || '')).toLowerCase();
+      if (!words.every(w => text.includes(w))) continue;
+      // Open ones by due date, then the finished ones from the latest back: a long history must not hide either.
+      const t = done[i] ? (ends[i] ? -ends[i].getTime() : Infinity) : dues[i] ? dues[i].getTime() : Infinity;
+      out.push({d: done[i] ? 1 : 0, t: t, r: {id: ids[i], title: titles[i], due: iso(dues[i]),
+        weekday: dues[i] ? weekday(dues[i]) : null, completed: done[i], ...(done[i] ? {completed_on: iso(ends[i])} : {}),
+        notes: bodies[i] || '', priority: prio[i], list: name}});
     }
   }
-  out.sort((a, b) => a.t === b.t ? 0 : a.t < b.t ? -1 : 1);
+  out.sort((a, b) => a.d !== b.d ? a.d - b.d : a.t === b.t ? 0 : a.t < b.t ? -1 : 1);
   return JSON.stringify({reminders: out.slice(0, Number(maxStr)).map(x => x.r), total: out.length});
 }
 """
@@ -308,6 +314,22 @@ function run(argv) {
   const reminder = R.Reminder(props);
   list.reminders.push(reminder);
   return JSON.stringify({created: true, id: reminder.id(), list: list.name()});
+}
+"""
+
+REMINDERS_COMPLETE = PRELUDE + r"""
+function run(argv) {
+  const [id, title] = argv;
+  const r = Application('Reminders').reminders.byId(id);
+  // The owner reads the title, so the reminder behind the id must carry it.
+  if (r.name().trim() !== title.trim()) {
+    throw new Error('That id belongs to the reminder ' + JSON.stringify(r.name()) + '. Nothing was changed.');
+  }
+  if (r.completed()) {
+    return JSON.stringify({changed: false, title: title, completed: true, completed_on: iso(r.completionDate())});
+  }
+  r.completed = true;
+  return JSON.stringify({changed: true, title: title, completed: r.completed(), due: iso(r.dueDate())});
 }
 """
 
@@ -687,6 +709,10 @@ def _describe_reminders_create(args: dict) -> str:
     return "\n".join(lines)
 
 
+def _describe_reminders_complete(args: dict) -> str:
+    return f"Mark a reminder as completed\nTitle: {args.get('title', '')}"
+
+
 def _notes_create(args: dict) -> list[str]:
     return [note_html(_text(args, "title", True), _text(args, "body"))]
 
@@ -818,10 +844,17 @@ def all_tools(runner: Runner | None = None) -> list[ConnectorTool]:
                      ["title", "start", "end"]), CALENDAR_CREATE, _calendar_create, write=True,
              timeout=CALENDAR_TIMEOUT, summary=_describe_calendar_create,
              done=lambda a: f"Created the event “{a['title']}”, {_when(a['start'])}"),
-        tool("reminders_list", "reminders", "List reminders, optionally from one list. Incomplete only by default.",
-             _params({"list": STR, "include_completed": BOOL}), REMINDERS_LIST,
+        tool("reminders_list", "reminders",
+             "List reminders, optionally from one list or only those with the words in query. Incomplete only by "
+             "default. include_completed adds the finished ones, latest first, with completed_on.",
+             _params({"query": STR, "list": STR, "include_completed": BOOL}), REMINDERS_LIST,
              # Shared lists can contain items written by other people.
-             lambda a: [_text(a, "list"), _flag(a, "include_completed"), "200"], untrusted=True),
+             lambda a: [_text(a, "list"), _flag(a, "include_completed"), "200", _text(a, "query")], untrusted=True),
+        tool("reminders_complete", "reminders",
+             "Mark one reminder as completed. Give its id and exact title from reminders_list.",
+             _params({"id": STR, "title": STR}, ["id", "title"]), REMINDERS_COMPLETE,
+             lambda a: [_text(a, "id", True), _text(a, "title", True)], write=True, summary=_describe_reminders_complete,
+             done=lambda a: f"Marked the reminder “{a['title']}” as completed"),
         tool("reminders_create", "reminders",
              "Create a reminder. due is an optional ISO 8601 local time.",
              _params({"title": STR, "due": STR, "notes": STR, "list": STR}, ["title"]), REMINDERS_CREATE, _reminders_create,
