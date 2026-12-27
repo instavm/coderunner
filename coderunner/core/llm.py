@@ -214,6 +214,48 @@ class SlotKeeper:
 LLAMA_ONLY = ("id_slot", "cache_prompt", "chat_template_kwargs", "n_probs", "slot_id", "reasoning_budget_tokens")
 
 
+def _with_arguments(calls: Any, rewrite: Callable[[str], str]) -> Any:
+    if not isinstance(calls, list):
+        return calls
+    out = []
+    for call in calls:
+        fn = call.get("function") if isinstance(call, dict) else None
+        raw = fn.get("arguments") if isinstance(fn, dict) else None
+        out.append({**call, "function": {**fn, "arguments": rewrite(raw)}} if isinstance(raw, str) else call)
+    return out
+
+
+def _escaped(raw: str) -> str:
+    """Arguments whose texts hold raw line breaks or tabs, as valid JSON. Anything else comes back unchanged."""
+    try:
+        json.loads(raw)
+    except ValueError:
+        try:
+            return json.dumps(json.loads(raw, strict=False), ensure_ascii=False)
+        except ValueError:
+            pass
+    return raw
+
+
+def _acceptable(raw: str) -> str:
+    try:
+        json.loads(raw)
+        return raw
+    except ValueError:
+        return "{}"
+
+
+def acceptable_calls(payload: dict) -> dict:
+    """The request without earlier tool calls that are not valid JSON. llama.cpp answers 500 to every request that
+    holds one, so the model never got to correct it. The error it was given stays, as that call's result."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not any(isinstance(m, dict) and m.get("tool_calls") for m in messages):
+        return payload
+    return {**payload, "messages": [
+        {**m, "tool_calls": _with_arguments(m["tool_calls"], _acceptable)}
+        if isinstance(m, dict) and m.get("tool_calls") else m for m in messages]}
+
+
 def hosted_payload(payload: dict) -> dict:
     """A chat request as a hosted API (OpenAI's) takes it: llama.cpp's own fields left out, reasoning_effort only
     when it asks for some, and max_completion_tokens, which OpenAI's newer models require, for max_tokens."""
@@ -475,6 +517,7 @@ class LLM:
         if not tool_calls and tools:
             names = {t["function"]["name"] for t in tools}
             content, tool_calls = parse_text_tool_calls(content, names)
+        tool_calls = _with_arguments(tool_calls, _escaped)
         # Some compatible servers ignore the thinking switch. Keep only the
         # fact of reasoning, never the private text, for a bounded length retry.
         reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
@@ -528,6 +571,7 @@ class LLM:
 
     async def _send(self, payload: dict) -> httpx.Response:
         payload = clean(payload)            # half an emoji cut from a page cannot be encoded: core/text.py
+        payload = acceptable_calls(payload)
         if self.hosted:
             payload = hosted_payload(payload)
         # Only repeat an unanswered, non-streaming inference request. Neither
