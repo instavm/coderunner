@@ -14,7 +14,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from ..browser.broker import NO_CHANGE
@@ -86,6 +86,14 @@ How you work:
 # Keep the selected skill and tools stable within a task so later steps can reuse
 # the prefix. Time and recalled memories belong in a separate message after it.
 CONTEXT = "[Background for the request below, not a request itself]\nCurrent time: {now}.{memories}"
+
+
+def _now() -> str:
+    """The time, and the date of each day of the coming week: a small model that counts from today's weekday to
+    "Friday" by itself gets the date wrong."""
+    now = datetime.now().astimezone()
+    days = ", ".join(f"{now + timedelta(days=n):%A %Y-%m-%d}" for n in range(1, 8))
+    return f"{now:%A %Y-%m-%d %H:%M %Z}. The coming days: {days}"
 
 
 SKIPPED = "Skipped: an earlier step in this reply failed. Look at the page again before going on."
@@ -1014,7 +1022,7 @@ class Agent:
 
     async def _context(self, text: str, ctx: RunContext) -> str:
         if self.files_only or getattr(ctx.events, "retry_target", None):
-            return CONTEXT.format(now=datetime.now().astimezone().strftime("%A %Y-%m-%d %H:%M %Z"), memories="")
+            return CONTEXT.format(now=_now(), memories="")
         memories = ""
         if ctx.workspace_summary:
             ctx.taint()
@@ -1053,8 +1061,7 @@ class Agent:
                 memories += "\n" + wrapped
         if str(ctx.origin).startswith("schedule:"):
             memories += "\n" + ROUTINE_RUN
-        now = datetime.now().astimezone().strftime("%A %Y-%m-%d %H:%M %Z")
-        return CONTEXT.format(now=now, memories=memories)
+        return CONTEXT.format(now=_now(), memories=memories)
 
     def _recipes(self) -> Recipes | None:
         if not self.svc.config.get("agent.site_recipes", True) or getattr(self.svc, "store", None) is None:
