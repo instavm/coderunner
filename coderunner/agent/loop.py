@@ -3207,7 +3207,7 @@ class Agent:
                         if agreed and verify.verified_destinations(agreed, all_pages):
                             final, fixed = agreed, ""
                     if fixed and not verify.safe_rewrite(final, fixed, all_pages, any_web, text,
-                                                         read_documents=bool(ctx.documents_read)):
+                                                         read_documents=bool(ctx.documents_read), messages=messages[:-1]):
                         self.svc.audit.write("agent.rewrite_rejected", conversation=ctx.conversation)
                         fixed = ""
                     if fixed and asked and verified_pages:

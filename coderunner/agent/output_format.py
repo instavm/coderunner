@@ -227,7 +227,7 @@ def _currency_order(statement: str) -> str:
 
 # These markers can contradict an inferred unit even when we do not
 # support canonicalizing that currency. Do not infer an exchange rate.
-_CURRENCY_CODE = r"(?:USD|EUR|GBP|INR|JPY|CAD|AUD|NZD|HKD|SGD|MXN|CHF|CNY|BRL|ZAR|SEK|NOK|DKK)"
+_CURRENCY_CODE = verify.CURRENCY_CODE
 
 
 def _price_evidence(text: str):
