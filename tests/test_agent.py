@@ -323,6 +323,27 @@ class ThreadTests(unittest.IsolatedAsyncioTestCase):
                                    side_effect=lambda _, draft, read: "Check completeness." if draft == "Incomplete draft." else ""):
                 self.assertEqual(await Agent(svc, svc.llm, svc.registry).run(ctx, "Hotels?"), "Reviewed result.")
             self.assertFalse(ctx.incomplete)
+            # The interim answer was cut off, so there is none, and the run went on for a step before it said DONE.
+            for conversation, cut in (("cut-interim", {"finish_reason": "length"}), ("no-interim", {})):
+                clock[0] = 1000.0
+                fake.script = [step(1800.0), {"role": "assistant", "content": "", **cut}, step(1850.0),
+                               {"role": "assistant", "content": "DONE"},
+                               {"role": "assistant", "content": "Taj at ₹18,200."}]
+                ctx = RunContext(conversation=conversation, deadline=1900.0)
+                self.assertEqual(await Agent(svc, svc.llm, svc.registry).run(ctx, "Hotels?"), "Taj at ₹18,200.")
+                self.assertEqual(fake.requests[-1]["messages"][-1]["content"], loop_module.RESTATE)
+            # The same where the closing request at the hard stop is answered that way: what was found is given.
+            clock[0] = 1000.0
+            fake.script = [step(1800.0), {"role": "assistant", "content": ""}, step(2700.0),
+                           {"role": "assistant", "content": "DONE"}]
+            ctx = RunContext(conversation="closing-done", deadline=1900.0, found=["Taj is ₹18,200."])
+            self.assertIn("Taj is ₹18,200.", await Agent(svc, svc.llm, svc.registry).run(ctx, "Hotels?"))
+            self.assertTrue(ctx.incomplete)
+            # An owner who asks for that word gets it.
+            clock[0] = 1000.0
+            fake.script = [step(1100.0), {"role": "assistant", "content": "DONE"}]
+            ctx = RunContext(conversation="asked-for-done", deadline=1900.0)
+            self.assertEqual(await Agent(svc, svc.llm, svc.registry).run(ctx, "Say only DONE when finished"), "DONE")
             await svc.llm.aclose()
 
     async def test_time_spent_waiting_for_the_owner_does_not_hurry_the_run(self):
