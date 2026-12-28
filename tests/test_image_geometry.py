@@ -74,19 +74,39 @@ class PhotoTests(unittest.TestCase):
             original = self.path.read_bytes()
             for operation in ("image", "check"):
                 with self.subTest(orientation=orientation, operation=operation):
-                    result = []
-                    env = {"print": result.append, "PATH": str(self.path), "json": json,
-                           "ARGS": json.dumps({"op": "image", "path": str(self.path), "side": 256})}
-                    if operation == "image":
-                        exec(files.SCRIPT, env)
-                        jpeg = json.loads(result[0].removeprefix(files.MARK))["jpeg"]
-                    else:
-                        exec(inspect.getsource(describe) + "\n" + CHECK_SCRIPT, env)
-                        checked = json.loads(result[0])
-                        self.assertEqual(checked["problems"], [])
-                        jpeg = checked["images"][0]
+                    jpeg = self.preview(operation, 256)
                     self.check_preview(jpeg, orientation)
                     self.assertEqual(original, self.path.read_bytes())
+
+    def test_letters_stay_readable_in_a_picture_with_few_colours(self):
+        from PIL import Image, ImageChops, ImageDraw, ImageStat
+
+        page = Image.new("RGB", (2400, 1500), "white")
+        draw = ImageDraw.Draw(page)
+        for x in range(0, 2400, 6):
+            draw.line((x, 0, x, 1500), fill="black", width=2)
+        smooth = page.copy()
+        smooth.thumbnail((1000, 1000))
+        self.path = self.path.with_suffix(".png")
+        for mode in ("RGB", "P", "1"):
+            page.convert(mode).save(self.path)
+            for operation in ("image", "check"):
+                with self.subTest(mode=mode, operation=operation):
+                    with Image.open(io.BytesIO(base64.b64decode(self.preview(operation, 1000)))) as shown:
+                        difference = ImageChops.difference(shown.convert("RGB"), smooth).convert("L")
+                        self.assertLess(ImageStat.Stat(difference).mean[0], 5)
+
+    def preview(self, operation, side):
+        result = []
+        env = {"print": result.append, "PATH": str(self.path), "json": json,
+               "ARGS": json.dumps({"op": "image", "path": str(self.path), "side": side})}
+        if operation == "image":
+            exec(files.SCRIPT, env)
+            return json.loads(result[0].removeprefix(files.MARK))["jpeg"]
+        exec(inspect.getsource(describe) + "\n" + CHECK_SCRIPT, env)
+        checked = json.loads(result[0])
+        self.assertEqual(checked["problems"], [])
+        return checked["images"][0]
 
     def test_scaled_photo_and_png_metadata(self):
         for ext in ("jpg", "png"):
@@ -95,10 +115,7 @@ class PhotoTests(unittest.TestCase):
                 self.save(8)
                 facts = describe(self.path, output=True)
                 self.assertEqual(facts["display_size"], (80, 120))
-                result = []
-                args = {"op": "image", "path": str(self.path), "side": 60}
-                exec(files.SCRIPT, {"print": result.append, "json": json, "ARGS": json.dumps(args)})
-                jpeg = json.loads(result[0].removeprefix(files.MARK))["jpeg"]
+                jpeg = self.preview("image", 60)
                 from PIL import Image
 
                 with Image.open(io.BytesIO(base64.b64decode(jpeg))) as preview:

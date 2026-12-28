@@ -166,9 +166,11 @@ def _coderunner_file(a):
         elif a["op"] == "image":
             from PIL import Image, ImageOps
             with Image.open(p) as image:
+                # Upright first, then full colour: shrinking a picture with few colours drops its letters.
+                image = ImageOps.exif_transpose(image).convert("RGB")
                 image.thumbnail((a["side"], a["side"]))
                 buffer = io.BytesIO()
-                ImageOps.exif_transpose(image).convert("RGB").save(buffer, "JPEG", quality=85)
+                image.save(buffer, "JPEG", quality=85)
             return {"jpeg": base64.b64encode(buffer.getvalue()).decode()}
         # Read in pieces, keeping only what is shown: a large file must not fill the sandbox's memory.
         with os.fdopen(regular(p, os.O_RDONLY), "rb") as f:

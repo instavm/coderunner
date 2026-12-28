@@ -175,9 +175,10 @@ elif low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".icns", ".
         out["pages"] = 1
         if blank(source):
             out["blank"].append(1)
-        source.thumbnail((1000, 1000))
-        img = ImageOps.exif_transpose(source)
-    buf = io.BytesIO(); img.convert("RGB").save(buf, "JPEG", quality=70)
+        # Upright first, then full colour: shrinking a picture with few colours drops its letters.
+        img = ImageOps.exif_transpose(source).convert("RGB")
+    img.thumbnail((1000, 1000))
+    buf = io.BytesIO(); img.save(buf, "JPEG", quality=70)
     out["images"].append(base64.b64encode(buf.getvalue()).decode())
 elif low.endswith((".zip", ".docx", ".xlsx", ".pptx")):
     # Never count compressed bytes as readable text. Only read the Word
