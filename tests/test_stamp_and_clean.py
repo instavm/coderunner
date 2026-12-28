@@ -72,6 +72,47 @@ class StampTests(unittest.TestCase):
         pdf_forms.stamp(self.source, self.dest, text="No. {page}", at="top right")
         self.assertEqual([any("No. " in line for line in lines) for lines in self.texts()], [True] * 3)
 
+    def test_behind_words_of_the_page(self):
+        pdf_forms.stamp(self.source, self.dest, image=self.logo, after="Chapter 2", size=(60, 20))
+        # The words start at x 40 and end near 91 on the baseline at y 400.
+        for x, y in ((101, 399), (155, 414)):
+            self.assertEqual(self.pixel(1, x, y), (200, 30, 30))
+        for x, y in ((101, 393), (101, 422), (160, 405)):
+            self.assertEqual(self.pixel(1, x, y), (255, 255, 255))
+        for n in (0, 2):
+            self.assertEqual(self.pixel(n, 101, 405), (255, 255, 255))
+        self.dest.unlink()
+        self.assertEqual(pdf_forms.stamp(self.source, self.dest, text="read", after="Chapter")["stamped"], [1, 2, 3])
+        self.dest.unlink()
+        for missing in ("Signed:", " "):
+            with self.assertRaises(ValueError):
+                pdf_forms.stamp(self.source, self.dest, text="x", after=missing)
+        pdf = Canvas(str(self.source), pagesize=(400, 500))
+        for y in (300, 200):
+            pdf.drawString(40, y, "Signed:")
+        pdf.save()
+        with self.assertRaisesRegex(ValueError, "2 times.*, 300.*, 200.*Give at"):
+            pdf_forms.stamp(self.source, self.dest, text="x", after="Signed:")
+        self.assertFalse(self.dest.exists())
+
+    def test_behind_words_of_a_page_stored_on_its_side(self):
+        pdf = Canvas(str(self.source), pagesize=(400, 500))
+        pdf.translate(400, 0)
+        pdf.rotate(90)
+        pdf.drawString(100, 200, "Signed:")
+        pdf.save()
+        lying = pdf_forms.PdfWriter(clone_from=self.source)
+        with self.assertRaisesRegex(ValueError, "left to right"):
+            pdf_forms.stamp(self.source, self.dest, image=self.logo, after="Signed:")
+        lying.pages[0].rotate(90)
+        lying.write(self.source)
+        pdf_forms.stamp(self.source, self.dest, image=self.logo, after="Signed:", size=(60, 20))
+        with pypdfium2.PdfDocument(self.dest) as doc:
+            seen = doc[0].render(scale=1).to_pil().convert("RGB")
+        self.assertEqual(seen.size, (500, 400))
+        for x, y in ((152, 199), (205, 214)):           # seen upright, the words end near x 141 on the line y 200
+            self.assertEqual(seen.getpixel((x, 400 - y)), (200, 30, 30))
+
     def test_nothing_is_saved_when_it_cannot_be_done(self):
         for bad in ({}, {"text": "a", "image": self.logo}, {"text": "a\nb"}, {"text": "a", "pages": [4]}, {"text": "a", "pages": []},
                     {"text": "a", "at": "somewhere"}, {"text": "long " * 60}, {"image": self.logo, "at": (380, 10)},

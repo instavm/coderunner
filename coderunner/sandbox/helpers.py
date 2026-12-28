@@ -19,9 +19,10 @@ PDF_API = (
     "fill_form(source, destination, values, flatten=False) fills and verifies them. "
     "For plain text PDFs, lines(source) lists strings. edit_lines(source, destination, replacements) "
     "replaces unique whole lines by dict, '' removes a line permanently. "
-    "stamp(source, destination, *, text=None, image=None, at='bottom center', size=None, pages=None, opacity=1, angle=0) "
+    "stamp(source, destination, *, text=None, image=None, at='bottom center', after=None, size=None, pages=None, opacity=1, angle=0) "
     "puts a line of text or a picture on pages: page numbers ({page} and {pages} in text), a signature, a logo, a watermark. "
-    "at is a place or (x, y) points from the lower left, size a font size or (width, height), pages numbers from 1. "
+    "at is a place or (x, y) points from the lower left. after='Signed:' puts it on the same line, right behind those words. "
+    "size is a font size or (width, height), pages numbers from 1. "
     "clean(source, destination) removes author, title, dates and XMP."
 )
 

@@ -430,8 +430,52 @@ def _place(at, width, height, page_width, page_height):
     return x, y
 
 
-def stamp(source, destination, *, text=None, image=None, at="bottom center", size=None, pages=None, opacity=1, angle=0):
-    """Put a line of text or a picture on pages, above what is there. {page} and {pages} in text are the numbers."""
+def _behind(data, words, chosen):
+    """Where these words end on a page: {page number: (x, baseline y)}, in points of the PDF's own coordinates."""
+    import ctypes
+    import math
+    import pypdfium2 as pdfium
+
+    ends, wanted = {}, "".join(words.split())
+    if not wanted:
+        raise ValueError("after is the words to stand behind, such as 'Signed:'")
+    with pdfium.PdfDocument(data) as doc:
+        for n in chosen:
+            page = doc[n - 1]
+            content = page.get_textpage()
+            try:
+                letters = [(i, c) for i in range(content.count_chars()) if (c := content.get_text_range(i, 1)).strip()]
+                line = "".join(c for _, c in letters)
+                if len(line) != len(letters):           # a sign that counts as two would shift every place after it
+                    letters = [(i, c) for i, c in letters if len(c) == 1]
+                    line = "".join(c for _, c in letters)
+                start = line.find(wanted)
+                while start >= 0:
+                    last = letters[start + len(wanted) - 1][0]
+                    x, y = ctypes.c_double(), ctypes.c_double()
+                    if not pdfium.raw.FPDFText_GetCharOrigin(content, last, x, y):
+                        raise ValueError("The place of these words cannot be read")
+                    if abs(math.remainder(pdfium.raw.FPDFText_GetCharAngle(content, last), math.tau)) > 0.1:
+                        raise ValueError(f"{words!r} does not run from left to right on page {n}. Give at=(x, y) instead")
+                    ends.setdefault(n, []).append((content.get_charbox(last, loose=True)[2], y.value))
+                    start = line.find(wanted, start + 1)
+            finally:
+                content.close()
+                page.close()
+    if not ends:
+        raise ValueError(f"{words!r} is not in the text of these pages. Give at=(x, y) instead")
+    for n, places in ends.items():
+        if len(places) > 1:
+            spots = ", ".join(f"({x:.0f}, {y:.0f})" for x, y in places)
+            raise ValueError(f"{words!r} is on page {n} {len(places)} times, ending at {spots}. Give at=(x, y) instead")
+    return {n: places[0] for n, places in ends.items()}
+
+
+def stamp(source, destination, *, text=None, image=None, at="bottom center", after=None, size=None, pages=None, opacity=1, angle=0):
+    """Put a line of text or a picture on pages, above what is there. {page} and {pages} in text are the numbers.
+
+    after puts it on the line right behind these words of the page, on every chosen page that has them.
+    """
     import io
     import math
     import pypdfium2 as pdfium
@@ -464,11 +508,19 @@ def stamp(source, destination, *, text=None, image=None, at="bottom center", siz
     elif size is not None and not isinstance(size, (int, float)):
         raise ValueError("size of text is its font size in points")
     writer = PdfWriter(clone_from=doc)
+    chosen = list(dict.fromkeys(chosen))
+    for n in chosen:
+        if writer.pages[n - 1].rotation:
+            writer.pages[n - 1].transfer_rotation_to_content()
+    behind = {}
+    if after is not None:
+        upright = io.BytesIO()
+        writer.write(upright)
+        behind = _behind(upright.getvalue(), after, chosen)
+        chosen = list(behind)
     areas, said = {}, {}
-    for n in dict.fromkeys(chosen):
+    for n in chosen:
         page = writer.pages[n - 1]
-        if page.rotation:
-            page.transfer_rotation_to_content()
         left, bottom = map(float, page.cropbox.lower_left)
         page_width, page_height = float(page.cropbox.width), float(page.cropbox.height)
         if image is None:
@@ -478,14 +530,17 @@ def stamp(source, destination, *, text=None, image=None, at="bottom center", siz
             said[n] = line
         else:
             width, height = map(float, size)
-        x, y = _place(at, width, height, page_width, page_height)
+        if behind:
+            x, y = behind[n][0] - left + 6, behind[n][1] - bottom - (points * 0.2 if image is None else 3)
+        else:
+            x, y = _place(at, width, height, page_width, page_height)
         turn = math.radians(angle)
         wide = abs(width * math.cos(turn)) + abs(height * math.sin(turn))
         high = abs(width * math.sin(turn)) + abs(height * math.cos(turn))
         middle = x + width / 2, y + height / 2
         area = middle[0] - wide / 2, middle[1] - high / 2, middle[0] + wide / 2, middle[1] + high / 2
         if width <= 0 or height <= 0 or area[0] < -1 or area[1] < -1 or area[2] > page_width + 1 or area[3] > page_height + 1:
-            raise ValueError(f"It does not fit on page {n} ({page_width:.0f} by {page_height:.0f} points)")
+            raise ValueError(f"It does not fit on page {n}, which is seen {page_width:.0f} points wide and {page_height:.0f} high")
         layer = io.BytesIO()
         canvas = Canvas(layer, pagesize=(left + page_width, bottom + page_height))
         canvas.translate(left + middle[0], bottom + middle[1])
