@@ -291,7 +291,8 @@ function run(argv) {
   if (location) props.location = location;
   const ev = Cal.Event(props);
   cal.events.push(ev);
-  return JSON.stringify({created: true, id: ev.uid(), calendar: cal.name()});
+  return JSON.stringify({created: true, id: ev.uid(), calendar: cal.name(), start: iso(props.startDate),
+    weekday: weekday(props.startDate)});
 }
 """
 
@@ -334,7 +335,8 @@ function run(argv) {
   if (notes) props.body = notes;
   const reminder = R.Reminder(props);
   list.reminders.push(reminder);
-  return JSON.stringify({created: true, id: reminder.id(), list: list.name()});
+  const due = props.dueDate ? {due: iso(props.dueDate), weekday: weekday(props.dueDate)} : {};
+  return JSON.stringify({created: true, id: reminder.id(), list: list.name(), ...due});
 }
 """
 

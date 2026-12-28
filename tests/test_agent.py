@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 import httpx
@@ -627,6 +628,8 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             # Instructions, the earlier turn, background (time, memories) for this one, and the request.
             self.assertEqual([m["role"] for m in sent], ["system", "user", "assistant", "user", "user"])
             self.assertTrue(sent[3]["content"].startswith("[Background for the request below"))
+            for ahead in (2, 6):                               # the date of each coming day, not only of today
+                self.assertIn(f"{datetime.now() + timedelta(days=ahead):%A %Y-%m-%d}", sent[3]["content"])
             self.assertEqual(sent[0]["content"], fake.requests[0]["messages"][0]["content"])   # never changes
             await svc.llm.aclose()
 

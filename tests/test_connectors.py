@@ -298,6 +298,30 @@ class ScriptSyntaxTests(unittest.TestCase):
                                          "-e", script], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
 
+    def test_a_new_reminder_or_event_names_the_weekday_it_landed_on(self):
+        fixture = """
+        const made = {push: () => {}};
+        function madeUpReminders() {
+          return {defaultList: () => ({name: () => 'Home', reminders: made}), Reminder: () => ({id: () => 'r1'})};
+        }
+        function madeUpCalendar() {
+          const home = {name: () => 'Home', events: made};
+          return {calendars: {whose: () => () => [home]}, Event: () => ({uid: () => 'e1'})};
+        }
+        """
+
+        def create(name, script, args):
+            script = script.replace("Application('Reminders')", "madeUpReminders()").replace(
+                "Application('Calendar')", "madeUpCalendar()") + fixture
+            self.assertNotIn("Application(", script)            # never the apps of the Mac the tests run on
+            return asyncio.run(macos.run_jxa(script, tools(None)[name].build(args), app="Test"))
+        made = create("reminders_create", macos.REMINDERS_CREATE, {"title": "Pay the rent", "due": "2027-01-01T09:00"})
+        self.assertEqual((made["due"][:16], made["weekday"]), ("2027-01-01T09:00", "Friday"))
+        self.assertNotIn("due", create("reminders_create", macos.REMINDERS_CREATE, {"title": "Buy milk"}))
+        made = create("calendar_create", macos.CALENDAR_CREATE,
+                      {"title": "Dentist", "start": "2027-01-04T10:00", "end": "2027-01-04T11:00"})
+        self.assertEqual((made["start"][:16], made["weekday"]), ("2027-01-04T10:00", "Monday"))
+
     def test_notes_without_a_query_are_the_last_changed_ones(self):
         fixture = """
         const rows = [['a', 'Old', 'first', 1], ['b', 'New', 'the shelf is 82 cm wide', 9], ['c', 'Middle', 'shelf', 5]];
