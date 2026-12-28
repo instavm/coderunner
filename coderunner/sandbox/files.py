@@ -164,9 +164,10 @@ def _coderunner_file(a):
             shutil.rmtree(p, ignore_errors=True)
             return {"gone": not p.exists()}
         elif a["op"] == "image":
-            from PIL import Image
+            from PIL import Image, ImageOps
             with Image.open(p) as image:
-                image = image.convert("RGB")
+                # Upright first, then full colour: shrinking a picture with few colours drops its letters.
+                image = ImageOps.exif_transpose(image).convert("RGB")
                 image.thumbnail((a["side"], a["side"]))
                 buffer = io.BytesIO()
                 image.save(buffer, "JPEG", quality=85)
