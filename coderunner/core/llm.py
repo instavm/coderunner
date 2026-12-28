@@ -338,6 +338,10 @@ def consecutive_pages(messages: list[dict], *, finished: bool) -> bool:
     return True
 
 
+# Line breaks that a model may have as one token. Two in a row (a new paragraph) are left alone.
+BREAKS = ("\n\n\n", "\n\n\n\n", " \n\n\n", " \n\n\n\n")
+
+
 class LLM:
     hosted = False              # a hosted API (OpenAI's), not llama.cpp: see hosted_payload
 
@@ -362,6 +366,7 @@ class LLM:
         self.renamed: Callable[[str], None] | None = None
         self.think_kwargs: dict = {}        # template settings for a step with reasoning (see settle_thinking)
         self.steady_thinking = False        # no setting keeps the prompt the same: a task keeps to one
+        self.banned: list[int] = []         # tokens a step may not write (see _find_breaks)
         self._settled = False
         # Keeps the tasks' slots through side requests in other slots (the owner's server; see SlotKeeper).
         self.keeper: SlotKeeper | None = None
@@ -412,8 +417,22 @@ class LLM:
                     self.think_kwargs = kwargs
                     return
             self.steady_thinking = True
+            await self._find_breaks(root)
         except (httpx.HTTPError, ValueError):
             return
+
+    async def _find_breaks(self, root: str) -> None:
+        """Inkling (2-bit) writes line breaks where a name belongs: "Wolf Hall is a novel by", then a token of four
+        line breaks (83%) before "Hilary" (12%). It loses the name, starts the sentence again, and can go on like that
+        to the length limit. In a tool call the raw line breaks make it invalid JSON. Tokens that are nothing but
+        three or more line breaks are never needed in a step (a tool call writes them escaped), so they are banned."""
+        banned = []
+        for text in BREAKS:
+            response = await self._client.post(f"{root}/tokenize", json={"content": text}, timeout=10)
+            tokens = response.json().get("tokens") if response.status_code == 200 else None
+            if isinstance(tokens, list) and len(tokens) == 1 and type(tokens[0]) is int:
+                banned.append(tokens[0])
+        self.banned = banned
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None,
                    tool_choice: str | dict | None = None, think: bool | None = None, **options: Any) -> dict:
@@ -473,6 +492,8 @@ class LLM:
         if tools:
             payload["tools"] = tools
             payload.setdefault("parallel_tool_calls", True)  # Allow single-action callers to opt out.
+            if self.banned:
+                payload.setdefault("logit_bias", [[token, False] for token in self.banned])
             # Keep structured actions independent of a server's creative-writing
             # defaults. Preserve caller overrides and hosted provider constraints.
             if not self.hosted and tool_choice != "none":
@@ -485,6 +506,9 @@ class LLM:
             if name and name != self.model:
                 self.model = payload["model"] = name
                 self._budget_direct = None
+                if self.banned and "logit_bias" not in options:     # the numbers mean other words in another model
+                    payload.pop("logit_bias", None)
+                self.banned = []
                 if "reasoning_budget_tokens" not in options:
                     payload.pop("reasoning_budget_tokens", None)
                 if self.renamed is not None:
