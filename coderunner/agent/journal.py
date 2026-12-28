@@ -29,7 +29,7 @@ CTX_FIELDS = {"loaded_tools": set, "tainted": None, "content_tainted": None, "pr
               "shown": None, "told": None, "found": None, "changes": 100, "said": 60, "read": 40, "unanswered": None,
               "known": set, "documents_read": set, "document_versions": None, "partial_lines": None,
               "denied_documents": set, "staged_inputs": set,
-              "found_files": 100, "interim": None, "trail": 100,
+              "found_files": 100, "interim": None, "may_say_done": None, "trail": 100,
               "sites_noted": set, "heard": None, "ledger": None,
               "uncertain_sandbox_actions": set, "dispatched_writes": set, "batch_superseded": None, "expired": None}
 

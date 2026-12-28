@@ -751,6 +751,7 @@ class RunContext:
     stop_at: float = 0.0
     closing_headroom: tuple[int, float] | None = None
     interim: str = ""                                   # the latest interim answer posted to the thread
+    may_say_done: bool = False                          # told to reply DONE when nothing is missing (CARRY_ON)
     # The browser steps of this run and where each left the page (tools.browser_tools), for the sites' recipes,
     # and the sites whose recipe was looked up already (agent.recipes).
     trail: list[dict] = field(default_factory=list)
@@ -1907,6 +1908,7 @@ class Agent:
             ctx.emit({"type": "interim", "text": text})
         self.svc.audit.write("agent.interim", conversation=ctx.conversation, chars=len(text))
         messages.append({"role": "user", "content": CARRY_ON})
+        ctx.may_say_done = True
         return text
 
     async def _run(self, ctx: RunContext, text: str, images: list[tuple[str, str]] | None) -> str:
@@ -2478,7 +2480,8 @@ class Agent:
                     continue
                 candidate = reply["content"] or ""
                 review_only = False
-                if (NOTHING_MORE.match(candidate) and (progress is not None or ctx.interim)
+                # The interim answer can be missing: cut off, or from before a correction. The owner never sees DONE.
+                if (NOTHING_MORE.match(candidate) and (ctx.may_say_done or ctx.interim)
                         and not steered and not ctx.inbox):
                     if progress and not NOTHING_MORE.match(progress):
                         candidate = progress
@@ -3144,7 +3147,7 @@ class Agent:
                 reply = await self._turn(ctx, messages, False, {"max_tokens": budget} if limit else {},
                                          tool_choice="none")
                 content = self._answer_text(ctx, reply, "closing")
-                if content and not (ctx.interim and NOTHING_MORE.match(content)):
+                if content and not ((ctx.may_say_done or ctx.interim) and NOTHING_MORE.match(content)):
                     final = content
                     messages.append({"role": "assistant", "content": final})
                 else:
