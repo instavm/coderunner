@@ -231,3 +231,71 @@ def remove_tones(source, destination, frequencies):
                 if check.getparams() != audio.getparams():
                     raise ValueError("Output audio format or duration changed")
             dest.hardlink_to(saved)
+
+
+def clean_photo(source, destination):
+    """Copy a JPEG or PNG without place, camera, dates, author and comments. The picture itself is not recompressed."""
+    from PIL import Image, ImageChops, ImageOps
+
+    source, target = Path(source), Path(destination)
+    if target.exists():
+        raise FileExistsError(target)
+    data = source.read_bytes()
+    with Image.open(source) as picture:
+        turned = picture.getexif().get(274, 1)
+    removed, parts = [], []
+    if data[:2] == b"\xff\xd8":
+        at = 2
+        while at + 2 <= len(data):
+            if data[at] != 0xFF:
+                raise ValueError("Damaged JPEG")
+            code = data[at + 1]
+            if code == 0xFF:                            # padding before a marker
+                at += 1
+                continue
+            if code == 0xD9:
+                parts.append(data[at:at + 2])           # what a phone adds after the picture is left out
+                break
+            end = at + 2 + int.from_bytes(data[at + 2:at + 4], "big")
+            if code == 0xDA:                            # picture data runs to the next real marker
+                while end + 1 < len(data) and (data[end] != 0xFF or data[end + 1] in (0, 0xFF, *range(0xD0, 0xD8))):
+                    end += 1
+            # Exif and XMP, IPTC, comments, the list of added pictures. Colour profiles stay: the picture needs them.
+            kind = {0xE1: "Exif or XMP", 0xED: "IPTC", 0xFE: "comment"}.get(code)
+            if code == 0xE2 and data[at + 4:at + 8] == b"MPF\0":
+                kind = "added pictures"
+            removed.append(kind) if kind else parts.append(data[at:end])
+            at = end
+        # A phone stores a turned picture with a note how to turn it. Only that note is kept.
+        note = b""
+        if turned in range(2, 9):
+            body = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0" + bytes([turned]) + b"\0\0\0\0\0\0"
+            note = b"\xff\xe1" + (len(body) + 2).to_bytes(2, "big") + body
+        first = 1 if parts and parts[0][1] == 0xE0 else 0       # JFIF, if there, has to stay the first part
+        clean = b"".join([data[:2], *parts[:first], note, *parts[first:]])
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":
+        at = 8
+        while at + 12 <= len(data):
+            end, kind = at + 12 + int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8]
+            if kind in (b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"):
+                removed.append(kind.decode())
+            else:
+                parts.append(data[at:end])
+            at = end
+            if kind == b"IEND":
+                break
+        clean = data[:8] + b"".join(parts)
+        turned = 1
+    else:
+        raise ValueError("Only JPEG and PNG pictures are supported")
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        saved = Path(folder) / ("result" + source.suffix)
+        saved.write_bytes(clean)
+        with Image.open(source) as old, Image.open(saved) as new:
+            if old.size != new.size or old.mode != new.mode or ImageChops.difference(old.convert("RGBA"), new.convert("RGBA")).getbbox(alpha_only=False):
+                raise ValueError("The picture changed")
+            if new.getexif().get(274, 1) != turned or set(new.getexif()) - {274}:
+                raise ValueError("Some details remain")
+            ImageOps.exif_transpose(new).load()
+        saved.replace(target)
+    return {"removed": list(dict.fromkeys(removed)), "bytes": len(clean)}

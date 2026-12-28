@@ -10,14 +10,20 @@ MEDIA_API = (
     "import cr_media. Functions: probe(path), transcode(source, destination, *, speed=1, start=0, "
     "duration=None, size=None, subtitles=None, mute=False, crf=21) creates a new MP4 with audio "
     "and pitch preserved. Times are source seconds, size is (width, height), subtitles is an SRT path. "
-    "remove_tones(source, destination, frequencies) subtracts a list of steady tones in Hz from a 16-bit PCM WAV."
+    "remove_tones(source, destination, frequencies) subtracts a list of steady tones in Hz from a 16-bit PCM WAV. "
+    "clean_photo(source, destination) removes place, camera, dates and comments from a JPEG or PNG without recompressing it."
 )
 PDF_API = (
     "import cr_pdf. Functions: compress(source, destination) losslessly or ocr(source, destination, *, language='eng') to add searchable "
     "text to scans. Both check page appearance. fields(source) lists text fields. "
     "fill_form(source, destination, values, flatten=False) fills and verifies them. "
     "For plain text PDFs, lines(source) lists strings. edit_lines(source, destination, replacements) "
-    "replaces unique whole lines by dict, '' removes a line permanently."
+    "replaces unique whole lines by dict, '' removes a line permanently. "
+    "stamp(source, destination, *, text=None, image=None, at='bottom center', after=None, size=None, pages=None, opacity=1, angle=0) "
+    "puts a line of text or a picture on pages: page numbers ({page} and {pages} in text), a signature, a logo, a watermark. "
+    "at is a place or (x, y) points from the lower left. after='Signed:' puts it on the same line, right behind those words. "
+    "size is a font size or (width, height), pages numbers from 1. "
+    "clean(source, destination) removes author, title, dates and XMP."
 )
 
 
